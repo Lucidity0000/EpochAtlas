@@ -1,0 +1,159 @@
+.baHeader {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+.baHeader h2 {
+  margin: 0 0 4px;
+}
+.baColumns {
+  display: grid;
+  grid-template-columns: minmax(320px, 0.9fr) minmax(390px, 1.1fr);
+  gap: 18px;
+  align-items: start;
+}
+.baNumbers {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.baNumbers > div {
+  display: grid;
+  gap: 4px;
+  flex: 1;
+  min-width: 85px;
+}
+.baNumbers b {
+  font-size: clamp(18px, 1.6vw, 25px);
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -0.035em;
+}
+.baDetails summary,
+.baWrap summary {
+  cursor: pointer;
+  font-weight: 500;
+}
+.baDetails[open] summary {
+  margin-bottom: 10px;
+}
+.baScroll {
+  max-height: 370px;
+  overflow: auto;
+}
+.baSelection {
+  display: grid;
+  gap: 12px;
+  max-height: 530px;
+}
+.baRun {
+  display: grid;
+  gap: 6px;
+}
+.baRun > .row {
+  padding: 4px 5px 4px 23px;
+  min-height: 26px;
+}
+.baRun > .check {
+  padding: 7px;
+  border-radius: 7px;
+  background: color-mix(in srgb, currentColor 5%, transparent);
+}
+.baRun .check {
+  cursor: pointer;
+}
+.baWrap {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 340px;
+  line-height: 1.55;
+  min-width: 90px;
+}
+.baProgress {
+  display: grid;
+  gap: 5px;
+}
+.baProgress progress {
+  width: min(19vw, 240px);
+  accent-color: #5077e4;
+  height: 7px;
+}
+.baTree {
+  position: relative;
+  height: clamp(190px, 22vw, 280px);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.baTree button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: absolute;
+  overflow: hidden;
+  padding: 0;
+  outline: 2px solid #fff;
+  outline-offset: -1px;
+  transition: opacity 0.15s;
+  cursor: pointer;
+}
+.baTree button:hover,
+.baTree button:focus-visible {
+  filter: brightness(1.09);
+  outline-width: 5px;
+}
+.baTree span {
+  color: white;
+  display: block;
+  font-size: 15px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 90%;
+  text-shadow: 0 1px 2px #19305c30;
+}
+.baTree small {
+  display: block;
+  font-weight: 400;
+  margin-top: 4px;
+}
+input.baTarget {
+  width: 96px;
+}
+@media (max-width: 990px) {
+  .baColumns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.baHeader .baWrap {
+  max-width: 620px;
+}
+.baTree small {
+  color: white;
+}
+.baImport {
+  position: relative;
+  cursor: pointer;
+  flex-direction: row;
+}
+.baImport input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.baImport:focus-within {
+  outline: 2px solid var(--brand);
+}
+.baMove {
+  display: grid;
+  grid-template-columns: 1fr 18px 1fr;
+  gap: 8px;
+  align-items: center;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--border);
+}

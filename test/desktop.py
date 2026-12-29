@@ -1,0 +1,117 @@
+"""Headless desktop workflow. Run after npm run build with Chromium and Playwright."""
+from pathlib import Path
+from subprocess import Popen, PIPE
+from tempfile import TemporaryDirectory
+import csv
+import os
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+
+def check(page, tmp):
+    page.set_default_timeout(5500)
+    def nav(name):
+        page.locator("nav").get_by_text(name, exact=True).click()
+    def button(name):
+        page.get_by_role("button", name=name, exact=True).first.click()
+    def wait(text):
+        page.get_by_text(text, exact=True).first.wait_for()
+    def export(name):
+        with page.expect_download() as capture:
+            button(name)
+        dest = tmp / capture.value.suggested_filename
+        capture.value.save_as(dest)
+        assert dest.stat().st_size > 100
+        return dest
+    wait("94.8%")
+    page.locator("table").get_by_text("R007",exact=True).click()
+    wait("No matching values. Check the selected axis and measurements.")
+    nav("Overview")
+    wait("94.8%")
+    page.locator("table").get_by_text("R006",exact=True).click()
+    wait("R005")
+    page.locator(".title").get_by_text("Quick Plot").click()
+    page.get_by_text("Validation loss", exact=True).first.click()
+    page.get_by_text("Macro F1", exact=True).first.click()
+    page.get_by_text("R006 · Epoch 75 · Best", exact=True).click()
+    page.get_by_text("R006 · Epoch 100 · Latest", exact=True).click()
+    wait("Source data · 6")
+    out = list(csv.DictReader(export("CSV").open()))
+    assert len(out) == 6 and {d["checkpoint"] for d in out} == {"R006-E75", "R006-E100"}
+    assert export("PNG").read_bytes().startswith(b"\x89PNG")
+    assert "Validation accuracy" in export("SVG").read_text()
+    assert export("PDF").read_bytes().startswith(b"%PDF")
+    button("HTML report")
+    page.locator("dialog textarea").fill("Review seed 42")
+    report = export("Save offline HTML").read_text()
+    assert "Review seed 42" in report and "R006-E75" in report and "<script" not in report
+    assert "private-sample-003" not in report and "demo-secret-value" not in report
+    frozen = page.context.new_page()
+    frozen.route("**/*",lambda route:route.abort())
+    frozen.set_content(report)
+    assert frozen.locator("svg").count() >= 4
+    assert frozen.locator("details table").is_hidden()
+    frozen.locator("summary").click()
+    assert frozen.locator("details table").is_visible()
+    frozen.locator("#series0").uncheck()
+    assert frozen.locator('[data-series="0"]').first.is_hidden()
+    frozen.close()
+    button("Save preset")
+    page.get_by_text("Freeze source values and definitions", exact=True).click()
+    page.get_by_role("dialog").get_by_role("button",name="Save",exact=True).click()
+    wait("Plot saved")
+    button("Backup preview")
+    wait("4.8 GB")
+    nav("Settings")
+    page.locator("label").filter(has_text="Preferred metric").locator("select").select_option("val_macro_f1")
+    page.wait_for_timeout(300)
+    nav("Overview")
+    wait("92.7%")
+    page.keyboard.press("Control+k")
+    page.locator("dialog input").fill("extending")
+    page.locator("dialog").get_by_text("R006",exact=True).first.wait_for()
+    page.keyboard.press("Escape")
+    nav("Compare")
+    page.locator("label").filter(has_text="Metric").first.locator("select").select_option("val_accuracy")
+    wait("+1.2 percentage points")
+    nav("Research journal")
+    button("Revise")
+    page.locator("dialog textarea").first.fill("Protocol correction, see epoch 75")
+    button("Save revision")
+    wait("Superseded")
+    nav("Overview")
+    wait("Protocol correction, see epoch 75")
+    for name in ["Runs","Checkpoints","Lineage","Disk map","Drive backups","Agents","Queue","Settings"]:
+        nav(name)
+        page.wait_for_timeout(150)
+        assert page.locator("h1").count() > 0
+        assert page.locator("body").evaluate("(e)=>e.scrollWidth<=window.innerWidth")
+
+def main():
+    with TemporaryDirectory() as tmp, sync_playwright() as runner:
+        proc=Popen(["node","cli.mjs","serve"],cwd=ROOT,stdout=PIPE,text=True,env={**os.environ,"MLM_HOME":tmp})
+        try:
+            url=proc.stdout.readline().strip()
+            browser=runner.chromium.launch(executable_path=os.environ.get("CHROMIUM","/usr/bin/chromium"))
+            page=browser.new_context(viewport={"width":1260,"height":850}).new_page()
+            errors=[]
+            page.on("pageerror",lambda err:errors.append(str(err)))
+            page.on("console",lambda msg:print(msg.text[:240]) if msg.type in ["warning","error"] else None)
+            # Add a private sample and dummy credential to a local run. Neither may enter the report.
+            from subprocess import run
+            run(["node","cli.mjs","call","correct",'{"run":"R006","config":{"prompt":"private-sample-003","token":"demo-secret-value"}}',"--human"],cwd=ROOT,env={**os.environ,"MLM_HOME":tmp},check=True,stdout=PIPE)
+            page.goto(url)
+            try:
+                check(page,Path(tmp))
+                assert not errors, errors
+            except Exception:
+                print(errors, page.locator("body").inner_text()[:900])
+                raise
+            browser.close()
+            print("Desktop workflow passed")
+        finally:
+            proc.terminate()
+            proc.wait()
+
+if __name__=="__main__":
+    main()

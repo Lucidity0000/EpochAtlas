@@ -1,0 +1,14 @@
+.advanced label:not(.check) {
+  max-width: min(240px, 100%);
+}
+.advanced label input[type='range'] {
+  accent-color: var(--brand);
+}
+.advanced-canvas {
+  overflow: auto;
+  min-width: 0;
+}
+.advanced-canvas svg {
+  display: block;
+  max-height: 460px;
+}

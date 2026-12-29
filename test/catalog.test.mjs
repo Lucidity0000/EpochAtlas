@@ -1,0 +1,219 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { open } from '../core/catalog.mjs'
+import {
+  best,
+  calculate,
+  compare,
+  exact,
+  latest,
+  metric,
+  predictions,
+  rank,
+  rowsFor,
+  score,
+  statistics,
+  trials,
+  csv,
+} from '../core/analytics.mjs'
+import { example } from '../core/example.mjs'
+function fixture(t) {
+  const home = mkdtempSync(join(tmpdir(), 'mlm-test-'))
+  const catalog = open(home)
+  t.after(() => {
+    catalog.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+  return { catalog, home, ctx: catalog.context('transformer') }
+}
+test('A03 · change the preferred measure and search the interpretation with persistent view state', async (t) => {
+  const { ctx, home } = fixture(t)
+  const search = await ctx.dispatch('search', { query: 'extending training' })
+  assert.deepEqual(
+    search.attempts.map((r) => r.id),
+    ['R006'],
+  )
+  assert.equal(search.attempts[0].parent, 'R005')
+  let p = ctx.read(),
+    r = p.runs.find((r) => r.id === 'R006')
+  assert.equal(best(r, metric(p)).epoch, 75)
+  await ctx.dispatch('project.update', { metric: 'val_macro_f1' })
+  await ctx.dispatch('preferences', { view: 'Run', run: r.id, dark: true, current: p.id })
+  const reopened = open(home)
+  try {
+    const fresh = reopened.context(p.id)
+    p = fresh.read()
+    assert.equal((await fresh.dispatch('preferences')).run, 'R006')
+    assert.equal(best(r, metric(p)).epoch, 100)
+    assert.equal(latest(r).epoch, 100)
+  } finally {
+    reopened.close()
+  }
+})
+test('A04 · comparison, zero baseline, unknowns and incompatible evaluation protocols', () => {
+  const p = example(),
+    ids = ['R005', 'R006'],
+    check = () => compare(p, ids)[1]
+  assert.equal(check().change, '+1.2 percentage points')
+  assert.equal(check().comparable, true)
+  assert.equal(rank(p)[0].id, 'R006')
+  p.runs[2].split = 'validation B'
+  assert.deepEqual(check().warnings, ['split mismatch'])
+  assert.equal(rank(p)[0].id, 'R005')
+  p.runs[2].split = p.runs[1].split
+  p.runs[2].points[1].evaluation = 'v2'
+  assert.equal(check().comparable, false)
+  delete p.runs[2].points[1].evaluation
+  delete p.runs[2].preprocessing
+  assert.equal(check().comparable, false)
+  for (const pt of p.runs[1].points) pt.values.val_accuracy = 0
+  assert.equal(check().relative, null)
+})
+test('A05, A10 · offline chart selection uses exact checkpoint IDs, immutable figures and safe CSV', async (t) => {
+  const { ctx } = fixture(t),
+    p = ctx.read()
+  const query = {
+    runs: ['R006'],
+    checkpoints: ['R006-E75', 'R006-E100'],
+    x: 'epoch',
+    metrics: p.metrics.map((m) => m.key),
+  }
+  const rows = rowsFor(p, query)
+  assert.deepEqual(
+    rows.map((v) => v.value),
+    [94.8, 0.172, 92.3, 94.5, 0.196, 92.7],
+  )
+  assert.ok(csv(rows).includes('R006-E75'))
+  assert.ok(csv([{ run: '=cmd()' }]).includes("'=cmd()"))
+  const plot = await ctx.dispatch('plot.save', { ...query, freeze: true })
+  ctx.edit((p) => (p.runs[2].points = []))
+  assert.deepEqual(ctx.read().plots[0].frozen, plot.frozen)
+  assert.equal((await ctx.dispatch('plot', query)).length, 0)
+  const r = p.runs[2],
+    cp = r.checkpoints[2]
+  r.points = [{ epoch: 75, step: cp.step + 1, values: { val_accuracy: 100 } }]
+  assert.equal(exact(r, cp, 'val_accuracy'), undefined)
+  assert.equal(rowsFor(p, query).length, 0)
+})
+test('A11 · correction supersedes a conclusion in the handoff and keeps original evidence', async (t) => {
+  const { catalog, ctx } = fixture(t)
+  const agent = catalog.context('transformer', false, 'Codex', 'mcp')
+  await assert.rejects(agent.dispatch('note', { text: 'Unapproved' }), /Permission/)
+  await ctx.dispatch('project.update', { settings: { permissions: { read: true, annotate: true } } })
+  const first = ctx.read().notes[0]
+  const revision = await ctx.dispatch('note', {
+    text: 'Verify the validation split.',
+    supersedes: first.id,
+    next: 'Re-evaluate',
+  })
+  const handoff = await agent.dispatch('context')
+  assert.equal(handoff.brief, revision.text)
+  assert.equal(handoff.next, 'Re-evaluate')
+  assert.equal(handoff.notes[0].evidence[1].value, 94.8)
+  assert.equal(handoff.history[0].id, first.id)
+  await assert.rejects(agent.dispatch('note', { text: 'Override', supersedes: revision.id }), /protected/)
+  await assert.rejects(
+    agent.dispatch('note', {
+      text: 'Unmeasured',
+      evidence: [{ run_id: 'R006', metric: 'val_loss', epoch: 73 }],
+    }),
+    /not found/,
+  )
+  await assert.rejects(agent.dispatch('storage.offload', {}), /Permission/)
+  const log = await ctx.dispatch('activity')
+  assert.ok(log.some((e) => e.actor === 'Codex' && e.outcome === 'error'))
+})
+test('B01 · declared setting, unverified value, and confounding are distinguished', () => {
+  const base = { config: { dropout: 0.1, lr: 0.01 } }
+  const run = { config: { dropout: 0.3, lr: 0.01 }, observed: { dropout: 0.1 } }
+  assert.equal(trials(run, base)[0].status, 'untested')
+  delete run.observed
+  assert.equal(trials(run, base)[0].status, 'unverified')
+  run.observed = run.config
+  run.config.lr = 0.001
+  assert.equal(trials(run, base)[0].status, 'confounded')
+})
+test('B03 · stable sample join, 40 improvements, 20 regressions and unmatched data', () => {
+  const a = Array.from({ length: 1000 }, (_, id) => ({
+    id,
+    version: 'v1',
+    expected: true,
+    prediction: id >= 40,
+  }))
+  const b = a.map((r) => ({ ...r, prediction: r.id < 40 || r.id >= 60 }))
+  const diff = predictions(a, b.reverse())
+  const better = diff.filter((r) => r.status === 'Newly correct')
+  const worse = diff.filter((r) => r.status === 'Newly incorrect')
+  assert.equal(better.length, 40)
+  assert.equal(worse.length, 20)
+  assert.equal((100 * (better.length - worse.length)) / diff.length, 2)
+  b[0].version = 'v2'
+  assert.equal(predictions(a, b).filter((r) => r.status === 'Unmatched').length, 2)
+})
+test('B04 · a proposed variation, three seed results, aggregate and question evidence', async (t) => {
+  const { ctx } = fixture(t),
+    config = { dropout: 0.3, lr: 0.005 },
+    data = ctx.read()
+  const q = await ctx.dispatch('note', { kind: 'question', text: 'Does dropout help?' })
+  const plan = await ctx.dispatch('queue.propose', { config, baseline: data.baseline })
+  assert.deepEqual(plan.config, config)
+  const ids = []
+  for (const seed of [11, 12, 13]) {
+    const run = await ctx.dispatch('run.register', { seed, config })
+    ids.push(run.id)
+    await ctx.dispatch('run.metric', { run: run.id, epoch: 1, values: { val_accuracy: 80 + seed } })
+    await ctx.dispatch('run.finalize', { run: run.id })
+  }
+  const stats = statistics(
+    ctx.read().runs.filter((r) => ids.includes(r.id)),
+    metric(data),
+  )
+  assert.equal(stats.n, 3)
+  assert.equal(stats.mean, 92)
+  assert.equal(stats.sd, 1)
+  const note = await ctx.dispatch('note', {
+    kind: 'conclusion',
+    subject: q.id,
+    text: 'Check matched baselines',
+    evidence: ids.map((run_id) => ({ run_id, metric: data.metric })),
+  })
+  assert.deepEqual(
+    note.evidence.map((e) => e.value),
+    [91, 92, 93],
+  )
+})
+test('Calculated fields never execute input, preserve missing data and version changes', async (t) => {
+  const { ctx } = fixture(t),
+    item = {
+      key: 'reward',
+      name: 'Reward',
+      direction: 'max',
+      precision: 2,
+      formula: 'val_accuracy - 10 * val_loss',
+    }
+  assert.throws(() => calculate('process.exit(1)', {}))
+  assert.equal(calculate('1 / 0', {}), null)
+  assert.equal(calculate('x+y', { x: 1 }), null)
+  await ctx.dispatch('metric', item)
+  const p = ctx.read()
+  assert.equal(+score(p.runs[2], item).toFixed(2), 93.08)
+  await ctx.dispatch('metric', { ...item, formula: 'val_accuracy/2' })
+  assert.equal(ctx.read().metricHistory[0].formula, item.formula)
+  await assert.rejects(ctx.dispatch('metric', { ...item, key: 'val_accuracy' }))
+})
+test('Rerun tolerance is auditable and later failures preserve an earlier verification', async (t) => {
+  const { ctx } = fixture(t)
+  ctx.edit((p) => {
+    const r = structuredClone(p.runs[2])
+    r.id = 'R008'
+    p.runs.push(r)
+  })
+  const request = { run: 'R006', repeat: 'R008', tolerance: 0.25, metric: 'val_accuracy' }
+  assert.equal((await ctx.dispatch('verify', request)).status, 'Exact match')
+  assert.equal((await ctx.dispatch('verify', { ...request, repeat: 'R007' })).status, 'Inconclusive')
+  assert.equal(ctx.read().runs[2].verification.status, 'Exact match')
+  assert.equal(ctx.read().runs[2].checks.length, 2)
+})

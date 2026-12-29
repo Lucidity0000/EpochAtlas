@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""WSL bridge to the Windows catalog. Never opens SQLite through a network path."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+def windows(value):
+    if not value or not isinstance(value, str):
+        return value
+    if value.startswith("\\\\") or (len(value) > 2 and value[1] == ":"):
+        return value
+    return subprocess.check_output(["wslpath", "-w", str(Path(value).absolute())],
+                                   text=True).rstrip("\r\n")
+
+
+def rewrite(obj):
+    for key in ("root", "path", "output", "cwd", "destination", "restoreDestination"):
+        if key in obj:
+            obj[key] = windows(obj[key])
+    for key in ("files", "inputs"):
+        if key in obj:
+            obj[key] = [rewrite(item) if isinstance(item, dict) else windows(item)
+                        for item in obj[key]]
+    return obj
+
+
+def main(argv):
+    if not os.getenv("WSL_DISTRO_NAME"):
+        sys.exit("Run this helper inside a WSL distribution.")
+    folder = Path(os.getenv("MLM_WINDOWS_DIR", Path(__file__).resolve().parent))
+    runtime = folder / "MLManager.exe"
+    cli = folder / "resources" / "app" / "cli.mjs"
+    if not runtime.is_file() or not cli.is_file():
+        sys.exit("Set MLM_WINDOWS_DIR to the extracted Windows package directory in WSL.")
+    before = argv[:argv.index("--")] if "--" in argv else argv[:]
+    after = argv[len(before) + 1:]
+    stdin = None
+    cwd = os.getcwd()
+    for i, token in enumerate(before):
+        if token in ("--cwd", "--root", "--path", "--output", "--destination", "--restore-destination"):
+            if token == "--cwd":
+                cwd = str(Path(before[i + 1]).absolute())
+            before[i + 1] = windows(before[i + 1])
+        if token == "--inputs":
+            before[i + 1] = ",".join(windows(x) for x in before[i + 1].split(","))
+    if before and before[0] == "scan" and len(before) > 1 and not before[1].startswith("--"):
+        if before[1] not in ("import", "status", "start", "watch", "reconcile", "export", "formats"):
+            before[1] = windows(before[1])
+    if len(before) >= 3 and before[0] == "call" and (before[2] == "-" or before[2].startswith("{")):
+        payload = json.load(sys.stdin) if before[2] == "-" else json.loads(before[2])
+        stdin = json.dumps(rewrite(payload)).encode()
+        before[2] = "-"
+    if after:
+        if before[0] != "run":
+            sys.exit("Use mlm-wsl run for Linux commands.")
+        if "--cwd" not in before:
+            before.extend(["--cwd", windows(cwd)])
+        before += ["--", "wsl.exe", "--distribution", os.environ["WSL_DISTRO_NAME"],
+                   "--cd", cwd, "--exec", *after]
+    env = os.environ.copy()
+    env["ELECTRON_RUN_AS_NODE"] = "1"
+    env["WSLENV"] = ":".join(filter(None, [env.get("WSLENV"), "ELECTRON_RUN_AS_NODE/w"]))
+    return subprocess.run([str(runtime), windows(str(cli)), *before], env=env, input=stdin).returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

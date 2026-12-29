@@ -1,0 +1,41 @@
+.machineBar {
+  height: 5px;
+  background: var(--soft);
+  border-radius: 6px;
+  overflow: hidden;
+  width: 100%;
+  margin-top: 7px;
+}
+.machineBar i {
+  height: 100%;
+  display: block;
+  border-radius: inherit;
+  background: var(--brand);
+  transition: width 0.35s;
+}
+.jobName {
+  max-width: 285px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.jobName button {
+  text-align: left;
+}
+.alertRow,
+.autoCommand {
+  background: var(--soft);
+  border: 1px solid var(--border);
+  padding: 13px 16px;
+  border-radius: 10px;
+}
+.alertRow p {
+  margin: 6px 0;
+  font-size: 13px;
+}
+.autoCommand h3 {
+  font-size: 13px;
+  margin-bottom: 5px;
+}
+.autoCommand code {
+  color: var(--muted);
+}
