@@ -1,6 +1,8 @@
-# ML Experiment Manager
+# EpochAtlas
 
 An offline desktop catalog for existing training folders, new attempts, experiment comparisons and reviewed backups. **Version 1.0.0-rc.1** is an unsigned release candidate for x64. Use a separate backup of valuable training data. See [verification and limitations](STATUS.md) before using the storage tools.
+
+The desktop, CLI and Python SDK now use the EpochAtlas name. Existing `mlm` scripts, `MLM_*` variables, the `mlm-wsl` bridge and local catalogs remain compatible. The original project specification retains its working title.
 
 ## Start the desktop
 
@@ -8,27 +10,27 @@ Both installers and both portable archives include the desktop runtime. Keep the
 
 | Platform | Steps |
 | --- | --- |
-| Windows 10/11 x64 | Run **MLManager-Windows-x64-Setup.exe** and launch **ML Experiment Manager** from Start, or extract the entire ZIP and open **MLManager.exe**. The CLI is **mlm.cmd**. The package is unsigned. Windows may display a publisher warning. |
-| Linux or Ubuntu x64 | On Ubuntu install the amd64 package below. For portable use extract the tarball on an executable filesystem. From the extracted folder run **./MLManager** as your normal user. The CLI is **./mlm**. A graphical session and normal Chromium libraries are required. |
+| Windows 10/11 x64 | Run **EpochAtlas-Windows-x64-Setup.exe** and launch **EpochAtlas** from Start, or extract the entire ZIP and open **EpochAtlas.exe**. The CLI is **epochatlas.cmd** or **mlm.cmd**. The package is unsigned. Windows may display a publisher warning. |
+| Linux or Ubuntu x64 | On Ubuntu install the amd64 package below. For portable use extract the tarball on an executable filesystem. From the extracted folder run **./EpochAtlas** as your normal user. The CLI is **./epochatlas** or **./mlm**. A graphical session and normal Chromium libraries are required. |
 | Windows with WSL 2 | Start the Windows application and use **mlm-wsl** from your distribution. See [WSL instructions](AGENTS-GUIDE.md#connect-wsl-2). |
 
-For a per-user Windows installation, the default directory is `%LOCALAPPDATA%\Programs\MLManager`. Close the app and finish active commands before installing an update. Use Windows Installed apps to uninstall. The installer includes an optional desktop shortcut. The catalog stays under your profile.
+For a per-user Windows installation, the default directory is `%LOCALAPPDATA%\Programs\EpochAtlas`. Close the app and finish active commands before installing an update. Use Windows Installed apps to uninstall. The installer includes an optional desktop shortcut. The catalog stays under your profile.
 
 On Ubuntu 22.04 or 24.04, run these commands from the download directory as a normal user.
 
 ```sh
-sudo apt install ./MLManager-Ubuntu-amd64.deb
-ml-manager
+sudo apt install ./EpochAtlas-Ubuntu-amd64.deb
+epochatlas-desktop
 ```
 
-The package installs to `/opt/ml-manager` with `ml-manager` and `mlm` launchers. On compatible AppArmor 4 systems it enables Chromium user namespaces for the installed executable only. To remove the application, use `sudo apt remove ml-manager`. The catalog remains in your home directory.
+The package installs to `/opt/epochatlas` with the `epochatlas-desktop` launcher and `epochatlas` CLI. On compatible AppArmor 4 systems it enables Chromium user namespaces for the installed executable only. To remove the application, use `sudo apt remove epochatlas`. The catalog remains in your home directory.
 
 For the Linux portable build, run
 
 ```sh
-tar -xzf MLManager-Linux-x64.tar.gz
-cd MLManager
-./MLManager
+tar -xzf EpochAtlas-Linux-x64.tar.gz
+cd EpochAtlas
+./EpochAtlas
 ```
 
 Some Linux installations restrict Chromium user namespaces for unpackaged apps. If the desktop cannot start its sandbox, run `./mlm serve` and open the private loopback URL it prints in a trusted local browser. Enter paths directly in this mode. Do not share that URL or forward its port. Leave the terminal open during use. This fallback uses the same local records.
@@ -93,4 +95,4 @@ npm start
 
 `npm start` prints a private URL for browser mode. `npm run desktop` uses Electron. To exercise the browser workflow separately, install Playwright for Python and run `python3 test/desktop.py`. Point `CHROMIUM` at an installed Chromium executable if it is not at `/usr/bin/chromium`.
 
-On a Linux x64 build host with curl, tar, unzip, zip and dpkg-deb, `npm run package` builds both installers and both portable archives under `out/`. It checks the Electron runtimes and NSIS tool archive against pinned checksums. Use `python3 test/release.py` with full 7-Zip, file and the required desktop libraries to compare the installed payloads and launch both extracted Linux builds. To test an extracted package with the CPU example, run `python3 test/packaged.py /path/to/MLManager` from the checkout. The package script uses a new assembly directory under `.runtime/` on each run. Keep these build directories out of source control.
+On a Linux x64 build host with curl, tar, unzip, zip and dpkg-deb, `npm run package` builds both installers and both portable archives under `out/`. It checks the Electron runtimes and NSIS tool archive against pinned checksums. Use `python3 test/release.py` with full 7-Zip, file and the required desktop libraries to compare the installed payloads and launch both extracted Linux builds. To test an extracted package with the CPU example, run `python3 test/packaged.py /path/to/EpochAtlas` from the checkout. The package script uses a new assembly directory under `.runtime/` on each run. Keep these build directories out of source control.

@@ -1,6 +1,6 @@
 ---
-name: ml-experiment-manager
-description: Use the local ML Experiment Manager CLI or MCP to inspect attempts, compare checkpoints, record observations and submit evidence-linked proposals in an existing project.
+name: epochatlas
+description: Use the local EpochAtlas CLI or MCP to inspect attempts, compare checkpoints, record observations and submit evidence-linked proposals in an existing project.
 ---
 
 Confirm the project ID from the researcher or session. The built-in transformer project contains fictional examples. Prefer the project-scoped MCP server when configured, or use the local mlm command. Never use the human flag, edit the database, or escalate permissions yourself.

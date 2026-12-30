@@ -1,10 +1,11 @@
 {
-  "name": "ml-experiment-manager",
+  "name": "epochatlas",
   "version": "1.0.0-rc.1",
   "private": true,
   "type": "module",
   "main": "desktop.cjs",
   "bin": {
+    "epochatlas": "./cli.mjs",
     "mlm": "./cli.mjs"
   },
   "scripts": {

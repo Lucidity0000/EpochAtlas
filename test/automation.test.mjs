@@ -50,7 +50,7 @@ test('CLI reads, plot export, permission boundary and safe skill installation', 
   await assert.rejects(invoke('call', 'run.register', '{"human":true}'), /Permission denied/)
   const installed = JSON.parse(await invoke('skill', 'install', '--tool', 'both', '--human'))
   for (const item of installed)
-    assert.match(fs.readFileSync(item.dest, 'utf8'), /name: ml-experiment-manager/)
+    assert.match(fs.readFileSync(item.dest, 'utf8'), /name: epochatlas/)
   assert.match(await invoke('skill', 'install', '--tool', 'codex', '--human'), /left unchanged/)
 })
 

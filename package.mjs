@@ -43,11 +43,11 @@ for (const platform of platforms) {
   }
   if (sha(runtime) !== checks[archive]) throw Error('Electron runtime checksum mismatch')
   const stage = mkdtempSync(resolve('.runtime/assemble-'))
-  const root = join(stage, 'MLManager')
+  const root = join(stage, 'EpochAtlas')
   execFileSync('unzip', ['-qo', runtime, '-d', root])
   renameSync(
     join(root, windows ? 'electron.exe' : 'electron'),
-    join(root, windows ? 'MLManager.exe' : 'MLManager'),
+    join(root, windows ? 'EpochAtlas.exe' : 'EpochAtlas'),
   )
   const dir = join(root, 'resources/app')
   mkdirSync(dir, { recursive: true })
@@ -89,27 +89,29 @@ for (const platform of platforms) {
   if (windows) {
     writeFileSync(
       join(root, 'mlm.cmd'),
-      '@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"%~dp0MLManager.exe" "%~dp0resources\\app\\cli.mjs" %*\r\n',
+      '@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"%~dp0EpochAtlas.exe" "%~dp0resources\\app\\cli.mjs" %*\r\n',
     )
+    cpSync(join(root, 'mlm.cmd'), join(root, 'epochatlas.cmd'))
     cpSync('mlm-wsl', join(root, 'mlm-wsl'))
   } else {
     writeFileSync(
       join(root, 'mlm'),
-      '#!/bin/sh\nDIR="$(dirname "$(readlink -f "$0")")"\nexport ELECTRON_RUN_AS_NODE=1\nexec "$DIR/MLManager" "$DIR/resources/app/cli.mjs" "$@"\n',
+      '#!/bin/sh\nDIR="$(dirname "$(readlink -f "$0")")"\nexport ELECTRON_RUN_AS_NODE=1\nexec "$DIR/EpochAtlas" "$DIR/resources/app/cli.mjs" "$@"\n',
       { mode: 0o755 },
     )
-    for (const file of ['MLManager', 'mlm', 'chrome_crashpad_handler', 'chrome-sandbox'])
+    cpSync(join(root, 'mlm'), join(root, 'epochatlas'))
+    for (const file of ['epochatlas', 'EpochAtlas', 'mlm', 'chrome_crashpad_handler', 'chrome-sandbox'])
       chmodSync(join(root, file), 0o755)
   }
   normalize(root)
   const installer = windows ? setup(root, stage, out) : ubuntu(root, stage, out)
   console.log(sha(installer), installer)
-  const output = join(out, windows ? 'MLManager-Windows-x64.zip' : 'MLManager-Linux-x64.tar.gz')
+  const output = join(out, windows ? 'EpochAtlas-Windows-x64.zip' : 'EpochAtlas-Linux-x64.tar.gz')
   if (windows) {
     const archive = join(stage, 'windows.zip')
-    execFileSync('zip', ['-q', '-r', '-1', archive, 'MLManager'], { cwd: stage })
+    execFileSync('zip', ['-q', '-r', '-1', archive, 'EpochAtlas'], { cwd: stage })
     renameSync(archive, output)
   } else
-    execFileSync('tar', ['-czf', output, 'MLManager'], { cwd: stage, env: { ...process.env, GZIP: '-1' } })
+    execFileSync('tar', ['-czf', output, 'EpochAtlas'], { cwd: stage, env: { ...process.env, GZIP: '-1' } })
   console.log(sha(output), output)
 }

@@ -255,7 +255,7 @@ function App({ prefs }) {
         <aside>
           <button className="brand" onClick={() => go('Projects')} title="All projects">
             <img src="/icon.svg" width="38" alt="" />
-            <span>ML Manager</span>
+            <span>EpochAtlas</span>
           </button>
           <button className="switcher" onClick={() => show({ type: 'projects' })} title="Switch project">
             <Folder size={17} />

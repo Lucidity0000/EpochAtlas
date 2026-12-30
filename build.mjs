@@ -19,7 +19,7 @@ for (const input of Object.keys(result.metafile.inputs)) {
   if (m) dependencies.add(m[1])
 }
 const notices = [
-  'ML Experiment Manager · third-party notices',
+  'EpochAtlas · third-party notices',
   'The Electron and Chromium licenses accompany the desktop runtime.',
 ]
 for (const folder of [...dependencies].sort()) {

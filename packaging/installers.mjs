@@ -23,14 +23,21 @@ export function normalize(root) {
       fs.chmodSync(
         file,
         st.isDirectory() ||
-          ['MLManager', 'mlm', 'chrome-sandbox', 'chrome_crashpad_handler', 'mlm-wsl'].includes(name)
+          [
+            'EpochAtlas',
+            'epochatlas',
+            'mlm',
+            'chrome-sandbox',
+            'chrome_crashpad_handler',
+            'mlm-wsl',
+          ].includes(name)
           ? 0o755
           : 0o644,
       )
   })
 }
 export function windows(root, stage, out) {
-  const file = path.join(root, 'MLManager.exe')
+  const file = path.join(root, 'EpochAtlas.exe')
   const exe = NtExecutable.from(fs.readFileSync(file))
   const res = NtExecutableResource.from(exe)
   const group = Resource.IconGroupEntry.fromEntries(res.entries)[0]
@@ -47,13 +54,13 @@ export function windows(root, stage, out) {
   info.setStringValues(
     { lang: 1033, codepage: 1200 },
     {
-      FileDescription: 'ML Experiment Manager',
-      ProductName: 'ML Experiment Manager',
+      FileDescription: 'EpochAtlas',
+      ProductName: 'EpochAtlas',
       FileVersion: version,
       ProductVersion: version,
-      CompanyName: 'ML Experiment Manager contributors',
-      OriginalFilename: 'MLManager.exe',
-      InternalName: 'MLManager',
+      CompanyName: 'EpochAtlas contributors',
+      OriginalFilename: 'EpochAtlas.exe',
+      InternalName: 'EpochAtlas',
     },
   )
   info.outputToResourceEntries(res.entries)
@@ -97,7 +104,7 @@ export function windows(root, stage, out) {
   })
   const files = path.join(stage, 'uninstall.nsh')
   fs.writeFileSync(files, [...lines, ...dirs.reverse()].join('\n') + '\n')
-  const output = path.join(out, 'MLManager-Windows-x64-Setup.exe')
+  const output = path.join(out, 'EpochAtlas-Windows-x64-Setup.exe')
   execFileSync(
     nsisCompiler,
     [
@@ -123,21 +130,22 @@ export function ubuntu(root, stage, out) {
     fs.writeFileSync(file, text)
     fs.chmodSync(file, mode)
   }
-  fs.cpSync(root, path.join(pkg, 'opt/ml-manager'), { recursive: true })
+  fs.cpSync(root, path.join(pkg, 'opt/epochatlas'), { recursive: true })
   fs.mkdirSync(path.join(pkg, 'usr/bin'), { recursive: true })
   for (const [cmd, file] of [
     ['mlm', 'mlm'],
-    ['ml-manager', 'MLManager'],
+    ['epochatlas', 'epochatlas'],
+    ['epochatlas-desktop', 'EpochAtlas'],
   ])
-    fs.symlinkSync('/opt/ml-manager/' + file, path.join(pkg, 'usr/bin', cmd))
+    fs.symlinkSync('/opt/epochatlas/' + file, path.join(pkg, 'usr/bin', cmd))
   let size = 0
   visit(root, (_name, _file, stat) => (size += stat.size))
   write(
     'DEBIAN/control',
-    `Package: ml-manager
+    `Package: epochatlas
 Version: ${version.replace('-', '~')}
 Architecture: amd64
-Maintainer: ML Experiment Manager contributors <maintainers@ml-manager.invalid>
+Maintainer: EpochAtlas contributors <maintainers@epochatlas.invalid>
 Section: science
 Priority: optional
 Installed-Size: ${Math.ceil(size / 1024)}
@@ -149,25 +157,25 @@ Description: Local catalog for machine learning experiments
 `,
   )
   write(
-    'usr/share/applications/ml-manager.desktop',
+    'usr/share/applications/epochatlas.desktop',
     `[Desktop Entry]
 Type=Application
-Name=ML Experiment Manager
+Name=EpochAtlas
 Comment=Track experiments and manage checkpoints
-Exec=/opt/ml-manager/MLManager
-Icon=ml-manager
+Exec=/opt/epochatlas/EpochAtlas
+Icon=epochatlas
 Terminal=false
 Categories=Science;Development;
-StartupWMClass=ml-experiment-manager
+StartupWMClass=epochatlas
 `,
   )
-  write('usr/share/pixmaps/ml-manager.png', fs.readFileSync('web/icon.png'))
+  write('usr/share/pixmaps/epochatlas.png', fs.readFileSync('web/icon.png'))
   // Ubuntu 24.04 restricts unprivileged user namespaces. Scope permission to this root-owned executable.
   write(
-    'usr/share/ml-manager/apparmor',
+    'usr/share/epochatlas/apparmor',
     `abi <abi/4.0>,
 include <tunables/global>
-profile ml-manager /opt/ml-manager/MLManager flags=(unconfined) {
+profile epochatlas /opt/epochatlas/EpochAtlas flags=(unconfined) {
   userns,
 }
 `,
@@ -176,9 +184,9 @@ profile ml-manager /opt/ml-manager/MLManager flags=(unconfined) {
     'DEBIAN/postinst',
     `#!/bin/sh
 set -e
-if [ "$1" = configure ] && [ -f /etc/apparmor.d/abi/4.0 ] && [ ! -e /etc/apparmor.d/opt.ml-manager.MLManager ] && command -v apparmor_parser >/dev/null && [ -d /sys/kernel/security/apparmor ]; then
-  install -m644 /usr/share/ml-manager/apparmor /etc/apparmor.d/opt.ml-manager.MLManager
-  apparmor_parser -r /etc/apparmor.d/opt.ml-manager.MLManager
+if [ "$1" = configure ] && [ -f /etc/apparmor.d/abi/4.0 ] && [ ! -e /etc/apparmor.d/opt.epochatlas.EpochAtlas ] && command -v apparmor_parser >/dev/null && [ -d /sys/kernel/security/apparmor ]; then
+  install -m644 /usr/share/epochatlas/apparmor /etc/apparmor.d/opt.epochatlas.EpochAtlas
+  apparmor_parser -r /etc/apparmor.d/opt.epochatlas.EpochAtlas
 fi
 `,
     0o755,
@@ -187,11 +195,11 @@ fi
     'DEBIAN/prerm',
     `#!/bin/sh
 set -e
-if [ "$1" = remove ] && cmp -s /usr/share/ml-manager/apparmor /etc/apparmor.d/opt.ml-manager.MLManager; then
+if [ "$1" = remove ] && cmp -s /usr/share/epochatlas/apparmor /etc/apparmor.d/opt.epochatlas.EpochAtlas; then
   if command -v apparmor_parser >/dev/null && [ -d /sys/kernel/security/apparmor ]; then
-    apparmor_parser -R /etc/apparmor.d/opt.ml-manager.MLManager || true
+    apparmor_parser -R /etc/apparmor.d/opt.epochatlas.EpochAtlas || true
   fi
-  unlink /etc/apparmor.d/opt.ml-manager.MLManager
+  unlink /etc/apparmor.d/opt.epochatlas.EpochAtlas
 fi
 `,
     0o755,
@@ -199,7 +207,7 @@ fi
   visit(pkg, (_name, file, st) => {
     if (st.isDirectory()) fs.chmodSync(file, 0o755)
   })
-  const output = path.join(out, 'MLManager-Ubuntu-amd64.deb')
+  const output = path.join(out, 'EpochAtlas-Ubuntu-amd64.deb')
   execFileSync('dpkg-deb', ['--root-owner-group', '-Zxz', '-z1', '--build', pkg, output], {
     stdio: 'inherit',
   })

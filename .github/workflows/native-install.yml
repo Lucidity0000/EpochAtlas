@@ -45,13 +45,13 @@ jobs:
           npm run package
           python test/release.py --no-smoke
           cd out
-          sha256sum MLManager-Ubuntu-amd64.deb MLManager-Windows-x64-Setup.exe > native-installers.sha256
+          sha256sum EpochAtlas-Ubuntu-amd64.deb EpochAtlas-Windows-x64-Setup.exe > native-installers.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: native-installers
           path: |
-            out/MLManager-Ubuntu-amd64.deb
-            out/MLManager-Windows-x64-Setup.exe
+            out/EpochAtlas-Ubuntu-amd64.deb
+            out/EpochAtlas-Windows-x64-Setup.exe
             out/native-installers.sha256
           if-no-files-found: error
           compression-level: 0

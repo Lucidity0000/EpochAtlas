@@ -1,6 +1,6 @@
 # Verification and release status
 
-**ML Experiment Manager 1.0.0-rc.1** targets Windows x64 and Linux x64, including Ubuntu amd64. The deliverables are unsigned. Native installer qualification, hardware checks and live-service tests remain open. The included [specification](SPEC.md) defines the acceptance scenarios.
+**EpochAtlas 1.0.0-rc.1** targets Windows x64 and Linux x64, including Ubuntu amd64. The deliverables are unsigned. Native installer qualification, hardware checks and live-service tests remain open. The included [specification](SPEC.md) defines the acceptance scenarios.
 
 ## Evidence from the Linux build host
 

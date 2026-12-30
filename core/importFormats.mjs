@@ -28,7 +28,7 @@ export const formats = [
     'Numeric observations and metadata. Map source columns to metric keys or epoch, step and time.',
   ],
   [
-    'ML Experiment Manager',
+    'EpochAtlas',
     'Run sidecars, checkpoint members and evidence IDs. Exports do not contain weights.',
   ],
 ].map(([name, reads]) => ({ name, reads }))

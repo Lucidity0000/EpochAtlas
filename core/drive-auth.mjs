@@ -209,11 +209,11 @@ export async function authorize(ctx, a) {
     }
     const code = url.searchParams.get('code')
     if (url.searchParams.has('error') || !code || code.length > 4096) {
-      res.end('Sign-in declined. Return to ML Manager.')
+      res.end('Sign-in declined. Return to EpochAtlas.')
       result.reject(Error('Google sign-in was declined.'))
       return
     }
-    res.end('Response received. Close this tab and return to ML Manager.')
+    res.end('Response received. Close this tab and return to EpochAtlas.')
     result.resolve(code)
   })
   // Attach a rejection handler while binding, so cancellation is safe on every path.

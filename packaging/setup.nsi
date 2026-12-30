@@ -1,39 +1,39 @@
 Unicode true
 RequestExecutionLevel user
-Name "ML Experiment Manager"
+Name "EpochAtlas"
 OutFile "${OUTPUT}"
-InstallDir "$LOCALAPPDATA\Programs\MLManager"
+InstallDir "$LOCALAPPDATA\Programs\EpochAtlas"
 ShowInstDetails show
 ShowUninstDetails show
 SetCompressor zlib
 Icon "${APP_ICON}"
 UninstallIcon "${APP_ICON}"
 VIProductVersion "${NUMERIC}"
-VIAddVersionKey "ProductName" "ML Experiment Manager"
-VIAddVersionKey "FileDescription" "ML Experiment Manager per-user setup"
+VIAddVersionKey "ProductName" "EpochAtlas"
+VIAddVersionKey "FileDescription" "EpochAtlas per-user setup"
 VIAddVersionKey "FileVersion" "${VERSION}"
-VIAddVersionKey "LegalCopyright" "ML Experiment Manager contributors"
-!define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MLManager"
+VIAddVersionKey "LegalCopyright" "EpochAtlas contributors"
+!define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\EpochAtlas"
 Page components
 Page instfiles
 UninstPage uninstConfirm
 UninstPage instfiles
 
 Function .onInit
-  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\MLManager"
+  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\EpochAtlas"
   SetShellVarContext current
 FunctionEnd
 
-Section "ML Experiment Manager" Main
+Section "EpochAtlas" Main
   SectionIn RO
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File /r "${SOURCE}/*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  CreateShortcut "$SMPROGRAMS\ML Experiment Manager.lnk" "$INSTDIR\MLManager.exe"
-  WriteRegStr HKCU "${REGKEY}" "DisplayName" "ML Experiment Manager"
+  CreateShortcut "$SMPROGRAMS\EpochAtlas.lnk" "$INSTDIR\EpochAtlas.exe"
+  WriteRegStr HKCU "${REGKEY}" "DisplayName" "EpochAtlas"
   WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\MLManager.exe"
+  WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\EpochAtlas.exe"
   WriteRegStr HKCU "${REGKEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${REGKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${REGKEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
@@ -42,13 +42,13 @@ Section "ML Experiment Manager" Main
   WriteRegDWORD HKCU "${REGKEY}" "EstimatedSize" ${KB}
 SectionEnd
 Section /o "Desktop shortcut"
-  CreateShortcut "$DESKTOP\ML Experiment Manager.lnk" "$INSTDIR\MLManager.exe"
+  CreateShortcut "$DESKTOP\EpochAtlas.lnk" "$INSTDIR\EpochAtlas.exe"
 SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
-  Delete "$SMPROGRAMS\ML Experiment Manager.lnk"
-  Delete "$DESKTOP\ML Experiment Manager.lnk"
+  Delete "$SMPROGRAMS\EpochAtlas.lnk"
+  Delete "$DESKTOP\EpochAtlas.lnk"
   !include "${REMOVE_FILES}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

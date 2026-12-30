@@ -48,7 +48,7 @@ export function connect(home, summarize) {
   const current = () => db.prepare('PRAGMA user_version').get().user_version
   if (current() > schema) {
     db.close()
-    throw Error('This catalog was created by a newer version of ML Manager. Update before opening it.')
+    throw Error('This catalog was created by a newer version of EpochAtlas. Update before opening it.')
   }
   db.exec('PRAGMA journal_mode=WAL;')
   const transact = (fn, write = false) => {

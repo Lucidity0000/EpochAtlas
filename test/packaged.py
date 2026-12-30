@@ -9,7 +9,7 @@ import tempfile
 
 def verify(root, home):
     win = sys.platform == "win32"
-    executable = root / ("MLManager.exe" if win else "MLManager")
+    executable = root / ("EpochAtlas.exe" if win else "EpochAtlas")
     env = dict(os.environ, MLM_HOME=str(home / "catalog"), PYTHONDONTWRITEBYTECODE="1")
     # Windows .cmd interpolation is deliberately avoided for arbitrary command arguments.
     command = [str(executable), str(root / "resources/app/cli.mjs")] if win else [str(root / "mlm")]

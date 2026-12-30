@@ -1,7 +1,7 @@
 const { app, BrowserWindow, dialog, Menu, Notification, safeStorage, shell } = require('electron')
 const path = require('node:path')
-app.setName('ML Experiment Manager')
-if (process.platform === 'win32') app.setAppUserModelId('MLExperimentManager.Desktop')
+app.setName('EpochAtlas')
+if (process.platform === 'win32') app.setAppUserModelId('EpochAtlas.Desktop')
 let window, server
 const seen = new Map()
 if (!app.requestSingleInstanceLock()) app.quit()
@@ -68,7 +68,7 @@ else {
       })
       Menu.setApplicationMenu(null)
       window = new BrowserWindow({
-        title: 'ML Experiment Manager',
+        title: 'EpochAtlas',
         width: 1480,
         height: 972,
         minWidth: 930,

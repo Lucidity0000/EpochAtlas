@@ -31,7 +31,7 @@ def main(argv):
     if not os.getenv("WSL_DISTRO_NAME"):
         sys.exit("Run this helper inside a WSL distribution.")
     folder = Path(os.getenv("MLM_WINDOWS_DIR", Path(__file__).resolve().parent))
-    runtime = folder / "MLManager.exe"
+    runtime = folder / "EpochAtlas.exe"
     cli = folder / "resources" / "app" / "cli.mjs"
     if not runtime.is_file() or not cli.is_file():
         sys.exit("Set MLM_WINDOWS_DIR to the extracted Windows package directory in WSL.")

@@ -1,5 +1,7 @@
 # Python recorder and execution guide
 
+Use `from epochatlas import Run, replay` with the SDK folder on your Python path. The `mlm` import remains supported.
+
 The recorder works with the Python standard library. Put the `sdk` folder on your Python module path or copy `mlm.py` alongside your training script. Managed launches set the project ID, run ID and paths for the CLI automatically.
 
 ```python

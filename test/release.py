@@ -49,7 +49,7 @@ def compare(portable, installed):
 
 
 def check(tmp, seven, smoke):
-    deb = OUT / "MLManager-Ubuntu-amd64.deb"
+    deb = OUT / "EpochAtlas-Ubuntu-amd64.deb"
     assert run("dpkg-deb", "-f", deb, "Architecture").strip() == b"amd64"
     run("dpkg-deb", "-x", deb, tmp / "debian")
     run("dpkg-deb", "-e", deb, tmp / "control")
@@ -57,24 +57,24 @@ def check(tmp, seven, smoke):
         run("sh", "-n", tmp / "control" / script)
     linux = tmp / "Linux"
     linux.mkdir()
-    run("tar", "-xzf", OUT / "MLManager-Linux-x64.tar.gz", "-C", linux)
-    directory = tmp / "debian/opt/ml-manager"
-    compare(linux / "MLManager", directory)
-    for executable in ("MLManager", "mlm", "chrome_crashpad_handler"):
+    run("tar", "-xzf", OUT / "EpochAtlas-Linux-x64.tar.gz", "-C", linux)
+    directory = tmp / "debian/opt/epochatlas"
+    compare(linux / "EpochAtlas", directory)
+    for executable in ("EpochAtlas", "mlm", "chrome_crashpad_handler"):
         assert (directory / executable).stat().st_mode & 0o005 == 0o005
-    assert os.readlink(tmp / "debian/usr/bin/mlm") == "/opt/ml-manager/mlm"
+    assert os.readlink(tmp / "debian/usr/bin/mlm") == "/opt/epochatlas/mlm"
     win = tmp / "Windows"
-    with ZipFile(OUT / "MLManager-Windows-x64.zip") as z:
+    with ZipFile(OUT / "EpochAtlas-Windows-x64.zip") as z:
         assert z.testzip() is None
         z.extractall(win)
     nsi = tmp / "nsis"
-    run(seven, "x", "-o" + str(nsi), OUT / "MLManager-Windows-x64-Setup.exe")
-    compare(win / "MLManager", nsi)
-    exe = run("file", nsi / "MLManager.exe").decode()
+    run(seven, "x", "-o" + str(nsi), OUT / "EpochAtlas-Windows-x64-Setup.exe")
+    compare(win / "EpochAtlas", nsi)
+    exe = run("file", nsi / "EpochAtlas.exe").decode()
     assert "PE32+" in exe and "x86-64" in exe, exe
     print("Windows x64 executable and setup payload verified")
     if smoke:
-        for name, root in (("deb", directory), ("tar", linux / "MLManager")):
+        for name, root in (("deb", directory), ("tar", linux / "EpochAtlas")):
             verify(root, tmp / (name + " private home"))
 
 
@@ -85,5 +85,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not args.seven:
         parser.error("Provide full 7-Zip with NSIS support via --seven")
-    with tempfile.TemporaryDirectory(prefix="ML Manager package check ") as tmp:
+    with tempfile.TemporaryDirectory(prefix="EpochAtlas package check ") as tmp:
         check(Path(tmp), args.seven, not args.no_smoke)

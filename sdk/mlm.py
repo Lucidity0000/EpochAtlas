@@ -1,4 +1,4 @@
-"""Optional standard library SDK for ML Experiment Manager.
+"""Optional standard library SDK for EpochAtlas.
 
 An attached recorder joins the attempt started by "mlm run". Standalone
 recorders can also buffer per-job events while away from the workstation.

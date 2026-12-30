@@ -52,16 +52,16 @@ def main():
     package = Path(__file__).resolve().parents[1] / "out"
     win = sys.platform == "win32"
     if win:
-        installer = checked_installer(package, "MLManager-Windows-x64-Setup.exe")
-        root = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "MLManager"
-        executable = root / "MLManager.exe"
+        installer = checked_installer(package, "EpochAtlas-Windows-x64-Setup.exe")
+        root = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "EpochAtlas"
+        executable = root / "EpochAtlas.exe"
         uninstall = root / "Uninstall.exe"
     elif sys.platform == "linux":
-        installer = checked_installer(package, "MLManager-Ubuntu-amd64.deb")
-        root = Path("/opt/ml-manager")
-        executable = root / "MLManager"
+        installer = checked_installer(package, "EpochAtlas-Ubuntu-amd64.deb")
+        root = Path("/opt/epochatlas")
+        executable = root / "EpochAtlas"
         package_name = subprocess.check_output(["dpkg-deb", "-f", installer, "Package"], text=True).strip()
-        assert package_name == "ml-manager"
+        assert package_name == "epochatlas"
         existing = subprocess.run(["dpkg-query", "-W", package_name], capture_output=True)
         if existing.returncode == 0:
             raise RuntimeError("Existing package on test host")
@@ -73,7 +73,7 @@ def main():
         invoke(installer, "/S")
     else:
         invoke("sudo", "apt-get", "install", "--no-install-recommends", "-y", installer)
-    with tempfile.TemporaryDirectory(prefix="ML Manager test ") as tmp:
+    with tempfile.TemporaryDirectory(prefix="EpochAtlas test ") as tmp:
         home = Path(tmp).resolve()
         try:
             assert executable.is_file()
@@ -84,7 +84,7 @@ def main():
             if win:
                 invoke(uninstall, "/S")
             else:
-                invoke("sudo", "apt-get", "remove", "-y", "ml-manager")
+                invoke("sudo", "apt-get", "remove", "-y", "epochatlas")
             # NSIS launches an uninstaller copy from the temporary directory.
             deadline = time.monotonic() + 90
             while executable.exists() and time.monotonic() < deadline:

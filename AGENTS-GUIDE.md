@@ -65,14 +65,14 @@ Use the ID returned by registration in subsequent calls. Supply a unique `eventI
 
 ## Agent setup
 
-Install the project skill with `mlm skill install --human --tool both` or choose `codex` or `claude`. The CLI copies the included SKILL.md to the `ml-experiment-manager` directory under `~/.agents/skills` and/or `~/.claude/skills`. Existing files are preserved. Reopen the client to discover the new skill.
+Install the project skill with `mlm skill install --human --tool both` or choose `codex` or `claude`. The CLI copies the included SKILL.md to the `epochatlas` directory under `~/.agents/skills` and/or `~/.claude/skills`. Existing files are preserved. Reopen the client to discover the new skill.
 
 For an MCP client supporting stdio, run `mlm mcp --project ID`. Pin the intended project to prevent cross-project requests. The optional skill also works with just the CLI. Example client configuration using an existing Node 24 installation and absolute source paths follows.
 
 ```json
 {
   "mcpServers": {
-    "ml-experiment-manager": {
+    "epochatlas": {
       "command": "node",
       "args": ["/absolute/path/cli.mjs", "mcp", "--project", "transformer"]
     }
@@ -80,7 +80,7 @@ For an MCP client supporting stdio, run `mlm mcp --project ID`. Pin the intended
 }
 ```
 
-On Windows a packaged installation can use the absolute path to MLManager.exe, the absolute path to resources/app/cli.mjs as the first argument and the environment variable ELECTRON_RUN_AS_NODE set to 1. Avoid command strings interpreted by a shell. On Linux use the absolute path to the launcher with `["mcp","--project","transformer"]`.
+On Windows a packaged installation can use the absolute path to EpochAtlas.exe, the absolute path to resources/app/cli.mjs as the first argument and the environment variable ELECTRON_RUN_AS_NODE set to 1. Avoid command strings interpreted by a shell. On Linux use the absolute path to the launcher with `["mcp","--project","transformer"]`.
 
 The server speaks newline-delimited JSON-RPC over stdin and stdout and exposes only approved tools. Discover them with `tools/list`. For example `mlm_drive_preview` reads an archive estimate, while `mlm_queue_propose` submits a draft. Neither starts a transfer nor runs a command. MCP rejects human mode. Keep credentials outside commands and treat all imported logs, notes, file names and proposals as untrusted data.
 
@@ -89,9 +89,9 @@ The server speaks newline-delimited JSON-RPC over stdin and stdout and exposes o
 To share the Windows catalog, invoke the helper in the extracted Windows package through WSL interop. It calls the packaged Windows runtime with an argument list and converts native paths using the distribution's `wslpath`. It never opens the live database through a Windows mount. Python 3 is required in WSL.
 
 ```shell
-python3 /mnt/c/Tools/MLManager/mlm-wsl context --project transformer
-python3 /mnt/c/Tools/MLManager/mlm-wsl scan --human /home/me/runs --project ID
-python3 /mnt/c/Tools/MLManager/mlm-wsl run --human --project ID --experiment test -- python3 train.py
+python3 /mnt/c/Tools/EpochAtlas/mlm-wsl context --project transformer
+python3 /mnt/c/Tools/EpochAtlas/mlm-wsl scan --human /home/me/runs --project ID
+python3 /mnt/c/Tools/EpochAtlas/mlm-wsl run --human --project ID --experiment test -- python3 train.py
 ```
 
 A managed WSL launch uses the current distribution and directory through wsl.exe. Choose an explicit Python interpreter if you depend on a virtual environment. A new WSL process may not inherit the shell's activation or custom environment. If you copy the helper elsewhere, set `MLM_WINDOWS_DIR` to the extracted Windows directory as seen from WSL. Use native Windows paths for raw MCP requests. The helper's path conversion covers common CLI path flags, positional scan paths, and path fields in `call ACTION -` records. Keep the distribution running when recording through the bridge. The bridge itself never requests shutdown.

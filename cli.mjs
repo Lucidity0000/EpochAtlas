@@ -9,7 +9,7 @@ import { scrub } from './core/recorder.mjs'
 import { serveMCP } from './core/mcp.mjs'
 
 const help = [
-  'ML Experiment Manager  •  local CLI',
+  'EpochAtlas  •  local CLI',
   '',
   '  mlm context --project transformer --format markdown',
   '  mlm search "dropout" --project transformer',
@@ -159,9 +159,9 @@ function install(tool) {
       os.homedir(),
       client === 'codex' ? '.agents' : '.claude',
       'skills',
-      'ml-experiment-manager',
+      'epochatlas',
     )
-    const src = path.join(import.meta.dirname, 'skills', 'ml-experiment-manager', 'SKILL.md')
+    const src = path.join(import.meta.dirname, 'skills', 'epochatlas', 'SKILL.md')
     const dest = path.join(folder, 'SKILL.md')
     fs.mkdirSync(folder, { recursive: true, mode: 0o700 })
     try {
