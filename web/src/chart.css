@@ -1,0 +1,62 @@
+.report-preview {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+  height: 370px;
+  flex-shrink: 0;
+  width: 100%;
+}
+.plot-chart[data-selectable] svg {
+  touch-action: pan-y;
+  cursor: crosshair;
+  user-select: none;
+}
+.plot-controls .select {
+  max-width: 230px;
+}
+.plot-controls label {
+  min-width: 68px;
+}
+.plot-controls .check {
+  min-width: fit-content;
+}
+.plot-band {
+  border-left: 3px solid var(--brand);
+  padding-left: 10px;
+}
+.plot-range {
+  font-size: 12px;
+  margin: 2px 0;
+  background: var(--tint);
+  padding: 9px 13px;
+  border-radius: 8px;
+}
+.plot-range > .link {
+  font-size: 12px;
+}
+.plot-chart .tooltip {
+  max-width: 260px;
+  overflow-wrap: anywhere;
+}
+.plot-chart .dim {
+  opacity: 0.15;
+}
+.plot-warning {
+  font-size: 12px;
+  color: #985e0d;
+}
+.dark .plot-warning {
+  color: #fac976;
+}
+.plot-rows .tableWrap {
+  max-height: 430px;
+}
+.plot-row-count {
+  padding: 12px 18px;
+}
+.plot-options {
+  margin: 5px 0;
+}
+.plot-options .select {
+  max-width: 200px;
+}

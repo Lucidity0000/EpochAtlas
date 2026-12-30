@@ -1,10 +1,11 @@
-// This module has no shutdown, optimize, mount, trim, or virtual disk write operation.
-// Only a researcher can inspect distributions and record before/after measurements.
+// Inspection is read-only. Host maintenance has a separate human-only review and
+// an immediate activity check before issuing a fixed Windows command.
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { digest } from './recorder.mjs'
 import { randomUUID } from 'node:crypto'
 
 const execute = promisify(execFile)
@@ -153,7 +154,115 @@ export function assess(inventory, project, list) {
   return { ...inventory, distributions, blocks, protectedWork, time: now() }
 }
 
-export async function handle(ctx, action, a = {}, inspect = inventory) {
+async function runMaintenance(op, selected) {
+  if (process.platform !== 'win32') throw Error('Maintenance requires a Windows host')
+  const system = path.join(process.env.SystemRoot, 'System32')
+  if (op === 'shutdown') {
+    await execute(path.join(system, 'wsl.exe'), ['--shutdown'], { timeout: 60000, windowsHide: true })
+    return
+  }
+  if (op !== 'compact') throw Error('Unknown maintenance action')
+  const image = selected.image.replace(/^\\\\\?\\/, '')
+  if (!/^[A-Za-z]:\\/.test(image) || /[\r\n*?\[\]"]/.test(image))
+    throw Error('Use a local, verified virtual disk path')
+  // No user-provided PowerShell source, image interpolation, external scripts or
+  // implicit privilege elevation. Get-VHD must verify a detached dynamic image.
+  const command = [
+    '$ErrorActionPreference="Stop"',
+    'if(-not (Get-Command Optimize-VHD -ErrorAction SilentlyContinue)) {throw "Hyper-V tools unavailable"}',
+    '$v = Get-VHD -Path $env:MLM_VHD_PATH',
+    'if($v.Attached -or $v.VhdType -ne "Dynamic") {throw "Disk must be offline and dynamic"}',
+    'Optimize-VHD -Path $env:MLM_VHD_PATH -Mode Full -Confirm:$false',
+  ].join('\n')
+  await execute(
+    path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command', command],
+    { env: { ...process.env, MLM_VHD_PATH: image }, windowsHide: true },
+  )
+}
+function inventoryKey(s) {
+  return digest(
+    JSON.stringify([s.host, s.distributions.map((d) => [d.id, d.running, d.identity, d.image]).sort()]),
+  )
+}
+async function performMaintenance(ctx, action, a, status, inspect, operate) {
+  const op = action === 'wsl.shutdown' ? 'shutdown' : 'compact'
+  if (!status.verified || status.platform !== 'win32' || !ctx.list || status.protectedWork.length)
+    throw Error(status.blocks.join(' ') || 'Cannot verify protected activity')
+  if (status.fingerprint !== a.fingerprint) throw Error('Distribution activity changed. Inspect WSL again.')
+  const d = status.distributions.find((row) => row.id === a.id)
+  if (op === 'shutdown') {
+    if (!status.distributions.some((d) => d.running) || a.phrase !== 'SHUT DOWN WSL' || !a.confirm)
+      throw Error('Review all affected distributions and explicitly approve shutdown')
+  } else {
+    if (!d?.eligible || a.phrase !== 'COMPACT ' + d.name || !a.confirm)
+      throw Error('Review the offline disk and explicitly approve compaction')
+  }
+  const operation = {
+    id: randomUUID(),
+    actor: ctx.actor,
+    time: now(),
+    op,
+    status: 'running',
+    distribution: d?.name,
+  }
+  ctx.edit((project) => {
+    const record = project.wslMaintenance?.find((r) => r.id === a.record)
+    if (
+      op === 'compact' &&
+      (!record ||
+        record.ended ||
+        record.before.id !== d.id ||
+        record.before.image !== d.image ||
+        record.before.identity !== d.identity ||
+        record.before.imageBytes !== d.imageBytes ||
+        record.host !== status.host)
+    )
+      throw Error('Measure the same offline virtual disk again before compacting')
+    const latest = assess(status, project, ctx.list())
+    if (latest.protectedWork.length) throw Error('Protected work is active')
+    const projects = ctx.workloads?.() || [project]
+    if (projects.some((p) => p.wslOperations?.some((item) => item.status === 'running')))
+      throw Error('Another maintenance operation is in progress')
+    ;(project.wslOperations ??= []).unshift(operation)
+  })
+  try {
+    await operate(op, d)
+    const after = await inspect()
+    if (!after.verified || after.distributions.some((row) => row.running))
+      throw Error('Windows did not confirm that all distributions are stopped')
+    const value = after.distributions.find((row) => row.id === d?.id)
+    if (op === 'compact' && (!value?.host || value.identity !== d.identity))
+      throw Error('Virtual disk identity changed. Inspect the disk again.')
+    return ctx.edit((p) => {
+      const row = p.wslOperations.find((o) => o.id === operation.id)
+      Object.assign(row, { status: 'completed', ended: now() })
+      if (op === 'compact') {
+        const r = p.wslMaintenance.find((r) => r.id === a.record)
+        Object.assign(r, {
+          after: value,
+          ended: now(),
+          imageReduction: d.imageBytes - value.imageBytes,
+          hostFreeChange: value.host.free - r.before.host.free,
+        })
+      }
+      return row
+    })
+  } catch (error) {
+    ctx.edit((p) =>
+      Object.assign(
+        p.wslOperations.find((o) => o.id === operation.id),
+        { status: 'failed', ended: now(), diagnostic: String(error.message).slice(-480) },
+      ),
+    )
+    throw Error(
+      'Windows could not confirm ' +
+        op +
+        '. Check privileges, Hyper-V tools, disk type and activity before trying again.',
+    )
+  }
+}
+export async function handle(ctx, action, a = {}, inspect = inventory, operate = runMaintenance) {
   if (!ctx.human) throw Error('Only the researcher can review WSL maintenance')
   const state = await inspect().catch(() => ({
     verified: false,
@@ -163,9 +272,16 @@ export async function handle(ctx, action, a = {}, inspect = inventory) {
   }))
   const p = ctx.read()
   const status = assess(state, p, ctx.list?.())
+  status.fingerprint = inventoryKey(status)
+  if (['wsl.shutdown', 'wsl.compact'].includes(action))
+    return performMaintenance(ctx, action, a, status, inspect, operate)
   if (action === 'wsl.status') {
-    if (state.distributions.some((d) => d.guest))
+    if (state.distributions.some((d) => d.guest || d.image))
       ctx.edit((project) => {
+        if (state.verified)
+          project.wslVolumes = state.distributions
+            .filter((d) => d.image)
+            .map((d) => ({ name: d.name, host: state.host, image: d.image, measured: now() }))
         for (const d of state.distributions.filter((x) => x.guest)) {
           project.wslGuest = (project.wslGuest || []).filter((x) => x.id !== d.id || x.machine !== state.host)
           project.wslGuest.push({ id: d.id, machine: state.host, guest: d.guest })

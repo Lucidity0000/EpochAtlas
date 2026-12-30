@@ -94,9 +94,12 @@ function runRecord(raw, archives) {
     files: [],
     checkpoints: [],
     points: raw.points.map((q) => ({
-      ...only(q, 'step time epoch checkpoint'),
+      ...only(q, 'id step time epoch checkpoint'),
       values: Object.fromEntries(
-        Object.entries(q.values || {}).filter(([k, v]) => validID(k) && (v == null || Number.isFinite(v))),
+        Object.entries(q.values || {}).filter(
+          ([k, v]) =>
+            validID(k) && (v == null || Number.isFinite(v) || ['NaN', 'Infinity', '-Infinity'].includes(v)),
+        ),
       ),
     })),
     dependencies: entries(raw.dependencies).filter(validID),
@@ -122,6 +125,11 @@ function runRecord(raw, archives) {
     const complete = !!c.complete && hasWeights && files.every((f) => f.status === 'drive')
     run.checkpoints.push({
       ...only(c, 'id step epoch'),
+      declared: {
+        complete: c.complete === true,
+        resumable: c.resumable === true,
+        inference: c.inference === true,
+      },
       brief: text(c.brief),
       files,
       dependencies: entries(c.dependencies).filter(validID),
@@ -137,11 +145,20 @@ function runRecord(raw, archives) {
 function noteRecord(n) {
   check(validID(n.id) && typeof n.text === 'string', 'Invalid note')
   const out = only(n, 'id')
-  for (const k of ['subject', 'author', 'text', 'verdict', 'created', 'supersedes', 'next'])
+  for (const k of ['subject', 'kind', 'author', 'text', 'verdict', 'created', 'supersedes', 'next'])
     if (text(n[k])) out[k] = n[k]
   out.evidence = entries(n.evidence)
     .filter((e) => validID(e.run_id))
-    .map((e) => only(e, 'run_id epoch selection metric value'))
+    .map((e) =>
+      Object.fromEntries(
+        Object.entries(
+          only(
+            e,
+            'run_id kind id metric selection epoch step checkpoint observation version score value sha256',
+          ),
+        ).filter(([_, v]) => Number.isFinite(v) || text(v)),
+      ),
+    )
   return out
 }
 function sameLineage(p, source) {
@@ -217,6 +234,7 @@ function merge(p, snapshot) {
   }
   for (const raw of report.notes) {
     const note = noteRecord(raw)
+    if (note.subject === main.project) note.subject = p.id
     const existing = p.notes.find((n) => n.id === note.id)
     const alternate =
       note.supersedes && p.notes.find((n) => n.supersedes === note.supersedes && n.id !== note.id)
@@ -301,6 +319,13 @@ export function resolve(ctx, a) {
           p.featured = proposal.id
           p.brief = proposal.text
         }
+      } else if (c.kind === 'project') {
+        check(
+          ['objective', 'next', 'brief', 'metric', 'baseline'].includes(c.local.id) &&
+            p[c.local.id] === c.local.brief,
+          'Project field changed since merge',
+        )
+        p[c.local.id] = c.remote.brief
       } else {
         const r = p.runs.find((r) => r.id === c.local.id)
         check(r?.brief === c.local.brief, 'Run brief changed since merge')
@@ -311,3 +336,5 @@ export function resolve(ctx, a) {
     return c.resolution
   })
 }
+
+export { clean, readManifest, merge, sameLineage, validID, conflict }

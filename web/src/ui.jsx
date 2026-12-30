@@ -227,6 +227,9 @@ export function Form({ fields, submit = 'Save', save, children, footer }) {
   return (
     <form
       className="stack"
+      onInput={(e) =>
+        fields.find(([key]) => key === e.target.name)?.[6]?.(new FormData(e.currentTarget), e.currentTarget)
+      }
       onSubmit={async (e) => {
         e.preventDefault()
         const data = Object.fromEntries(new FormData(e.currentTarget))
@@ -253,8 +256,8 @@ export function Form({ fields, submit = 'Save', save, children, footer }) {
     >
       {children}
       {fields.map(([k, l, t, v, placeholder, required], i) =>
-        t === 'path' ? (
-          <PathField name={k} label={l} initial={v} key={k} required={required} />
+        t === 'path' || t === 'file' ? (
+          <PathField file={t === 'file'} name={k} label={l} initial={v} key={k} required={required} />
         ) : (
           <label className={t === 'check' ? 'check' : ''} key={k}>
             {t !== 'check' && l}
@@ -276,6 +279,7 @@ export function Form({ fields, submit = 'Save', save, children, footer }) {
             ) : (
               <input
                 autoFocus={!i}
+                readOnly={t === 'fixed'}
                 name={k}
                 defaultValue={v}
                 step="any"
@@ -287,6 +291,7 @@ export function Form({ fields, submit = 'Save', save, children, footer }) {
           </label>
         ),
       )}
+      {fields.some((v) => v[6]) && <output className="muted" aria-live="polite" />}
       {footer}
       {err && (
         <div role="alert" className="warn">

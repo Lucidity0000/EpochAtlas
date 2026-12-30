@@ -13,7 +13,23 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 
 function summary(job) {
   const { id, state, root, visited, current, bytes, hashed, warnings, duplicates, runs, error } = job
-  return { id, state, root, visited, current, bytes, hashed, warnings, duplicates, runs, error }
+  return {
+    id,
+    state,
+    root,
+    visited,
+    current,
+    bytes,
+    hashed,
+    warnings,
+    duplicates,
+    runs,
+    error,
+    phase: job.phase,
+    observations: job.observations,
+    totalFiles: job.totalFiles,
+    processed: job.processed,
+  }
 }
 function summarizeRun(run, project) {
   const existing = project.runs.find((r) => r.id === run.id)
@@ -74,6 +90,7 @@ async function scan(job, ctx) {
       }
     await walk(job, project, ctx.home)
     const fresh = ctx.read()
+    job.phase = 'Matching evidence'
     job.results = reconstruct(job, expandAssociations(fresh))
     job.runs = job.results.map((r) => summarizeRun(r, fresh))
     if (!job.background) {
@@ -120,6 +137,8 @@ async function start(ctx, args, id = randomUUID(), cache = [], background = fals
     background,
     state: 'scanning',
     visited: 0,
+    observations: 0,
+    processed: 0,
     bytes: 0,
     hashed: 0,
     current: '',
@@ -460,6 +479,31 @@ export function startWatchers(ctx, interval = 60000) {
 
 export async function handle(ctx, action, args = {}) {
   if (action === 'scan.formats') return formats
+  if (action === 'scan.pending') {
+    const folder = path.dirname(keyFor(ctx, 'pending'))
+    const entries = await fs.readdir(folder, { withFileTypes: true }).catch(() => [])
+    const pending = []
+    for (const entry of entries) {
+      if (!entry.isFile() || !/^[a-f\d-]{36}\.json$/.test(entry.name)) continue
+      const key = path.join(folder, entry.name)
+      if (jobs.has(key)) continue
+      try {
+        const { root, opts } = JSON.parse(await fs.readFile(key, 'utf8'))
+        const { mtime } = await fs.stat(key)
+        pending.push({ id: entry.name.slice(0, -5), root, opts, saved: mtime.toISOString() })
+      } catch {
+        /* A concurrently completed scan may have removed its journal. */
+      }
+    }
+    return pending.sort((a, b) => b.saved.localeCompare(a.saved))
+  }
+  if (action === 'scan.discard') {
+    if (!/^[a-f\d-]{36}$/.test(args.id)) throw Error('Unknown scan')
+    const key = keyFor(ctx, args.id)
+    if (jobs.has(key)) throw Error('Cancel this active scan before discarding it.')
+    await fs.unlink(key)
+    return { discarded: true }
+  }
   if (action === 'scan.start') {
     const job = await start(ctx, args)
     return { id: job.id }
@@ -484,7 +528,18 @@ export async function handle(ctx, action, args = {}) {
       experiment: run.experiment,
       dataset: run.dataset,
       split: run.split,
-      points: run.points.map(({ source, ...point }) => point),
+      preprocessing: run.preprocessing,
+      evaluation: run.evaluation,
+      points: run.points.map(({ id, step, epoch, time, elapsed, checkpoint, values, stale }) => ({
+        id,
+        step,
+        epoch,
+        time,
+        elapsed,
+        checkpoint,
+        values,
+        stale,
+      })),
       checkpoints: run.checkpoints.map((c) => ({
         id: c.id,
         step: c.step,

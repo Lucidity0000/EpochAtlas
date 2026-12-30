@@ -12,4 +12,6 @@ Confirm the project ID from the researcher or session. The built-in transformer 
 5. Use mlm_compare to check compatibility before interpreting deltas. Keep missing and incompatible evidence explicit. Record a short finding using mlm_note with run_id, brief, method, verdict, evidence, reproduce_from and next_step. Each evidence item contains run_id and optionally metric plus epoch or selection. Keep human corrections intact.
 6. Use mlm_plot to read selected data, mlm_drive_preview to review preservation choices, and mlm_storage_plan to explain space and protections. Leave transfers, sharing, deletion, permission changes and shutdown to the researcher. If an operation is denied, explain which permission is missing.
 
+7. Use mlm_run_suggest for a metric, experiment, annotation, board or report draft. Include kind, text, supporting evidence and an optional definition. Supply only original observations to mlm_run_metric. The manager calculates formula fields. Renew active planning reservations with mlm_queue_renew, then release them when unused. Leave batch approval, remote submissions, webhook setup and WSL maintenance to the researcher.
+
 CLI JSON requests use "mlm call ACTION - --project ID" with one object on standard input. For example, the MCP tool mlm_run_metric corresponds to run.metric. The automation guide documents the available actions.

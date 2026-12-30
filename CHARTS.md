@@ -1,0 +1,42 @@
+# Quick Plot and reports
+
+Select runs, checkpoints or comparison results, then choose **Quick Plot**. Use the controls on the left to include additional runs or metrics. **Full series** plots the available observations. **Best**, **Latest**, **Starred** and **All** select checkpoint evidence. **Baseline** selects the current project reference.
+
+## Inspect a result
+
+1. Choose **Line** for trajectories within runs, **Bar** for selected checkpoints or best values per run, or **Scatter** for paired measurements. Individual runs keep separate paths.
+2. Choose an X axis. Training plots support epoch, step, elapsed seconds, wall time and another metric. Each measurement has its own panel. You can group legend entries by experiment, source, dataset or location.
+3. Drag horizontally to restrict all panels to a range of recorded positions. **Clear range** restores the full window. For precise boundaries or keyboard entry, open **Axis limits and display units**. Wall-time bounds use UTC milliseconds.
+4. Set per-panel vertical bounds or change display units. Conversion is explicit. For example, choosing percent for a fraction multiplies the display by 100. The source values and catalog definitions stay unchanged.
+5. Hover over a point for its source value, or select a checkpoint marker for its files, evidence and actions. The source table also offers keyboard-accessible observation links and pagination. Offline checkpoints retain their recorded values.
+
+Nonpositive values are omitted on logarithmic axes and reported in the panel. Missing observations retain gaps. Rolling means use the selected number of contiguous observations, restart after gaps and retain exact checkpoint values. Large line charts reduce rendered points while preserving local extrema, boundaries, gaps and checkpoint markers. The source table and CSV use the selected source records before display reduction.
+
+## Repeat uncertainty
+
+Choose **95% CI across seeds** or **±1 SD across seeds** for line plots. The calculation requires completed runs, distinct recorded seeds, matching source revisions, resolved settings and evaluation conditions. Performance measurements also require matching hardware, precision and protocol. Matching uses the exact horizontal coordinate. Missing measurements are never interpolated. Multiple measurements from the same seed at one coordinate are excluded from that estimate to avoid treating them as independent trials.
+
+At least two independent seeds must contribute. The center is their arithmetic mean. The standard deviation uses the sample divisor n − 1. Confidence intervals use the two-sided Student t critical value times the standard error. Above 30 degrees of freedom, conservative critical-value buckets are used. When smoothing is enabled the calculation uses the displayed values. Disable smoothing for estimates from raw observations. These intervals describe repeated measurements at a position and do not establish causal effects.
+
+## Advanced charts
+
+The **Advanced charts** tab uses recorded outcomes and resolved parameters from selected runs. Choose the reference run and inspect the eligibility column before drawing conclusions.
+
+- **Heatmap** averages run scores for each observed pair of parameter values. Empty cells lack a measurement.
+- **Radar** normalizes the selected outcomes to the range of eligible runs. Better values are farther from the center.
+- **Parallel coordinates** shows normalized profiles including numeric runtime parameters. A constant axis uses the midpoint.
+- **Pareto frontier** applies each objective's preferred direction and the chosen constraints. Tied observations remain eligible. A separate weighted score uses the normalized objectives and does not change frontier membership.
+
+The source table and CSV retain original units. Where available, **Include unranked measurements** adds records with protocol warnings for exploratory charts. The frontier always excludes ineligible runs.
+
+## Save or export
+
+**Save preset** stores a live query. Select **Freeze source values and definitions** for a timestamped snapshot that remains readable after the original records change. A frozen observation opens its stored data. **Open live version** returns to current catalog values. **Pin** saves the figure for access from Overview.
+
+Image exports support SVG, PNG, PDF and clipboard copy. CSV keeps the run and checkpoint IDs, source and displayed values, units and selected coordinates. A bar chart without an explicit checkpoint selection exports the selected best value for each run and metric. The advanced gallery has separate SVG and CSV controls.
+
+## Review an offline report
+
+Choose **HTML report** from a training chart. The review panel starts with the figure, metric definitions, checkpoint references and source observations. Select the comparison baseline if needed. For a live chart you can explicitly include approved configuration fields, linked conclusions and reproduction instructions. Device paths, raw prompts, logs and private examples are excluded from automatic configuration selection. Check any free text and inserted commands for secrets.
+
+The preview and the downloaded file use the same HTML string. The report works offline with native series toggles and a collapsible observation table. It uses no scripts or external resources. Approved Google Drive links are optional and open only when selected. Saving an HTML report does not upload data, create a Drive permission or share the linked checkpoints.

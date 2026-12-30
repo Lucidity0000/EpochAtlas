@@ -39,3 +39,6 @@
 .autoCommand code {
   color: var(--muted);
 }
+.forecastNote {
+  padding: 12px 22px;
+}

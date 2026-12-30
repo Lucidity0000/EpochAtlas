@@ -367,3 +367,59 @@ test('A folder-name parent is only an inference, and reuse with another run ID r
   assert.equal(next.id, 'R007')
   assert.equal(next.points[0].values.loss, 0.9)
 })
+test('CAP-02 · incremental adapters preserve multiline records and UTF-8 across arbitrary byte boundaries', async () => {
+  const { streamReader } = await import('../core/importFormats.mjs')
+  const input = [
+    [
+      'metrics.csv',
+      'epoch,"score, µ",note\n1,0.25,"line 1\nline 2"\n2,0.5,"""quote"""',
+      { 'score, µ': 'value' },
+    ],
+    ['history.jsonl', '{"epoch":1,"value":0.25}\n{"epoch":2,"value":0.5}', {}],
+    [
+      'trainer_state.json',
+      '{"epoch":2,"log_history":[{"epoch":1,"value":0.25},{"epoch":2,"value":0.5}],"global_step":8}',
+      {},
+    ],
+    ['metrics.json', '[{"epoch":1,"value":0.25},{"epoch":2,"value":0.5}]', {}],
+  ]
+  for (const [filename, text, mapping] of input) {
+    const reader = streamReader(filename, { mapping })
+    for (const byte of Buffer.from(text)) reader.write(Buffer.from([byte]))
+    const result = reader.finish()
+    assert.deepEqual(
+      result.points.map((p) => p.values.value),
+      [0.25, 0.5],
+      filename,
+    )
+    if (filename === 'trainer_state.json') assert.equal(result.meta.global_step, 8)
+  }
+  const event = Buffer.from(
+    '200000000000000029eda9500900000000cddcd941101e2a130a110a0a747261696e2f6c6f7373150000003e622f409d',
+    'hex',
+  )
+  const reader = streamReader('events.out.tfevents.demo')
+  for (let i = 0; i < 2; i++) for (const byte of event) reader.write(Buffer.from([byte]))
+  assert.deepEqual(
+    reader.finish().points.map((p) => p.values['train/loss']),
+    [0.125, 0.125],
+  )
+})
+test('CAP-01, CAP-02 · CSV logs over 8 MiB are streamed and rescans remain idempotent', async (t) => {
+  const { write, preview, call, read, scan } = await fixture(t)
+  const payload = 'z'.repeat(4096)
+  const csv =
+    'step,score,context\n' +
+    Array.from({ length: 2100 }, (_, i) => i + ',' + i * 0.5 + ',' + payload).join('\n')
+  await write('R202/measurements.csv', csv)
+  const report = await preview()
+  assert.equal(report.runs[0].points, 2100)
+  assert.equal(report.observations, 2100)
+  assert.equal(report.hashed, report.bytes)
+  assert.equal(report.processed, 1)
+  await call('scan.import', { id: report.id })
+  await scan()
+  assert.equal(read().runs[0].points.length, 2100)
+  assert.equal(read().runs[0].points.at(-1).values.score, 1049.5)
+  assert.ok(!JSON.stringify(read()).includes(payload))
+})

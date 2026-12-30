@@ -1,6 +1,7 @@
-const { app, BrowserWindow, dialog, Menu, Notification } = require('electron')
+const { app, BrowserWindow, dialog, Menu, Notification, safeStorage, shell } = require('electron')
 const path = require('node:path')
 app.setName('ML Experiment Manager')
+if (process.platform === 'win32') app.setAppUserModelId('MLExperimentManager.Desktop')
 let window, server
 const seen = new Map()
 if (!app.requestSingleInstanceLock()) app.quit()
@@ -19,7 +20,37 @@ else {
         })
         return result.filePaths[0] || null
       }
+      function requireVault() {
+        if (
+          !safeStorage.isEncryptionAvailable() ||
+          (process.platform === 'linux' &&
+            ['basic_text', 'unknown'].includes(safeStorage.getSelectedStorageBackend()))
+        )
+          throw Error('Unlock an operating system keyring before saving credentials.')
+      }
+      const desktop = {
+        encrypt(text) {
+          requireVault()
+          return safeStorage.encryptString(text).toString('base64')
+        },
+        decrypt(value) {
+          requireVault()
+          return safeStorage.decryptString(Buffer.from(value, 'base64'))
+        },
+        async openExternal(link) {
+          const url = new URL(link)
+          if (
+            url.origin !== 'https://accounts.google.com' ||
+            url.pathname !== '/o/oauth2/v2/auth' ||
+            url.username ||
+            url.password
+          )
+            throw Error('Unapproved sign-in address')
+          return shell.openExternal(url.href)
+        },
+      }
       server = await serve({
+        desktop,
         picker,
         notify: (p) => {
           const latest = p.alerts?.[0]
@@ -46,6 +77,8 @@ else {
         icon: path.join(__dirname, 'dist/icon.png'),
         webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
       })
+      window.webContents.on('will-attach-webview', (event) => event.preventDefault())
+      window.webContents.on('will-redirect', (event) => event.preventDefault())
       window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
       window.webContents.on('will-navigate', (e) => e.preventDefault())
       window.webContents.session.setPermissionRequestHandler((_web, _permission, callback) => callback(false))

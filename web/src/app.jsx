@@ -5,6 +5,7 @@ import {
   FlaskConical,
   ListTodo,
   Layers,
+  LibraryBig,
   HardDrive,
   Cloud,
   Settings,
@@ -69,6 +70,7 @@ import {
 } from '../../core/analytics.mjs'
 import { OverviewPlot, QuickPlot, basePlot } from './chart.jsx'
 import { Runs, RunDetail, Compare, Checkpoints, CheckpointView, RunForm } from './runs.jsx'
+import { Library } from './Library.jsx'
 import { Journal, SettingsPage, NoteForm } from './workspace.jsx'
 import { Agents, Queue, ActivityView } from './Automation.jsx'
 import { Lineage } from './Lineage.jsx'
@@ -85,7 +87,13 @@ const nav = [
     ['Lineage', Network],
     ['Queue', ListTodo],
   ],
-  ['Resources', ['Checkpoints', Layers], ['Disk map', HardDrive], ['Drive backups', Cloud]],
+  [
+    'Resources',
+    ['Checkpoints', Layers],
+    ['Library', LibraryBig],
+    ['Disk map', HardDrive],
+    ['Drive backups', Cloud],
+  ],
   ['Tools', ['Agents', Bot], ['Settings', Settings]],
 ]
 const pages = {
@@ -93,6 +101,7 @@ const pages = {
   Overview,
   Run: RunDetail,
   Runs,
+  Library,
   Compare,
   'Quick Plot': QuickPlot,
   Lineage,
@@ -132,6 +141,8 @@ function App({ prefs }) {
     [dark, mode] = useState(!!prefs.dark),
     [collapsed, collapse] = useState(false)
   const timeout = useRef(),
+    lastRevision = useRef(),
+    sequence = useRef(0),
     currentRef = useRef(current)
   function message(text) {
     toast(text)
@@ -140,14 +151,21 @@ function App({ prefs }) {
   }
   const call = (action, args) => api(current, action, args)
   async function refresh() {
-    let [data, items] = await Promise.all([call('get'), call('list')])
     if (currentRef.current !== current) return
+    const request = ++sequence.current,
+      items = await call('list')
+    if (currentRef.current !== current || request !== sequence.current) return
+    all(items)
+    const revision = items.find((t) => t.id === current)?.revision
+    if (revision && lastRevision.current === current + '@' + revision) return
+    const data = await call('get')
+    if (currentRef.current !== current || request !== sequence.current) return
+    lastRevision.current = current + '@' + revision
     const discovered = new Set(data.runs.flatMap((r) => r.points.flatMap((pt) => Object.keys(pt.values))))
     for (const key of discovered)
       if (!data.metrics.some((m) => m.key === key))
         data.metrics.push({ ...metric(data, key), name: label(key), source: 'observed' })
     update(data)
-    all(items)
   }
   async function act(action, args, text) {
     const result = await call(action, args)

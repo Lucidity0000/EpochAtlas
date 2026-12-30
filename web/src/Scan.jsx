@@ -258,12 +258,18 @@ export function Scan() {
   const [watch, toggleWatch] = useState(!!initial.watch)
   const [formats, describe] = useState([])
   const [scan, setScan] = useState()
+  const [pending, remember] = useState([])
+  const [page, jump] = useState(0)
+  const [filter, search] = useState('')
   const [selected, choose] = useState([])
   const [edits, setEdits] = useState({})
   const [busy, working] = useState(false)
   const [error, fail] = useState('')
   const active = useRef()
   useEffect(() => {
+    call('scan.pending')
+      .then(remember)
+      .catch((e) => fail(e.message))
     call('scan.formats')
       .then(describe)
       .catch((e) => fail(e.message))
@@ -289,7 +295,19 @@ export function Scan() {
       clearTimeout(timer)
     }
   }, [scan?.id, scan?.state])
+  async function resume(record) {
+    fail('')
+    active.current = record.id
+    remember(pending.filter((item) => item.id !== record.id))
+    options({ ...record.opts, root: record.root, exclusions: record.opts.exclusions?.join(', ') })
+    toggleWatch(!!record.opts.watch)
+    setParsers(record.opts.rules || [])
+    setColumns(Object.entries(record.opts.mapping || {}).map(([name, key]) => ({ name, key })))
+    setScan({ id: record.id, state: 'scanning' })
+  }
   async function submit(e) {
+    search('')
+    jump(0)
     e.preventDefault()
     fail('')
     working(true)
@@ -348,12 +366,18 @@ export function Scan() {
     close()
   }
   const ready = scan?.state === 'ready'
+  const visible = ready
+    ? scan.runs.filter((r) =>
+        [r.name, r.root, r.id, r.experiment, r.source].join(' ').toLowerCase().includes(filter.toLowerCase()),
+      )
+    : []
+  const selectedIds = new Set(selected)
   const running = scan?.state === 'scanning' || scan?.state === 'paused'
   const catalogEstimate = ready
-    ? scan.runs.filter((r) => selected.includes(r.id)).reduce((v, r) => v + r.catalogBytes, 0)
+    ? scan.runs.filter((r) => selectedIds.has(r.id)).reduce((v, r) => v + r.catalogBytes, 0)
     : 0
   const bytesSelected = ready
-    ? scan.runs.filter((r) => selected.includes(r.id)).reduce((v, r) => v + r.bytes, 0)
+    ? scan.runs.filter((r) => selectedIds.has(r.id)).reduce((v, r) => v + r.bytes, 0)
     : 0
   return (
     <Modal title={ready ? 'Review import' : 'Scan existing folders'} close={dismiss} wide>
@@ -362,6 +386,27 @@ export function Scan() {
           <p className="muted">
             Index training files in place for <b>{p.name}</b>. You can review the results before adding them.
           </p>
+          {!!pending.length && (
+            <details className="scan-details">
+              <summary>Resume an interrupted scan ({pending.length})</summary>
+              {pending.map((record) => (
+                <div className="row wrap scan-item" key={record.id}>
+                  <span className="grow scan-path">
+                    {record.root} · {ago(record.saved)}
+                  </span>
+                  <Btn onClick={() => resume(record)}>Resume</Btn>
+                  <Btn
+                    onClick={async () => {
+                      await call('scan.discard', { id: record.id })
+                      remember(pending.filter((r) => r.id !== record.id))
+                    }}
+                  >
+                    Forget preview
+                  </Btn>
+                </div>
+              ))}
+            </details>
+          )}
           <PathField initial={opts.root} label="Training folder" />
           <div className="scan-options">
             <label>
@@ -390,8 +435,8 @@ export function Scan() {
               </div>
             ))}
             <p className="muted small">
-              Text files larger than 8 MiB are indexed as metadata. The scanner skips links and temporary
-              files.
+              Large CSV, JSON, JSONL, TensorBoard and MLflow logs are read incrementally. The scanner skips
+              links and temporary files.
             </p>
           </details>
           <div className="row end">
@@ -406,7 +451,7 @@ export function Scan() {
           {running && (
             <>
               <div className="row spread">
-                <b>{scan.state === 'paused' ? 'Paused' : 'Scanning…'}</b>
+                <b>{scan.state === 'paused' ? 'Paused' : scan.phase || 'Scanning…'}</b>
                 <span className="muted small">
                   {scan.visited || 0} entries · {bytes(scan.hashed || 0)} of {bytes(scan.bytes || 0)}
                 </span>
@@ -417,6 +462,10 @@ export function Scan() {
                 max={scan.bytes || 1}
                 value={scan.bytes ? Math.min(scan.hashed, scan.bytes) : undefined}
               />
+              <span className="small muted">
+                {scan.processed || 0} of {scan.totalFiles ?? '—'} files ·{' '}
+                {(scan.observations || 0).toLocaleString()} observations
+              </span>
               <span className="muted small scan-path" aria-live="polite">
                 {scan.current}
               </span>
@@ -442,15 +491,38 @@ export function Scan() {
                 {bytes(bytesSelected)} referenced · About {bytes(catalogEstimate)} of catalog data · No model
                 copies or uploads.
               </p>
+              {scan.runs.length > 25 && (
+                <div className="row wrap">
+                  <input
+                    className="grow"
+                    aria-label="Find detected runs"
+                    value={filter}
+                    onChange={(e) => {
+                      jump(0)
+                      search(e.target.value)
+                    }}
+                    placeholder="Search detected runs…"
+                  />
+                  <Btn disabled={!page} onClick={() => jump(page - 1)}>
+                    Previous
+                  </Btn>
+                  <small>
+                    {page + 1} / {Math.max(1, Math.ceil(visible.length / 25))}
+                  </small>
+                  <Btn disabled={(page + 1) * 25 >= visible.length} onClick={() => jump(page + 1)}>
+                    Next
+                  </Btn>
+                </div>
+              )}
               {!scan.runs.length ? (
                 <Empty>No runs detected. Check the depth and excluded paths.</Empty>
               ) : (
                 <div className="scan-list">
-                  {scan.runs.map((run) => (
+                  {visible.slice(page * 25, page * 25 + 25).map((run) => (
                     <ReviewRun
                       key={run.id}
                       run={run}
-                      selected={selected.includes(run.id)}
+                      selected={selectedIds.has(run.id)}
                       choose={() => choose(toggle(selected, run.id))}
                       candidates={selected}
                       edit={edits[run.id] ?? {}}

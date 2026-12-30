@@ -3,6 +3,7 @@
 import { constants as fs, promises as io } from 'node:fs'
 import { randomUUID, createHash } from 'node:crypto'
 import path from 'node:path'
+import { authorize, credentialsFor, remember, forget } from './drive-auth.mjs'
 
 export const PART = 8 * 1024 * 1024
 export const hash = (data) => createHash('sha256').update(data).digest('hex')
@@ -23,27 +24,29 @@ export function folderInside(folder, parent) {
   const rel = path.relative(parent, folder)
   return !(rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel))
 }
-const credentials = new Map()
-const key = (ctx) => JSON.stringify([ctx.home, ctx.read().id])
 const driveId = (id) => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,200}$/.test(id)
 
 class GoogleStore {
   constructor(token, destination) {
     requireThat(driveId(destination), 'Supply a Google Drive folder ID')
     requireThat(
-      typeof token === 'string' && /^[A-Za-z0-9._~+\/=-]{10,4096}$/.test(token),
+      typeof token === 'function' ||
+        (typeof token === 'string' && /^[A-Za-z0-9._~+\/=-]{10,8192}$/.test(token)),
       'Reconnect with a Google Drive access token',
     )
     this.token = token
     this.destination = destination
   }
-  async request(route, init = {}) {
+  async request(route, init = {}, retry = false) {
+    const token = typeof this.token === 'function' ? await this.token(retry) : this.token
     const res = await fetch('https://www.googleapis.com/' + route, {
       ...init,
-      headers: { ...init.headers, Authorization: 'Bearer ' + this.token },
+      headers: { ...init.headers, Authorization: 'Bearer ' + token },
       signal: AbortSignal.timeout(120000),
       redirect: 'error',
     })
+    if (res.status === 401 && !retry && typeof this.token === 'function')
+      return this.request(route, init, true)
     requireThat(
       res.ok,
       'Google Drive HTTP ' + res.status + (res.status === 401 ? ' — reconnect with a fresh token' : ''),
@@ -73,13 +76,17 @@ class GoogleStore {
       available: storageQuota?.limit ? Number(storageQuota.limit) - used : null,
     }
   }
-  async put(data, kind, reportName) {
+  async put(data, kind, reportName, revision) {
     const boundary = randomUUID()
     const mime = reportName ? 'text/html' : 'application/octet-stream'
     const meta = JSON.stringify(
       reportName
         ? { name: reportName, mimeType: mime, parents: ['root'] }
-        : { name: 'MLM-' + boundary + '.' + kind, parents: [this.destination] },
+        : {
+            name: 'MLM-' + boundary + '.' + kind,
+            parents: [this.destination],
+            ...(revision ? { appProperties: revision } : {}),
+          },
     )
     const body = Buffer.concat([
       Buffer.from(
@@ -104,6 +111,34 @@ class GoogleStore {
     const { id } = await res.json()
     requireThat(driveId(id), 'Google Drive did not return a file ID')
     return id
+  }
+  async appendRevision(channel, data) {
+    const sha256 = hash(data)
+    const id = await this.put(data, 'json', null, { mlmStream: channel, sha256 })
+    return { id, size: data.length, sha256 }
+  }
+  async revisions(channel) {
+    requireThat(/^[a-f0-9]{64}$/.test(channel), 'Invalid revision stream')
+    const out = []
+    let pageToken
+    do {
+      const q =
+        "trashed=false and '" +
+        this.destination +
+        "' in parents and appProperties has { key='mlmStream' and value='" +
+        channel +
+        "' }"
+      const params = new URLSearchParams({
+        q,
+        pageSize: 500,
+        fields: 'nextPageToken,files(id,size,appProperties)',
+        ...(pageToken ? { pageToken } : {}),
+      })
+      const data = await (await this.request('drive/v3/files?' + params)).json()
+      for (const f of data.files) out.push({ id: f.id, sha256: f.appProperties.sha256, size: Number(f.size) })
+      pageToken = data.nextPageToken
+    } while (pageToken)
+    return out
   }
   async reportState(id) {
     requireThat(driveId(id), 'Invalid report ID')
@@ -178,6 +213,33 @@ class LocalStore {
     }
     return id
   }
+  async appendRevision(channel, data) {
+    requireThat(/^[a-f0-9]{64}$/.test(channel), 'Invalid revision stream')
+    const id = await this.put(data, 'json')
+    const obj = { id, size: data.length, sha256: hash(data) }
+    await readVerified(this, obj)
+    // Publish the zero-byte marker last. An interrupted write cannot become a
+    // visible revision and a concurrent client cannot overwrite another one.
+    const marker = ['revision', channel, id, obj.size, obj.sha256].join('_') + '.v1'
+    await io.writeFile(path.join(this.folder, marker), '', { flag: 'wx', mode: 0o600 })
+    return obj
+  }
+  async revisions(channel) {
+    requireThat(/^[a-f0-9]{64}$/.test(channel), 'Invalid revision stream')
+    try {
+      requireThat((await realDirectory(this.folder)) === this.folder, 'Archive location changed')
+    } catch (e) {
+      if (e.code === 'ENOENT') return []
+      throw e
+    }
+    const out = []
+    for (const entry of await io.readdir(this.folder)) {
+      if (!entry.startsWith('revision_' + channel + '_')) continue
+      const match = /^revision_[0-9a-f]{64}_([0-9a-f-]{36}\.json)_(\d+)_([a-f0-9]{64})\.v1$/.exec(entry)
+      if (match) out.push({ id: match[1], size: Number(match[2]), sha256: match[3] })
+    }
+    return out
+  }
   async get(id, size) {
     requireThat(/^[0-9a-f-]{36}\.(part|json)$/.test(id), 'Invalid archive file ID')
     requireThat((await realDirectory(this.folder)) === this.folder, 'Archive location changed')
@@ -203,18 +265,20 @@ class LocalStore {
 export async function connect(ctx, args) {
   const google = args.provider === 'google'
   const destination = google ? args.destination : await realDirectory(args.destination)
-  const store = google ? new GoogleStore(args.token, destination) : new LocalStore(destination)
+  const auth = google && args.authorize ? await authorize(ctx, args) : null
+  const store = google ? new GoogleStore(auth?.token || args.token, destination) : new LocalStore(destination)
   const status = await store.status()
   const drive = { provider: google ? 'google' : 'local', destination, account: status.account }
+  if (auth) drive.authorization = 'desktop'
+  if (google) remember(ctx, drive, auth?.token || args.token, auth)
+  else forget(ctx)
   ctx.edit((p) => {
     p.drive = drive
   })
-  if (google) credentials.set(key(ctx), { account: drive.account, destination, token: args.token })
-  else credentials.delete(key(ctx))
   return { ...drive, ...status, connected: true }
 }
 export function disconnect(ctx) {
-  credentials.delete(key(ctx))
+  forget(ctx)
   ctx.edit((p) => {
     delete p.drive
   })
@@ -228,12 +292,7 @@ export function getStore(ctx, expected) {
     'Reconnect the archive’s original account and destination',
   )
   if (drive.provider === 'google') {
-    const session = credentials.get(key(ctx))
-    requireThat(
-      session && drive.account === session.account && drive.destination === session.destination,
-      'Reconnect this account with a fresh Google Drive token',
-    )
-    return new GoogleStore(session.token, drive.destination)
+    return new GoogleStore(credentialsFor(ctx, drive), drive.destination)
   }
   return new LocalStore(drive.destination)
 }

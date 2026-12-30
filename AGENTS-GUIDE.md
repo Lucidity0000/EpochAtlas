@@ -94,7 +94,7 @@ python3 /mnt/c/Tools/MLManager/mlm-wsl scan --human /home/me/runs --project ID
 python3 /mnt/c/Tools/MLManager/mlm-wsl run --human --project ID --experiment test -- python3 train.py
 ```
 
-A managed WSL launch uses the current distribution and directory through wsl.exe. Choose an explicit Python interpreter if you depend on a virtual environment. A new WSL process may not inherit the shell's activation or custom environment. If you copy the helper elsewhere, set `MLM_WINDOWS_DIR` to the extracted Windows directory as seen from WSL. Use native Windows paths for raw MCP requests. The helper's path conversion covers common CLI path flags, positional scan paths, and path fields in `call ACTION -` records. Keep the distribution running when recording through the bridge. No WSL shutdown is issued.
+A managed WSL launch uses the current distribution and directory through wsl.exe. Choose an explicit Python interpreter if you depend on a virtual environment. A new WSL process may not inherit the shell's activation or custom environment. If you copy the helper elsewhere, set `MLM_WINDOWS_DIR` to the extracted Windows directory as seen from WSL. Use native Windows paths for raw MCP requests. The helper's path conversion covers common CLI path flags, positional scan paths, and path fields in `call ACTION -` records. Keep the distribution running when recording through the bridge. The bridge itself never requests shutdown.
 
 ## Local browser mode
 
@@ -104,6 +104,42 @@ For headless use, `mlm serve --port 0` prints a private loopback URL including a
 
 Use **Settings → WSL 2 maintenance → Inspect WSL** on Windows. Inspection reads the local distribution registry, WSL activity, image file lengths and host disk space. It requests free-space information from running guests with the system df utility. Saved guest readings are labeled when the distribution is stopped. The image length and a guest’s free bytes are separate from the actual Windows disk allocation. The displayed ceiling is only a theoretical limit.
 
-Review is blocked if activity cannot be verified, a distribution is running or the catalog reports protected work. The manager never invokes WSL shutdown, trims a filesystem, mounts a disk or changes a virtual disk. An administrator performs any operating-system maintenance separately after checking backups and stopping affected work. Recheck independent services and external jobs immediately before manual maintenance. Use **Measure again** to record both the image length reduction and the observed change in host free space, including zero. Other activity can affect the host measurement.
+The manager blocks maintenance when it cannot verify activity or protected work is active. Check independent services, unsaved editor buffers, containers and backups first. **Review shutdown** requires separate confirmation and the phrase `SHUT DOWN WSL`. This stops every guest. Once all guests are offline, inspect again and review one disk. Either use the manual guide and **Measure again**, or separately approve **Review automatic compaction** by typing `COMPACT` followed by a space and the distribution name. Compaction uses Windows Hyper-V PowerShell tools and requires administrator rights, a detached dynamic disk and an unchanged image identity. No elevation is attempted. Keep the manager open and avoid starting WSL during this operation. The journal records both image length reduction and the observed change in host free space, including zero. Other activity can affect the host measurement.
 
-The WSL bridge and management flow require Windows for live use. The automated WSL tests use simulated distributions and disk readings. Native Linux does not run Windows maintenance commands.
+The WSL bridge and maintenance flow require Windows for live use. Automated tests inject simulated distributions, operations and disk readings. Native Linux does not issue Windows maintenance commands.
+
+## Reviewed queues and reproducibility
+
+Only a researcher can approve execution. **Review batch** binds approval to the listed captured jobs. While the desktop or local server runs, these jobs start in order as slots free up. Reviewed work can resume on restart. New jobs require separate approval. **Pause starts** withdraws pending batch approvals without interrupting training. A changed source snapshot or declared input blocks launch. Queue and planning reservations check simultaneous work in other projects of the same catalog, including aliases for Windows drives and previously inspected WSL virtual disks. Refresh WSL inspection after moving an image. Reserve enough headroom for staging, other processes and shared filesystems.
+
+**Register template** saves a captured command for future jobs. Change the runtime JSON configuration and seed when queuing a copy. **Rerun** queues a fresh output directory with the retained source. Choose the metric, absolute tolerance and a prepared interpreter for a reproducibility check. Include an intentional repeat reason. An unavailable measurement is inconclusive. These operations use `queue.template.save`, `queue.template.enqueue`, `queue.repeat`, `queue.batch` and `queue.pause`. The captured command still runs with your account privileges.
+
+**Prepare environment** creates a new Python virtual environment. Supply a trusted interpreter with venv and ensurepip, a local directory of trusted wheels and a requirements lock including transitive dependencies. Use lines like `package==1.0 --hash=sha256:<64 hex digits>`. The manager runs pip in isolated mode with no index, hashes required and binary wheels only. This action is also available as `queue.environment` with `python`, `wheelhouse`, `requirements` and `confirm`. Keep operating-system dependencies, GPU drivers and external executables under separate version control.
+
+**Reference check** runs a trusted Python script twice using `-I -B`. It can start WSL for the second interpreter. Supply an absolute script path and an absolute path to a JSON input of at most 1 MiB. Each invocation should read JSON from standard input and print one JSON value. The catalog retains hashes, differing locations, magnitudes and observed environments. Keep output keys and diagnostic messages free of secrets. The comparison checks object structure, array order and numeric absolute tolerance. Use `run.reference.preview` with `script`, `input`, `first`, `second`, optional WSL `distribution` and `tolerance`. After review, `run.reference.execute` requires the same fields plus the returned `fingerprint` and explicit confirmation.
+
+Agents can send `run.suggest` drafts with `kind`, `text`, optional `definition` and an `evidence` array. Annotation, board and report suggestions must cite stored metric observations. Accepted text suggestions become notes. Metric drafts create a metric on acceptance. Experiment drafts remain proposals pending independent command review. Use `queue.renew` to refresh your own active planning reservation and `queue.release` when done.
+
+## Optional remote services
+
+Connect from the desktop to a trusted HTTPS scheduler in **Queue**. With a usable OS keyring, the desktop encrypts the credential for reuse. A session-only connection must be reconfigured after restarting. Keep credentials out of commands and submissions. Each submission has a destination and payload review. Attaching an existing scheduler ID starts monitoring without submitting a new job. Submission sends the reviewed JSON only. Transfer code, datasets, checkpoints and other files through an approved channel separately.
+
+* For Slurm, provide a versioned slurmrestd base such as `https://cluster.example/slurm/v0.0.42`, a username and a token. Supply the site's JSON job specification with `job.name` and a shebang-prefixed `script`. The adapter posts to `/job/submit`, polls `/job/{id}` and requests cancellation through DELETE on the same job route. It records the returned state, nodes and available result metadata. Jobs purged from the controller require checking the site's accounting service.
+* A compatible JSON gateway accepts `POST /jobs` with `{"experiment":"trial","spec":{}}` and returns `{"id":"job-42"}`. It receives an Idempotency-Key and an optional bearer credential. Use `GET /jobs/{id}?cursor=...` for status pages of up to 4 MiB and 10,000 events. DELETE on `/jobs/{id}` requests cancellation. An example page follows.
+
+```json
+{
+  "status": "running",
+  "host": "gpu-07",
+  "environment": "env-4",
+  "cursor": "page-2",
+  "more": false,
+  "events": [
+    {"id": "step-1", "type": "metric", "step": 1, "values": {"val_loss": 0.32}}
+  ]
+}
+```
+
+Valid statuses are submitted, queued, running, completed, failed, canceled and interrupted. Keep each metric, checkpoint or heartbeat event ID stable across retries. A page can include `transferStatus`, `results` and terminal `gpuHours`. Polls retry after connection failures. Terminal status is committed after the last page. If a submission outcome is uncertain, check the scheduler and attach its ID or confirm it was never submitted before trying again. Disconnecting stops polling and leaves remote work running. Reconnect with the same API base, scheduler type and username to resume monitoring. The manager must be running for background polls.
+
+**Settings → Review webhook** separately enables outbound alert delivery to a trusted HTTPS endpoint. It sends only the alert ID, kind, time and optional run ID for new alerts. Receivers should deduplicate by the event ID or Idempotency-Key. Delivery failures retry with backoff. Disabling the webhook stops future delivery. Tests use simulated network responses and never submit real jobs or alerts.

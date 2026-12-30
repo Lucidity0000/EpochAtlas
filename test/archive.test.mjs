@@ -485,3 +485,172 @@ test('DRV-08: a reviewed standalone Google report is private until a separate re
   assert.equal(p.reports[0].grants.length, 1)
   assert.equal(p.archives.length, 0)
 })
+
+async function managedFixture(t) {
+  const state = await fixture(t)
+  const { p, call, files, home, backup } = state
+  const contents = new Map()
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.match(url, /^https:\/\/www\.googleapis\.com\//)
+    if (url.includes('/about?'))
+      return Response.json({
+        user: { emailAddress: 'simulated@example.invalid' },
+        storageQuota: { limit: '10000000', usage: '0' },
+      })
+    if (url.includes('/files/root?'))
+      return Response.json({
+        mimeType: 'application/vnd.google-apps.folder',
+        capabilities: { canAddChildren: true },
+      })
+    if (url.includes('/upload/')) {
+      const boundary = init.headers['Content-Type'].split('boundary=')[1]
+      const key = 'testDriveID' + contents.size
+      const parts = init.body.toString('latin1').split('--' + boundary)
+      const payload = parts[2].slice(parts[2].indexOf('\r\n\r\n') + 4, -2)
+      contents.set(key, Buffer.from(payload, 'latin1'))
+      return Response.json({ id: key })
+    }
+    const key = url.split('/').at(-1).split('?')[0]
+    if (contents.has(key)) return new Response(contents.get(key))
+    throw Error('Unexpected request ' + url)
+  })
+  await call('drive.connect', { provider: 'google', token: 'simulated-google-token', destination: 'root' })
+  const result = await backup()
+  assert.equal(result.status, 'completed', result.error)
+  const unmanaged = await call('storage.budget.preview', { days: 0, budget: '0B' })
+  assert.ok(unmanaged.items.every((i) => !i.eligible))
+  const req = { checkpoints: ['C1'], destination: path.join(home, 'managed') }
+  const { fingerprint } = await call('storage.migrate.preview', req)
+  const job = await call('storage.migrate', { ...req, confirm: true, fingerprint })
+  assert.equal(job.status, 'completed')
+  const budget = files.reduce((s, f) => s + f.original.allocated, 0)
+  const settings = { days: 0, budget, checkpoints: ['C1'] }
+  const activate = async (extra) => {
+    const options = { ...settings, ...extra }
+    const plan = await call('storage.budget.preview', options)
+    await call('storage.budget.enable', { ...options, fingerprint: plan.fingerprint, confirm: true })
+    return plan
+  }
+  return { ...state, contents, activate, settings }
+}
+test('C03: reviewed managed offload leaves originals intact and allows fresh verified restore', async (t) => {
+  const { activate, files, p, call, home, wait } = await managedFixture(t)
+  const plan = await activate()
+  assert.deepEqual(plan.selected, ['C1'])
+  assert.equal(plan.shortfall, 0)
+  const result = await call('storage.budget.run')
+  assert.equal(result.bytes, plan.release)
+  assert.equal(p.quarantine[0].status, 'offloaded')
+  for (const f of files) {
+    assert.equal(f.status, 'drive')
+    await assert.rejects(access(f.path))
+    assert.equal(hash(await readFile(f.original.path)), f.sha256)
+  }
+  const restored = await call('drive.restore', {
+    archive: p.archives[0].id,
+    destination: path.join(home, 'restored'),
+    confirm: true,
+  })
+  const done = await wait(restored.id)
+  assert.equal(done.status, 'completed', done.error)
+  for (const f of files) assert.equal(hash(await readFile(f.path)), f.sha256)
+  const stale = await call('storage.budget.run')
+  assert.equal(stale.bytes, 0)
+  for (const f of files) await access(f.path)
+})
+test('C03: constraints, a new star and a changed archive cannot silently relax protections', async (t) => {
+  const { activate, files, p, call, contents } = await managedFixture(t)
+  await activate({ budget: 1 })
+  let result = await call('storage.budget.run')
+  assert.ok(result.shortfall > 0)
+  assert.equal(result.bytes, 0)
+  await activate()
+  p.runs[0].checkpoints[0].starred = true
+  result = await call('storage.budget.run')
+  assert.equal(result.bytes, 0)
+  p.runs[0].checkpoints[0].starred = false
+  p.settings.synchronizedRoots = [path.dirname(files[0].path)]
+  assert.equal((await call('storage.budget.run')).bytes, 0)
+  p.settings.synchronizedRoots = []
+  contents.get(p.archives[0].files[0].parts[0].id)[0] ^= 1
+  await assert.rejects(call('storage.budget.run'), /checksum/)
+  assert.equal(p.archives[0].verified, false)
+  for (const f of files) await access(f.path)
+  await call('storage.budget.disable')
+  await assert.rejects(call('storage.budget.run'), /Enable/)
+})
+test('C03: cross-project consumers block a managed copy and a replaced source is untouched', async (t) => {
+  const { activate, files, ctx, call } = await managedFixture(t)
+  await activate()
+  ctx.workloads = () => [{ id: 'other', runs: [{ files: [files[0]], checkpoints: [] }] }]
+  assert.equal((await call('storage.budget.run')).bytes, 0)
+  ctx.workloads = () => []
+  await writeFile(files[1].path, 'different')
+  await assert.rejects(call('storage.budget.run'), /Source changed/)
+  assert.equal(await readFile(files[1].path, 'utf8'), 'different')
+})
+
+test('CK-05 scenarios rank independent copies and distinguish estimates from protected savings', async (t) => {
+  const { p, files, call } = await fixture(t)
+  const item = async () => (await call('storage.plan', { checkpoints: ['C1'] })).items[0]
+  const initial = await item()
+  assert.equal(initial.restoreRateBps, null)
+  assert.equal(initial.restoreSeconds, null)
+  assert.equal(initial.options.find((o) => o.name === 'Optimizer state only').bytes, 100)
+  assert.equal(initial.options.find((o) => o.name === 'Compression').bytes, null)
+  assert.equal(initial.options[0].name, 'Older intermediate')
+  assert.equal(initial.observedGpuHours, null)
+  p.runs[0].gpuHours = 2.25
+  p.runs[0].files.push({ ...files[0], id: 'alias' })
+  assert.equal((await item()).options[0].name, 'Older intermediate')
+  p.runs[0].files.push({ ...files[0], id: 'copy', path: 'other', identity: 'independent' })
+  p.transfers.push({
+    kind: 'restore',
+    status: 'completed',
+    verified: true,
+    drive: p.drive,
+    total: 200,
+    created: new Date(1000).toISOString(),
+    updated: new Date(3000).toISOString(),
+  })
+  for (const f of files) f.compression = { measured: true, sha256: f.sha256, compressedBytes: 10 }
+  const row = await item()
+  assert.equal(row.options[0].name, 'Verified duplicate')
+  assert.equal(row.options[0].bytes, 30)
+  assert.equal(row.options.find((o) => o.name === 'Compression').bytes, 200)
+  assert.equal(row.restoreRateBps, 100)
+  assert.equal(row.restoreSeconds, 3)
+  assert.equal(row.observedGpuHours, 2.25)
+  assert.equal(row.eligible, false)
+  assert.equal((await call('storage.plan')).reclaimable, 0)
+  files[0].compression.sha256 = 'wrong'
+  assert.equal((await item()).options.find((o) => o.name === 'Compression').bytes, null)
+})
+
+test('metadata carries public question threads with reference-only sensitive evidence', async (t) => {
+  const { p, call } = await fixture(t)
+  p.notes.push(
+    { id: 'q', subject: p.id, text: 'Question?', kind: 'question' },
+    {
+      id: 'a',
+      subject: 'q',
+      text: 'Answer',
+      kind: 'finding',
+      evidence: [
+        { run_id: 'R001', kind: 'log', excerpt: 'PRIVATE' },
+        { run_id: 'R001', kind: 'config', value: 'PRIVATE' },
+        { run_id: 'R001', kind: 'evaluation', id: 'eval', score: 1, prompt: 'PRIVATE' },
+        { run_id: 'R001', kind: 'checkpoint', id: 'C1', epoch: 1, metric: { raw: 'PRIVATE' } },
+      ],
+    },
+    { id: 'private', subject: p.id, text: 'PRIVATE', private: true, kind: 'question' },
+    { id: 'hidden', subject: 'private', text: 'PRIVATE' },
+  )
+  const { report } = await call('drive.preview', { include: 'metadata' })
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE/)
+  assert.equal(report.notes.find((n) => n.id === 'q').kind, 'question')
+  const answer = report.notes.find((n) => n.id === 'a')
+  assert.equal(answer.subject, 'q')
+  assert.equal(answer.evidence[2].score, 1)
+  assert.equal(answer.evidence[3].id, 'C1')
+})

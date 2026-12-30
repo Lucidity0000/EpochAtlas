@@ -5,7 +5,7 @@ import os from 'node:os'
 import { createHash } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { allFiles, digest, slash } from './discoveryCatalog.mjs'
-import { parseFile, roleFor } from './importFormats.mjs'
+import { parseFile, roleFor, streamReader } from './importFormats.mjs'
 
 function preserveArchiveInfo(target, prior) {
   if (!prior) return
@@ -144,6 +144,7 @@ async function readRecord(job, entry, existing, buf) {
   const identity = physical(s)
   const key = identity ?? filename
   if (job.physical.has(key)) {
+    job.hashed += size
     const found = job.physical.get(key)
     for (const r of found) if (!r.file.aliases.includes(filename)) r.file.aliases.push(filename)
     if (path.dirname(found[0].file.path) !== path.dirname(filename)) {
@@ -178,7 +179,12 @@ async function readRecord(job, entry, existing, buf) {
       job.opts.rules.some((r) => r.name === name)
     const limit = 8 * 1024 * 1024
     const sample = inspect && (header || size <= limit) ? Buffer.alloc(Math.min(size, limit)) : null
-    if (inspect && !sample) warning(job, name + ' exceeds the 8 MiB parser limit. Metadata only.')
+    const stream =
+      inspect && !sample ? streamReader(filename, job.opts, (msg) => warning(job, name + ': ' + msg)) : null
+    if (inspect && !sample && !stream)
+      warning(job, name + ' exceeds this format’s bounded sidecar limit. Metadata only.')
+    const priorCount = job.observations
+    if (stream) job.phase = 'Reading log'
     const token = key + ':' + s.size + ':' + s.mtimeNs + ':' + s.ctimeNs
     // Persist only large-file digests. A resumed scan must have the very same
     // file identity, size, mtime and ctime before reusing completed hash work.
@@ -190,12 +196,16 @@ async function readRecord(job, entry, existing, buf) {
       known?.size === size &&
       known?.sha256
     const cached = size > limit && identity && (job.cache.get(token) || samePrevious)
-    const count = cached ? sample?.length || 0 : size
+    const count = cached && !stream ? sample?.length || 0 : size
     for (let offset = 0; offset < count;) {
       await gate(job)
       const { bytesRead } = await fd.read(buf, 0, Math.min(count - offset, buf.length), offset)
       if (!bytesRead) throw Error('Short read')
       if (!cached) hash.update(buf.subarray(0, bytesRead))
+      if (stream) {
+        stream.write(buf.subarray(0, bytesRead))
+        job.observations = priorCount + stream.count()
+      }
       if (sample && offset < sample.length) buf.copy(sample, offset, 0, bytesRead)
       offset += bytesRead
       job.hashed += bytesRead
@@ -235,9 +245,12 @@ async function readRecord(job, entry, existing, buf) {
     }
     if (!identity) file.uncertain = true
     preserveArchiveInfo(file, previous)
-    const parsed = sample
-      ? parseFile(file, sample, job.opts, (msg) => warning(job, name + ': ' + msg))
-      : undefined
+    const parsed = stream
+      ? stream.finish()
+      : sample
+        ? parseFile(file, sample, job.opts, (msg) => warning(job, name + ': ' + msg))
+        : undefined
+    job.observations = priorCount + (parsed?.points?.length || 0)
     const record = { file, parsed }
     job.records.push(record)
     job.physical.set(key, [record])
@@ -301,16 +314,19 @@ export async function walk(job, project, home) {
       }
     }
   }
+  job.phase = 'Finding files'
   await visit(job.root, 0)
+  job.totalFiles = queue.length
   // A second observation after a quiet interval catches incomplete writes that
   // were already active when enumeration reached the folder.
   await sleep(120)
   // If an opaque alias sorts before its conventional checkpoint name, use
   // the name carrying the format information for classification.
   queue.sort((a, b) => Number(roleFor(b.filename) === 'weights') - Number(roleFor(a.filename) === 'weights'))
-  const buf = Buffer.alloc(1024 * 1024)
+  const buf = Buffer.alloc(256 * 1024)
   for (const entry of queue) {
     await gate(job)
+    job.phase = 'Checking files'
     job.current = slash(path.relative(job.root, entry.filename))
     try {
       await readRecord(job, entry, existing, buf)
@@ -318,6 +334,7 @@ export async function walk(job, project, home) {
       if (job.state === 'canceled') throw e
       warning(job, job.current + ' deferred · ' + (e.code ?? e.message))
     }
+    job.processed++
   }
   for (const [sha256, files] of job.hashes) {
     if (files.length > 1 && files[0].size > 0)

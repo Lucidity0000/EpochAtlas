@@ -17,24 +17,26 @@ import {
   label,
   opts,
 } from './ui.jsx'
-import { metric, format, score, calculate } from '../../core/analytics.mjs'
+import { metric, format, score, calculate, files, trials } from '../../core/analytics.mjs'
 import { Roots } from './Scan.jsx'
 import { BudgetSettings } from './Automation.jsx'
 export function NoteForm() {
   const {
     p,
-    modal: { prior, featured, subject },
+    modal: { prior, featured, subject, group },
     close,
     act,
   } = useApp()
   const [run, select] = useState(subject || prior?.subject || p.id),
-    [evidence, set] = useState(prior?.evidence || [])
+    [evidence, set] = useState(
+      prior?.evidence || (group ? [{ run_id: group.ids[0], kind: 'seeds', ...group }] : []),
+    )
   const fields = [
     [
       'kind',
       'Entry type',
       ['finding', 'question', 'hypothesis', 'decision', 'failure', 'experiment', 'annotation', 'conclusion'],
-      prior?.kind,
+      prior?.kind || (group ? 'conclusion' : undefined),
     ],
     ['text', 'Note', 'text', prior?.text || '', 'What did you learn?', true],
     [
@@ -44,6 +46,7 @@ export function NoteForm() {
       prior?.verdict,
     ],
     ['next', 'Next experiment', 'text', prior?.next || ''],
+    ['private', 'Keep this revision out of shared reports and metadata sync', 'check', prior?.private],
     ['featured', 'Show as project brief', 'check', !!featured || (!!prior && prior?.id === p.featured)],
   ]
   const add = () =>
@@ -68,31 +71,122 @@ export function NoteForm() {
       <div className="row spread">
         <b>Evidence</b>
         <Btn icon={Plus} disabled={!p.runs.length} onClick={add}>
-          Link measurement
+          Link evidence
         </Btn>
       </div>
       {evidence.map((e, i) => {
+        const r = p.runs.find((r) => r.id === e.run_id)
+        const options = {
+          checkpoint: r?.checkpoints.map((c) => [c.id, c.id]) || [],
+          file: r ? files(r).map((f) => [f.id, f.name]) : [],
+          evaluation: (p.evaluations || [])
+            .filter((t) => t.run === r?.id && t.result)
+            .map((t) => [t.id, t.name]),
+          figure: p.plots.filter((q) => q.frozen?.some((d) => d.run === r?.id)).map((q) => [q.id, q.name]),
+        }
+        const matches =
+          r?.points.filter(
+            (pt) => e.epoch != null && pt.epoch === e.epoch && Number.isFinite(pt.values[e.metric]),
+          ) || []
+        const replace = (d) => set(evidence.map((t, j) => (i === j ? d : t)))
         const change = (d) => set(evidence.map((t, j) => (j === i ? { ...e, ...d } : t)))
         return (
           <div key={i} className="row wrap">
-            <Select
-              value={e.run_id}
-              options={opts(p.runs)}
-              onChange={(ev) => change({ run_id: ev.target.value })}
-            />
-            <Select
-              value={e.metric}
-              options={p.metrics.map((m) => [m.key, m.name])}
-              placeholder="Run only"
-              onChange={(ev) => change({ metric: ev.target.value })}
-            />
-            <input
-              style={{ width: 128 }}
-              placeholder="Best or epoch #"
-              type="number"
-              value={e.epoch ?? ''}
-              onChange={(ev) => change({ epoch: ev.target.value === '' ? undefined : +ev.target.value })}
-            />
+            {e.kind === 'seeds' ? (
+              <span>
+                {e.ids?.join(', ')} · {e.key} · matched seeds
+              </span>
+            ) : (
+              <>
+                <Select
+                  value={e.run_id}
+                  options={opts(p.runs)}
+                  onChange={(ev) => replace({ run_id: ev.target.value, metric: p.metric })}
+                />
+                <Select
+                  value={e.kind || 'metric'}
+                  options={['metric', 'config', 'log', 'file', 'checkpoint', 'figure', 'evaluation']}
+                  onChange={(ev) =>
+                    replace({
+                      run_id: e.run_id,
+                      kind: ev.target.value,
+                      metric: ev.target.value === 'metric' ? p.metric : undefined,
+                    })
+                  }
+                />
+                {(!e.kind || e.kind === 'metric') && (
+                  <>
+                    <Select
+                      value={e.metric || ''}
+                      options={p.metrics.map((m) => [m.key, m.name])}
+                      placeholder="Run only"
+                      onChange={(ev) => replace({ run_id: e.run_id, metric: ev.target.value })}
+                    />
+                    <Select
+                      value={e.selection || 'best'}
+                      options={['best', 'last', 'mean', 'p95', 'min', 'max']}
+                      onChange={(ev) => change({ selection: ev.target.value, observation: undefined })}
+                    />
+                    <input
+                      style={{ width: 128 }}
+                      placeholder="Epoch #"
+                      type="number"
+                      value={e.epoch ?? ''}
+                      onChange={(ev) =>
+                        change({
+                          epoch: ev.target.value === '' ? undefined : +ev.target.value,
+                          observation: undefined,
+                        })
+                      }
+                    />
+                    {matches.length > 1 && (
+                      <Select
+                        placeholder="Observation"
+                        value={e.observation || ''}
+                        options={matches
+                          .filter((t) => t.id)
+                          .map((pt) => [pt.id, (pt.step ?? pt.time ?? pt.id) + ' · ' + pt.values[e.metric]])}
+                        onChange={(ev) => change({ observation: ev.target.value })}
+                      />
+                    )}
+                  </>
+                )}
+                {e.kind === 'config' && (
+                  <>
+                    <Select
+                      value={e.source || 'config'}
+                      options={[
+                        ['config', 'Declared'],
+                        ['observed', 'Resolved'],
+                      ]}
+                      onChange={(ev) => change({ source: ev.target.value, field: '' })}
+                    />
+                    <Select
+                      placeholder="Parameter"
+                      options={Object.keys(r?.[e.source || 'config'] || {})}
+                      value={e.field || ''}
+                      onChange={(ev) => change({ field: ev.target.value })}
+                    />
+                  </>
+                )}
+                {e.kind === 'log' && (
+                  <textarea
+                    maxLength={2048}
+                    value={e.excerpt || ''}
+                    placeholder="Exact excerpt from Console"
+                    onChange={(ev) => change({ excerpt: ev.target.value })}
+                  />
+                )}
+                {options[e.kind] && (
+                  <Select
+                    placeholder={'Choose ' + e.kind}
+                    value={e.id || ''}
+                    options={options[e.kind]}
+                    onChange={(ev) => change({ id: ev.target.value })}
+                  />
+                )}
+              </>
+            )}
             <button className="link" onClick={() => set(evidence.filter((_, j) => i !== j))}>
               Remove
             </button>
@@ -142,6 +236,19 @@ function Matrix() {
           String(b),
           ...values(x).map((a) => {
             const runs = p.runs.filter((r) => r.config?.[x] === a && r.config?.[y] === b)
+            const queued = p.jobs.filter(
+              (j) =>
+                ['draft', 'approved', 'queued'].includes(j.status) &&
+                j.config?.[x] === a &&
+                j.config?.[y] === b &&
+                !runs.some((r) => r.id === j.run),
+            )
+            if (!runs.length && queued.length)
+              return (
+                <button className="link" onClick={() => go('Queue')}>
+                  {queued.map((t) => t.status).join(', ')}
+                </button>
+              )
             return runs.length ? (
               <button
                 className="link"
@@ -153,7 +260,22 @@ function Matrix() {
                 }
               >
                 {runs
-                  .map((r) => r.id + ' · ' + (r.status === 'completed' ? format(score(r, m), m) : r.status))
+                  .map((r) => {
+                    const checks = trials(
+                      r,
+                      p.runs.find((t) => t.id === r.parent),
+                    ).filter((t) => [x, y].includes(t.key))
+                    const condition = ['untested', 'unverified', 'confounded'].find((status) =>
+                      checks.some((t) => t.status === status),
+                    )
+                    return (
+                      r.id +
+                      ' · ' +
+                      (r.status === 'completed'
+                        ? [format(score(r, m), m), condition].filter(Boolean).join(' · ')
+                        : r.status)
+                    )
+                  })
                   .join(', ')}
               </button>
             ) : (
@@ -163,6 +285,7 @@ function Matrix() {
                 onClick={() =>
                   show({
                     type: 'newrun',
+                    r: p.runs.find((r) => r.id === p.baseline),
                     config: { ...p.runs.find((r) => r.id === p.baseline)?.config, [x]: a, [y]: b },
                   })
                 }
@@ -265,6 +388,7 @@ export function Journal() {
                         {p.notes.find((q) => q.id === n.subject)?.text || n.subject}
                       </span>
                     ))}
+                  {n.private && <span className="tag">Private</span>}
                   {n.verdict && <Status value={n.verdict} />}
                   {p.notes.some((t) => t.supersedes === n.id) && <span className="tag">Superseded</span>}
                   {n.supersedes && <span className="tag">Revision</span>}
@@ -273,7 +397,25 @@ export function Journal() {
                 {n.method && <p>{n.method}</p>}
                 <div className="row wrap">
                   {n.evidence?.map((e, i) => (
-                    <button className="ref" key={i} onClick={() => go('Run', e.run_id)}>
+                    <button
+                      className="ref"
+                      key={i}
+                      onClick={() => {
+                        if (e.kind === 'figure') {
+                          const q = p.plots.find((t) => t.id === e.id)
+                          if (q) return plot(q)
+                        }
+                        if (e.kind === 'checkpoint')
+                          return show({ type: 'checkpoint', run: e.run_id, id: e.id })
+                        if (e.kind) return show({ type: 'json', title: label(e.kind) + ' evidence', data: e })
+                        go('Run', e.run_id)
+                      }}
+                    >
+                      {e.kind === 'seeds' && e.ids
+                        ? e.ids.join(', ') + ' · mean ' + format(e.summary?.mean, metric(p, e.key)) + ' · '
+                        : e.kind
+                          ? [label(e.kind), e.field || e.name || e.id].filter(Boolean).join(' · ') + ' · '
+                          : ''}
                       {e.run_id}
                       {e.epoch != null ? ' · Epoch ' + e.epoch : ''}
                       {e.metric
@@ -305,13 +447,69 @@ export function Journal() {
 export function SettingsPage() {
   const { p, act, form, show } = useApp()
   function editMetric(current = {}) {
+    function preview(data, node) {
+      const output = node.querySelector('output')
+      try {
+        const expr = data.get('formula')
+        if (!expr) {
+          output.textContent = ''
+          return
+        }
+        const run = p.runs.find(
+          (r) => (!data.get('group') || r.experiment === data.get('group')) && r.points.length,
+        )
+        if (!run) {
+          output.textContent = 'No observations in this group'
+          return
+        }
+        const samples = run.points.slice(0, 3).map((pt) => {
+          const values =
+            data.get('missing') === 'zero'
+              ? Object.fromEntries(p.metrics.map((m) => [m.key, pt.values[m.key] ?? 0]))
+              : pt.values
+          return calculate(expr, values) ?? 'missing'
+        })
+        output.textContent = run.id + ' · first values ' + samples.join(', ')
+      } catch (e) {
+        output.textContent = e.message
+      }
+    }
     const fields = [
-      ['key', 'Stable key', 'input', current.key, 'val_accuracy', true],
+      [
+        'key',
+        'Stable key',
+        current.key && current.source !== 'observed' ? 'fixed' : 'input',
+        current.key,
+        'val_accuracy',
+        true,
+      ],
       ['name', 'Display name', 'input', current.name, '', true],
       ['description', 'Description', 'text', current.description],
       ['unit', 'Unit', 'input', current.unit],
       ['precision', 'Decimal places', 'number', current.precision ?? 2],
       ['split', 'Split', 'input', current.split],
+      ['numericType', 'Numeric type', ['float', 'integer'], current.numericType],
+      [
+        'group',
+        'Experiment group',
+        [['', 'All experiments'], ...new Set(p.runs.map((r) => r.experiment).filter(Boolean))],
+        current.group,
+        '',
+        false,
+        preview,
+      ],
+      [
+        'missing',
+        'Missing inputs',
+        [
+          ['propagate', 'Leave result missing'],
+          ['zero', 'Substitute zero'],
+        ],
+        current.missing,
+        '',
+        false,
+        preview,
+      ],
       [
         'direction',
         'Preferred direction',
@@ -322,16 +520,19 @@ export function SettingsPage() {
         current.direction,
       ],
       ['aggregation', 'Aggregation', ['best', 'min', 'max', 'mean', 'last', 'p95'], current.aggregation],
-      ['formula', 'Optional formula · + − * / ( )', 'input', current.formula, 'val_accuracy - 10 * val_loss'],
+      [
+        'formula',
+        'Optional formula · + − * / ( )',
+        'input',
+        current.formula,
+        'val_accuracy - 10 * val_loss',
+        false,
+        preview,
+      ],
     ]
     form(current.key ? 'Edit metric' : 'Create metric', fields, async (d) => {
       if (d.precision < 0 || d.precision > 10 || !Number.isInteger(d.precision))
         throw Error('Precision must be an integer from 0 to 10')
-      if (d.formula) {
-        const example = p.runs.flatMap((r) => r.points).find((pt) => calculate(d.formula, pt.values) != null)
-        if (!example && p.runs.length)
-          throw Error('No observations can evaluate this formula. Check the keys.')
-      }
       await act('metric', d, 'Metric saved')
     })
   }
@@ -415,6 +616,22 @@ export function SettingsPage() {
       </Card>
       <Roots />
       <BudgetSettings />
+      <Card title="Catalog maintenance">
+        <p className="muted">
+          Check all projects or save a verified SQLite copy in the local backups folder. Model files and
+          private evaluation inputs are stored separately.
+        </p>
+        <div className="row wrap">
+          {[
+            ['catalog.check', 'Check integrity'],
+            ['catalog.backup', 'Back up catalog'],
+          ].map(([action, title]) => (
+            <Btn key={action} onClick={async () => show({ type: 'json', title, data: await act(action) })}>
+              {title}
+            </Btn>
+          ))}
+        </div>
+      </Card>
     </>
   )
 }

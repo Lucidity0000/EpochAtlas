@@ -135,6 +135,10 @@ function checkpointGroups(run, records, declared, previous, used) {
           missing.push(base + '-' + String(i).padStart(index.length, '0') + '-of-' + count + suffix)
     group(items, missing)
   }
+  const sidecars = Map.groupBy(
+    records.filter((r) => ['config', 'state', 'tokenizer'].includes(r.file.role)),
+    (r) => path.dirname(r.file.path),
+  )
   const byDir = new Map()
   for (const g of groups) {
     const first = g.members.find((r) => r.file.role === 'weights') ?? g.members[0]
@@ -144,7 +148,7 @@ function checkpointGroups(run, records, declared, previous, used) {
   run.checkpoints = groups
     .map(({ members, meta, missing, source, dir }) => {
       if (byDir.get(dir) === 1)
-        for (const r of records) {
+        for (const r of sidecars.get(dir) || []) {
           if (
             !taken.has(r) &&
             path.dirname(r.file.path) === dir &&
@@ -407,19 +411,32 @@ function reconstructRun(job, dir, records, old, runIds, cpIds) {
   }
   if (run.parent && !run.relation) set('relation', 'unspecified', run.provenance.parent.source, 'inferred')
   checkpointGroups(run, records, declared, old, cpIds)
+  // Build each association index once, even for logs with millions of points.
+  // Exact coordinates with several candidates remain unassigned.
+  const steps = Map.groupBy(
+    run.checkpoints.filter((c) => c.step != null),
+    (c) => c.step,
+  )
+  const epochs = Map.groupBy(
+    run.checkpoints.filter((c) => c.epoch != null),
+    (c) => c.epoch,
+  )
+  const references = new Map()
+  for (const cp of run.checkpoints) {
+    const names = new Set([cp.id, ...cp.files.flatMap((f) => [f.name, slash(path.relative(dir, f.path))])])
+    for (const key of names) references.set(key, references.has(key) ? null : cp.id)
+  }
   for (const point of run.points) {
-    const matches = run.checkpoints.filter((c) =>
-      point.checkpoint
-        ? c.id === point.checkpoint ||
-          c.files.some(
-            (f) =>
-              f.name === point.checkpoint || slash(path.relative(dir, f.path)) === slash(point.checkpoint),
-          )
-        : point.step != null
-          ? point.step === c.step && (point.epoch == null || c.epoch == null || c.epoch === point.epoch)
-          : point.epoch != null && point.epoch === c.epoch,
-    )
-    if (matches.length === 1) point.checkpoint = matches[0].id
+    if (point.checkpoint) {
+      const resolved = references.get(slash(point.checkpoint))
+      if (resolved) point.checkpoint = resolved
+      continue
+    }
+    const matches = point.step != null ? steps.get(point.step) : epochs.get(point.epoch)
+    if (matches?.length === 1) {
+      const cp = matches[0]
+      if (point.epoch == null || cp.epoch == null || cp.epoch === point.epoch) point.checkpoint = cp.id
+    }
   }
   run.points.sort((a, b) =>
     a.step != null && b.step != null

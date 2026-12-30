@@ -2,14 +2,16 @@ import http from 'node:http'
 import fs from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { open } from './core/catalog.mjs'
-export async function serve({ port = 0, picker, notify } = {}) {
-  const catalog = open(),
+export async function serve({ port = 0, picker, notify, desktop } = {}) {
+  const catalog = open(undefined, desktop),
     secret = randomBytes(32).toString('hex'),
     cleanups = []
   const start = async (key) => {
     const ctx = catalog.context(key)
     const { startArchive } = await import('./core/archive.mjs')
     cleanups.push(startArchive(ctx))
+    const { startExecution } = await import('./core/execution.mjs')
+    if (startExecution) cleanups.push(startExecution(ctx))
     try {
       const { startWatchers } = await import('./core/discovery.mjs')
       cleanups.push(startWatchers(ctx))
@@ -26,17 +28,15 @@ export async function serve({ port = 0, picker, notify } = {}) {
       console.error(e.message)
     }
   }
-  for (let p of catalog.list()) start(p.id)
+  for (let p of catalog.list()) await start(p.id)
   if (notify) {
-    const watched = new Set()
+    const watched = new Map()
     const poll = () => {
       for (const p of catalog.list()) {
-        const snapshot = catalog.context(p.id).read()
-        if (!snapshot.settings.notifications) continue
-        const latest = snapshot.alerts?.[0]
-        if (!latest || watched.has(latest.id)) continue
-        watched.add(latest.id)
-        notify(snapshot)
+        if (watched.get(p.id) === p.revision) continue
+        watched.set(p.id, p.revision)
+        const snapshot = catalog.context(p.id).metadata()
+        if (snapshot.settings.notifications) notify(snapshot)
       }
     }
     poll()
@@ -78,7 +78,7 @@ export async function serve({ port = 0, picker, notify } = {}) {
         }
         const ctx = catalog.context(project || 'transformer')
         const result = await ctx.dispatch(action, args)
-        if (action === 'create') start(result.id)
+        if (action === 'create') await start(result.id)
         if (notify && action === 'get' && result.settings.notifications) notify(result)
         return json(result)
       }

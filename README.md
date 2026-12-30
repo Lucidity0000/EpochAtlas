@@ -1,18 +1,29 @@
 # ML Experiment Manager
 
-An offline desktop catalog for existing training folders, new attempts, experiment comparisons and reviewed backups. **0.1.0 is a development preview.** Use a separate backup of valuable training data. See [verification and limitations](STATUS.md) before using the storage tools.
+An offline desktop catalog for existing training folders, new attempts, experiment comparisons and reviewed backups. **Version 1.0.0-rc.1** is an unsigned release candidate for x64. Use a separate backup of valuable training data. See [verification and limitations](STATUS.md) before using the storage tools.
 
 ## Start the desktop
 
-The portable archives include the runtime. Keep the extracted files together. No Node installation, account, language model or internet connection is needed to browse local projects.
+Both installers and both portable archives include the desktop runtime. Keep the extracted files together. No Node installation, account, language model or internet connection is needed to browse local projects.
 
 | Platform | Steps |
 | --- | --- |
-| Windows 10/11 x64 | Extract the entire ZIP to a local folder, then open **MLManager.exe**. The CLI is **mlm.cmd**. The package is unsigned. Windows may display a publisher warning. |
-| Linux or Ubuntu x64 | Extract the tarball on an executable filesystem. From the extracted folder run **./MLManager** as your normal user. The CLI is **./mlm**. A graphical session and normal Chromium libraries are required. |
+| Windows 10/11 x64 | Run **MLManager-Windows-x64-Setup.exe** and launch **ML Experiment Manager** from Start, or extract the entire ZIP and open **MLManager.exe**. The CLI is **mlm.cmd**. The package is unsigned. Windows may display a publisher warning. |
+| Linux or Ubuntu x64 | On Ubuntu install the amd64 package below. For portable use extract the tarball on an executable filesystem. From the extracted folder run **./MLManager** as your normal user. The CLI is **./mlm**. A graphical session and normal Chromium libraries are required. |
 | Windows with WSL 2 | Start the Windows application and use **mlm-wsl** from your distribution. See [WSL instructions](AGENTS-GUIDE.md#connect-wsl-2). |
 
-On Ubuntu, run these commands from the directory containing the download.
+For a per-user Windows installation, the default directory is `%LOCALAPPDATA%\Programs\MLManager`. Close the app and finish active commands before installing an update. Use Windows Installed apps to uninstall. The installer includes an optional desktop shortcut. The catalog stays under your profile.
+
+On Ubuntu 22.04 or 24.04, run these commands from the download directory as a normal user.
+
+```sh
+sudo apt install ./MLManager-Ubuntu-amd64.deb
+ml-manager
+```
+
+The package installs to `/opt/ml-manager` with `ml-manager` and `mlm` launchers. On compatible AppArmor 4 systems it enables Chromium user namespaces for the installed executable only. To remove the application, use `sudo apt remove ml-manager`. The catalog remains in your home directory.
+
+For the Linux portable build, run
 
 ```sh
 tar -xzf MLManager-Linux-x64.tar.gz
@@ -52,9 +63,18 @@ For Windows PowerShell use
 
 Unchanged commands capture their launch context, console output, process state and exit. Use the [Python SDK](sdk/README.md) or scan their output for metrics and checkpoint links. Commands run with your own account permissions. Inspect them and configure output paths before launch. Use `{output}` in an argument or the `MLM_OUTPUT` environment variable to use a new folder. Keep the window or wrapper open during execution.
 
+## Working guides
+
+- [Import existing results and export to TensorBoard](DISCOVERY.md)
+- [Evaluate checkpoints, register datasets and compare seeds](RESEARCH.md)
+- [Build charts and review offline reports](CHARTS.md)
+- [Configure backup, Google sign-in, recovery and metadata sync](STORAGE.md)
+- [Connect agents, schedulers and WSL](AGENTS-GUIDE.md)
+
 ## Data and privacy
 
 - The default private working directory is `~/.mlm` on Linux and `%USERPROFILE%\.mlm` on Windows. Set the absolute environment variable `MLM_HOME` before startup to choose a different directory. The desktop, CLI, Python recorder and MCP service must use the same local directory.
+- Under **Settings → Catalog maintenance**, check integrity or save a verified database snapshot. Schema upgrades from version 1 create a snapshot in `backups` automatically. The snapshot includes measurements and frozen figures. Model files, private evaluation sets and job directories are separate.
 - Use a local filesystem supporting SQLite locks. Avoid network shares and synchronized folders for the working catalog. Back up the entire directory with all clients closed. The live database should never be exchanged between machines.
 - **Discovery** indexes files in place. It does not execute training code or load pickled model objects. Opaque checkpoints have unknown capabilities until evidence is provided. Scripts you explicitly launch are trusted code and can write outside the new folder.
 - See [Storage and recovery](STORAGE.md) for destinations, verified transfers, portable receipts, migration, reversible quarantine and report sharing. Review sensitive content, paths and credentials before export. Data is not encrypted by the app.
@@ -73,4 +93,4 @@ npm start
 
 `npm start` prints a private URL for browser mode. `npm run desktop` uses Electron. To exercise the browser workflow separately, install Playwright for Python and run `python3 test/desktop.py`. Point `CHROMIUM` at an installed Chromium executable if it is not at `/usr/bin/chromium`.
 
-On a POSIX build host with curl, tar, unzip and zip, `npm run package` prepares both x64 archives under `out/`. It checks the official Electron runtime archives against the pinned checksums. To test an extracted package with the CPU example, run `python3 test/packaged.py /path/to/MLManager` from the checkout. The package script uses a new assembly directory under `.runtime/` on each run. Keep these build directories out of source control.
+On a Linux x64 build host with curl, tar, unzip, zip and dpkg-deb, `npm run package` builds both installers and both portable archives under `out/`. It checks the Electron runtimes and NSIS tool archive against pinned checksums. Use `python3 test/release.py` with full 7-Zip, file and the required desktop libraries to compare the installed payloads and launch both extracted Linux builds. To test an extracted package with the CPU example, run `python3 test/packaged.py /path/to/MLManager` from the checkout. The package script uses a new assembly directory under `.runtime/` on each run. Keep these build directories out of source control.

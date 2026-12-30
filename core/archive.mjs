@@ -2,6 +2,9 @@
 // No training data is deserialized and no command from metadata is executed.
 import { promises as io, constants as fs } from 'node:fs'
 import path from 'node:path'
+import { budgetCommand } from './archive-budget.mjs'
+import { syncCommand, syncNow } from './archive-sync.mjs'
+import { cancelSignIn } from './drive-auth.mjs'
 import { recover, resolve } from './portable.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import {
@@ -22,6 +25,7 @@ import {
 const id = () => randomUUID()
 const now = () => new Date().toISOString()
 const digest = (x) => hash(JSON.stringify(x))
+const sameDrive = (a, b) => !!a && !!b && ['provider', 'destination', 'account'].every((k) => a[k] === b[k])
 const list = (value) =>
   Array.isArray(value) ? value : value == null ? [] : String(value).split(',').filter(Boolean)
 const sum = (items, field = 'size') => items.reduce((a, b) => a + (b[field] || 0), 0)
@@ -49,6 +53,11 @@ const rolesAllowed = new Set(['weights', 'state', 'config', 'tokenizer', 'data',
 const safeString = (s) =>
   String(s ?? '')
     .replace(/(bearer\s+|(?:token|secret|password|api[ _-]?key)\s*[:=]\s*)\S+/gi, '$1[redacted]')
+    .replace(
+      /(--(?:access[_-]?token|token|password|passwd|credential|client[_-]?secret|api[_-]?key)\s+)(?:"[^"]*"|'[^']*'|\S+)/gi,
+      '$1[redacted]',
+    )
+    .replace(/(^|[\s=(])(?:[A-Za-z]:[\\/]|\\\\|\/(?!\/)|~\/)[^\s]+/g, '$1[local path omitted]')
     .replace(/https?:\/\/\S+/gi, '[private link omitted]')
     .replace(/\b(?:sk-|ghp_|AIza|AKIA)[\w-]{15,}/g, '[redacted]')
 const blockedKey =
@@ -77,18 +86,97 @@ function pick(x, keys) {
       .map((k) => [k, x[k]]),
   )
 }
+// Export a schema of portable scalar settings. Launch manifests, environment
+// maps, judge settings and arbitrary lists may contain private inputs or argv.
+const privateSetting =
+  /(?:arg|manifest|launch|invocation|cmd|judge|expected|answer|prediction|prompt|sample|input|target|output|label|dataset|example|document|content|raw|file|text|conversation|message|environment|^env$|attachment|evaluation|transcript|^data$|^cwd$|^dir$|__proto__|constructor)/i
+const settingName = /^[a-zA-Z][a-zA-Z0-9_.-]{0,96}$/
+const publicCategory =
+  /^(?:optimizer|optimizer_name|model|model_type|architecture|framework|backend|scheduler|precision|dtype|mode|strategy|activation|criterion|loss|device|task|pooling|objective|solver|padding|normalization|method|sampler)$/i
+function settingsOnly(input, depth = 0) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || depth > 4) return {}
+  const out = {}
+  for (const [name, value] of Object.entries(input)) {
+    if (!settingName.test(name) || blockedKey.test(name) || privateSetting.test(name)) continue
+    if (typeof value === 'boolean' || Number.isFinite(value)) out[name] = value
+    else if (publicCategory.test(name) && typeof value === 'string' && /^[\w.+:-]{1,64}$/.test(value))
+      out[name] = safeString(value)
+    else if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const nested = settingsOnly(value, depth + 1)
+      if (Object.keys(nested).length) out[name] = nested
+    }
+  }
+  return out
+}
+function portableRun(r, metadata) {
+  const row = pick(
+    r,
+    'id name experiment brief status parent relation seed duration gpuHours vram revision created ended',
+  )
+  if (Array.isArray(r.dependencies)) row.dependencies = r.dependencies.filter((v) => typeof v === 'string')
+  for (const key of [
+    'dataset',
+    'split',
+    'preprocessing',
+    'evaluation',
+    ...(metadata ? ['environment'] : []),
+  ]) {
+    const value = r[key]
+    if (
+      typeof value === 'string' &&
+      value.length <= 240 &&
+      !/[\r\n]/.test(value) &&
+      !path.posix.isAbsolute(value) &&
+      !path.win32.isAbsolute(value)
+    )
+      row[key] = safeString(value)
+    else if (typeof value === 'number') row[key] = value
+  }
+  if (metadata) {
+    row.config = settingsOnly(r.config)
+    row.observed = settingsOnly(r.observed)
+    row.tags = Array.isArray(r.tags) ? r.tags.filter((s) => typeof s === 'string') : []
+  }
+  return row
+}
+
+// References only. In particular log excerpts and configuration values may contain private inputs.
+function portableEvidence(e, allowed) {
+  const ref = { run_id: e.run_id }
+  if (['log', 'config'].includes(e.kind)) return { ...ref, kind: e.kind }
+  if (['checkpoint', 'evaluation', 'figure', 'file', 'seeds'].includes(e.kind)) {
+    ref.kind = e.kind
+    if (typeof e.id === 'string' && (e.kind !== 'checkpoint' || allowed.has(e.id))) ref.id = e.id
+    if (e.kind === 'file' && typeof e.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(e.sha256))
+      ref.sha256 = e.sha256
+    if (e.kind === 'evaluation' && Number.isFinite(e.score)) ref.score = e.score
+    if (e.kind === 'seeds' && typeof e.key === 'string') ref.metric = e.key
+  } else if (e.kind) return ref
+  for (const key of ['metric', 'selection', 'observation']) if (typeof e[key] === 'string') ref[key] = e[key]
+  if (allowed.has(e.checkpoint)) ref.checkpoint = e.checkpoint
+  for (const key of ['epoch', 'step', 'version', 'value']) if (Number.isFinite(e[key])) ref[key] = e[key]
+  return ref
+}
 function makeReport(p, runs, cps, mode, filter) {
   const metadata = mode === 'metadata'
   const allowed = new Set([...runs.map((r) => r.id), ...cps.map((c) => c.id), p.id])
+  const runIds = new Set(runs.map((r) => r.id))
+  const visible = (n) => !n.private && allowed.has(n.run || n.subject || n.target || p.id)
+  const questions = new Set(
+    (p.notes || [])
+      .filter((n) => n.kind === 'question' && visible(n) && typeof n.id === 'string')
+      .map((n) => n.id),
+  )
   return sanitize({
-    project: pick(p, 'id name objective brief baseline next metric'),
+    project: pick(
+      p,
+      p.notes?.some((n) => n.private && (n.id === p.featured || n.text === p.brief))
+        ? 'id name objective baseline metric'
+        : 'id name objective brief baseline next metric',
+    ),
     metrics: p.metrics.map((m) => pick(m, 'key name unit split direction precision aggregation version')),
     runs: runs.map((r) => ({
-      ...pick(
-        r,
-        'id name experiment brief status parent relation dataset split seed preprocessing evaluation duration gpuHours vram revision created ended dependencies',
-      ),
-      ...(metadata ? sanitize(pick(r, 'config observed tags environment corrections')) : {}),
+      ...portableRun(r, metadata),
       checkpoints: r.checkpoints
         .filter((c) => allowed.has(c.id))
         .map((c) => ({
@@ -100,27 +188,40 @@ function makeReport(p, runs, cps, mode, filter) {
         if (filter && !allowed.has(c?.id)) return []
         return [
           {
-            ...pick(q, 'epoch step time'),
-            checkpoint: c?.id,
+            ...pick(q, 'id epoch step time'),
+            checkpoint: metadata ? q.checkpoint : c?.id,
             values: Object.fromEntries(
-              Object.entries(q.values || {}).filter(([, v]) => v === null || typeof v === 'number'),
+              Object.entries(q.values || {}).filter(
+                ([, v]) =>
+                  v === null || typeof v === 'number' || ['NaN', 'Infinity', '-Infinity'].includes(v),
+              ),
             ),
           },
         ]
       }),
     })),
     notes: (p.notes || [])
-      .filter((n) => !n.private && allowed.has(n.run || n.subject || n.target || p.id))
-      .map((n) =>
-        pick(n, 'id subject target run author text brief verdict created supersedes evidence next'),
-      ),
+      .filter(
+        (n) =>
+          visible(n) || (metadata && !n.private && questions.has(n.subject) && (!n.run || runIds.has(n.run))),
+      )
+      .map((n) => ({
+        ...(typeof n.kind === 'string' ? { kind: n.kind } : {}),
+        ...pick(n, 'id subject target run author text brief verdict created supersedes next'),
+        evidence: Array.isArray(n.evidence)
+          ? n.evidence.filter((e) => runIds.has(e?.run_id)).map((e) => portableEvidence(e, allowed))
+          : [],
+      })),
     ...(metadata
       ? {
           receipts: p.archives
             .filter(
               (a) =>
-                a.verified &&
-                digest(a.drive) === digest(p.drive) &&
+                (a.verified || a.catalogOnly) &&
+                !!p.drive &&
+                ['account', 'provider', 'destination'].every(
+                  (field) => a.drive?.[field] === p.drive[field],
+                ) &&
                 a.files.some((f) => allowed.has(f.checkpoint)),
             )
             .map((a) => pick(a, 'id object')),
@@ -194,9 +295,7 @@ function staticBundle(report) {
 
 function sourceCopy(p, f) {
   if (!f.verified) return
-  const source = p.archives.find(
-    (a) => a.id === f.archive && a.verified && digest(a.drive) === digest(p.drive),
-  )
+  const source = p.archives.find((a) => a.id === f.archive && a.verified && sameDrive(a.drive, p.drive))
   return source?.files.find((o) => o.id === f.id && o.size === f.size && o.sha256 === f.sha256)
 }
 
@@ -473,14 +572,14 @@ function invalidate(ctx, archive, error) {
     for (const f of allFiles(p)) if (f.archive === archive) f.verified = false
   })
 }
-async function preflight(ctx, t, f, handle) {
+async function preflight(ctx, t, f, handle, unit) {
   if (t.drive.provider !== 'google' || !handle) return
   check(f.sha256, 'Verify local file contents before uploading')
   const whole = createHash('sha256'),
     parts = []
-  for (let n = 0; n < f.size; n += PART) {
+  for (let n = 0; n < f.size; n += unit) {
     guard(ctx, t)
-    const data = await readBlock(handle, n, Math.min(f.size - n, PART))
+    const data = await readBlock(handle, n, Math.min(f.size - n, unit))
     whole.update(data)
     parts.push(hash(data))
   }
@@ -501,12 +600,13 @@ async function runBackup(ctx, t, store) {
     const h = report ? null : await sourceHandle(f)
     const hasher = createHash('sha256')
     try {
-      const approved = await preflight(ctx, t, f, h)
-      for (let offset = 0, i = 0; offset < f.size; offset += PART, ++i) {
+      const unit = t.partSize || PART
+      const approved = await preflight(ctx, t, f, h, unit)
+      for (let offset = 0, i = 0; offset < f.size; offset += unit, ++i) {
         guard(ctx, t)
         const data = report
-          ? Buffer.from(generated[f.name]).subarray(offset, offset + PART)
-          : await readBlock(h, offset, Math.min(PART, f.size - offset))
+          ? Buffer.from(generated[f.name]).subarray(offset, offset + unit)
+          : await readBlock(h, offset, Math.min(unit, f.size - offset))
         if (approved) check(approved[i] === hash(data), 'Source changed during upload')
         hasher.update(data)
         if (f.parts[i] && !f.parts[i].failed) {
@@ -751,6 +851,8 @@ async function runRestore(ctx, t, store) {
       ...pick(f, 'id name role size sha256 checkpoint run'),
       path: target,
       ...(await currentFile({ ...f, path: target })),
+      volume: String((await io.lstat(target, { bigint: true })).dev),
+      allocated: process.platform === 'win32' ? undefined : (await io.stat(target)).blocks * 512,
     })
     await io.unlink(temp)
   }
@@ -783,7 +885,13 @@ async function runRestore(ctx, t, store) {
       ;(f.copies ||= []).push(copy.path)
       if (['drive', 'missing', 'removed', 'offline'].includes(f.status)) {
         f.previous = f.path
-        Object.assign(f, pick(copy, 'path mtime identity'), { status: 'local', links: 1 })
+        Object.assign(f, pick(copy, 'path mtime identity allocated volume'), {
+          status: 'local',
+          links: 1,
+          restoredBy: t.id,
+          aliases: [],
+        })
+        delete f.eviction
       }
     }
   })
@@ -849,6 +957,7 @@ async function launch(ctx, a, kind, wait = false) {
       files,
       report: plan.report,
       total: plan.bytes + plan.overhead,
+      partSize: p.drive.provider === 'google' ? 4 * 1024 * 1024 : PART,
       dependencies: plan.dependencies,
     })
   } else {
@@ -917,12 +1026,97 @@ function inventory(p) {
       known.set(f.identity, [f])
       if (f.allocated != null) allocated += f.allocated
       else uncertain += f.size
-      if (f.sha256) hashes.set(f.sha256, (hashes.get(f.sha256) || 0) + 1)
+      if (/^[a-f0-9]{64}$/i.test(f.sha256) && !f.active && !f.writing) {
+        const key = f.sha256 + ':' + f.size
+        if (!hashes.has(key)) hashes.set(key, new Set())
+        hashes.get(key).add(f.identity)
+      }
     }
   }
   return { known, hashes, shared, allocated, uncertain, logical: sum(files) }
 }
+function lastRestoreRate(p) {
+  for (const t of [...(p.transfers || [])].reverse()) {
+    if (t.kind !== 'restore' || !t.verified || t.status !== 'completed' || !sameDrive(t.drive, p.drive))
+      continue
+    const ms = Date.parse(t.updated) - Date.parse(t.created)
+    if (ms > 0 && Number.isFinite(t.total) && t.total > 0) return (t.total * 1000) / ms
+  }
+  return null
+}
+// Scenario sizes overlap and are never added to the executable plan's savings.
+function scenarios(run, cp, local, hashes) {
+  const ids = new Set(local.map((f) => f.identity))
+  const copies = local.filter(
+    (f) =>
+      !f.demo &&
+      f.identity &&
+      !f.active &&
+      !f.writing &&
+      [...(hashes.get(f.sha256 + ':' + f.size) || [])].some((id) => !ids.has(id)),
+  )
+  const older = run.checkpoints.some(
+    (c) =>
+      c.complete &&
+      (Number.isFinite(cp.step) && Number.isFinite(c.step)
+        ? c.step > cp.step
+        : Number.isFinite(cp.epoch) && Number.isFinite(c.epoch) && c.epoch > cp.epoch),
+  )
+  const state = local.filter((f) => f.role === 'state')
+  const optimizer = state.filter((f) => /^optimizer(?:[._-]|$)/i.test(f.name))
+  const measured =
+    local.length &&
+    local.every(
+      (f) =>
+        f.compression?.measured === true &&
+        /^[a-f0-9]{64}$/i.test(f.sha256) &&
+        f.sha256 === f.compression.sha256 &&
+        Number.isSafeInteger(f.compression.compressedBytes) &&
+        f.compression.compressedBytes > 0,
+    )
+  const bytes = sum(local)
+  const options = []
+  function add(name, bytes, impact) {
+    options.push({ name, bytes, impact, rank: options.length + 1 })
+  }
+  if (copies.length)
+    add(
+      'Verified duplicate',
+      sum(copies),
+      'Independent SHA-256 match. Recheck before relying on another copy.',
+    )
+  if (run.status === 'failed' && bytes) add('Failed attempt', bytes, 'Preserve any useful partial progress.')
+  if (older && bytes)
+    add('Older intermediate', bytes, 'This point would need restoring for inference or branching.')
+  if (state.length)
+    add(
+      'Optimizer state only',
+      optimizer.length ? sum(optimizer) : null,
+      'Separate optimizer files by name. Losing them prevents exact continuation. Keep weights unchanged.',
+    )
+  if (bytes) {
+    add(
+      'Migrate to another drive',
+      bytes,
+      'Needs destination space. Source remains until separately released.',
+    )
+    add('Verified offload', bytes, 'Restore from an independently verified archive to use locally.')
+    add(
+      'Compression',
+      measured ? Math.max(0, bytes - local.reduce((s, f) => s + f.compression.compressedBytes, 0)) : null,
+      measured
+        ? 'Measured size reduction for matching file hashes. Decompress before use.'
+        : 'Requires measured compressed sizes for these exact files.',
+    )
+  }
+  return {
+    options,
+    priority:
+      copies.length && copies.length === local.length ? 0 : run.status === 'failed' ? 1 : older ? 2 : 3,
+  }
+}
 function storagePlan(p, a) {
+  const restoreRateBps = lastRestoreRate(p)
   const { known, hashes, ...stats } = inventory(p)
   const items = []
   const ids = list(a.checkpoints)
@@ -987,14 +1181,11 @@ function storagePlan(p, a) {
     if (p.drive?.provider === 'local' && local.some((f) => folderInside(f.path, p.drive.destination)))
       reasons.push('Archive and source locations overlap')
     if (!p.drive || local.some((f) => !sourceCopy(p, f))) reasons.push('No verified independent archive')
-    const duplicate = local.length && local.every((f) => f.sha256 && hashes.get(f.sha256) > 1)
-    const alternatives = [
-      duplicate && 'Verified duplicate',
-      run.status === 'failed' && 'Failed attempt',
-      local.some((f) => f.role === 'state') && 'Save weights separately',
-      'Migrate to another drive',
-      'Verified offload',
-    ].filter(Boolean)
+    const { options, priority } = scenarios(run, cp, local, hashes)
+    const restoreBytes =
+      cp.complete && cp.files.length && cp.files.every((f) => Number.isSafeInteger(f.size) && f.size >= 0)
+        ? sum(cp.files)
+        : null
     const losses = []
     if (cp.files.some((f) => f.role === 'weights')) losses.push('Local inference and initialization')
     if (cp.resumable || cp.files.some((f) => f.role === 'state')) losses.push('Local continuation')
@@ -1013,10 +1204,15 @@ function storagePlan(p, a) {
       consumers,
       protections: reasons,
       losses,
-      alternatives,
+      alternatives: options.map((o) => o.name),
+      options,
       eligible,
-      restoreBytes: sum(cp.files),
-      priority: duplicate ? 0 : run.status === 'failed' ? 1 : 2,
+      restoreBytes,
+      restoreRateBps,
+      restoreSeconds:
+        restoreRateBps && restoreBytes != null ? Math.ceil(restoreBytes / restoreRateBps) : null,
+      observedGpuHours: Number.isFinite(run.gpuHours) && run.gpuHours >= 0 ? run.gpuHours : null,
+      priority,
     })
     sign.push(cp.files.map((f) => pick(f, 'id path identity mtime sha256 size archive role')))
   }
@@ -1068,7 +1264,7 @@ async function validateOffload(ctx, files) {
     check((await hashSource(f)) === f.sha256, 'Stale preview: source checksum changed')
   }
 }
-async function offload(ctx, a) {
+async function offload(ctx, a, checkRule) {
   check(ctx.human && a.confirm === true && a.fingerprint, 'Review a plan and confirm quarantine')
   const verifyPlan = () => {
     const plan = storagePlan(ctx.read(), a)
@@ -1082,6 +1278,7 @@ async function offload(ctx, a) {
     .filter((i) => ids.has(i.cp.id))
     .flatMap((i) => i.cp.files)
   await validateOffload(ctx, files)
+  checkRule?.()
   verifyPlan()
   const op = { id: id(), created: now(), status: 'in progress', files: [], released: 0 }
   ctx.edit((p) => (p.quarantine ||= []).push(structuredClone(op)))
@@ -1116,6 +1313,7 @@ async function offload(ctx, a) {
         'New protection detected',
       )
       getStore(ctx, ctx.read().archives.find((z) => z.id === f.archive)?.drive)
+      checkRule?.()
       await io.rename(f.path, quarantine)
       entry.status = 'quarantined'
       ctx.edit((p) => {
@@ -1139,7 +1337,10 @@ async function offload(ctx, a) {
 async function undo(ctx, a) {
   check(ctx.human && a.confirm === true, 'Confirm quarantine recovery')
   const op = ctx.read().quarantine?.find((q) => q.id === a.id)
-  check(op, 'Quarantine record not found')
+  check(
+    op && !['releasing', 'offloaded', 'in progress'].includes(op.status),
+    'This operation requires verified archive restore or is still active',
+  )
   for (const file of op.files.filter((f) => ['quarantined', 'moving'].includes(f.status))) {
     check((await hashSource({ ...file, path: file.quarantine })) === file.sha256, 'Quarantined file changed')
     // Native exclusive hard link avoids replacing a file from a subsequent run.
@@ -1212,6 +1413,14 @@ export async function handle(ctx, action, a = {}) {
       return shareReport(ctx, a, false)
     case 'drive.share':
       return shareReport(ctx, a, true)
+    case 'drive.sync.preview':
+    case 'drive.sync.enable':
+    case 'drive.sync.disable':
+    case 'drive.sync.now':
+      return syncCommand(ctx, action, a, makeReport)
+    case 'drive.map.preview':
+    case 'drive.map':
+      return mapLocalRoot(ctx, a, action === 'drive.map')
     case 'drive.recover.preview':
       return recover(ctx, a, false)
     case 'drive.recover':
@@ -1237,12 +1446,16 @@ export async function handle(ctx, action, a = {}) {
         (p) => (p.driveApproval = { fingerprint: plan.fingerprint, expires: Date.now() + 15 * 60 * 1000 }),
       )
     }
+    case 'drive.oauth.cancel':
+      return cancelSignIn(ctx)
+    case 'drive.oauth':
+      return connect(ctx, { ...a, provider: 'google', authorize: true })
     case 'drive.connect':
       return connect(ctx, a)
     case 'drive.disconnect':
       return disconnect(ctx)
     case 'drive.status':
-      return status(ctx)
+      return { ...(await status(ctx)), desktopOAuth: !!ctx.desktop?.openExternal }
     case 'drive.restore.preview':
       return restorePlan(ctx, a)
     case 'drive.restore':
@@ -1251,6 +1464,11 @@ export async function handle(ctx, action, a = {}) {
       return control(ctx, a)
     case 'drive.branch':
       return branch(ctx, a)
+    case 'storage.budget.preview':
+    case 'storage.budget.enable':
+    case 'storage.budget.disable':
+    case 'storage.budget.run':
+      return budgetCommand(ctx, action, a, { storagePlan, validateOffload, offload })
     case 'storage.migrate.preview':
       return migrationPlan(ctx, a)
     case 'storage.migrate':
@@ -1323,7 +1541,7 @@ async function policyPlan(ctx, settings) {
   const plan = await preview(ctx, request)
   if (settings.budget) {
     const total = p.archives
-      .filter((a) => a.verified && digest(a.drive) === digest(p.drive))
+      .filter((a) => a.verified && sameDrive(a.drive, p.drive))
       .reduce((s, a) => s + a.bytes, 0)
     if (plan.bytes + plan.overhead + total > parseBytes(settings.budget))
       plan.missing.push('Archive budget would be exceeded')
@@ -1352,6 +1570,9 @@ async function setPolicy(ctx, a) {
         settings,
         drive: p.drive,
         approved: p.runs.map((r) => r.id),
+        reviewedSidecars: plan.files
+          .filter((f) => !['weights', 'state'].includes(f.role))
+          .map((f) => digest([f.id, f.path, f.role, f.sha256])),
         created: now(),
         status: 'enabled',
       }),
@@ -1366,7 +1587,7 @@ async function applyPolicy(ctx) {
       if (p.backupRule?.created === rule.created) Object.assign(p.backupRule, state)
     })
   try {
-    if (!p.drive || digest(p.drive) !== digest(rule.drive)) throw Error('Reconnect the approved destination')
+    if (!p.drive || !sameDrive(p.drive, rule.drive)) throw Error('Reconnect the approved destination')
     const s = rule.settings
     const hour = new Date().getHours()
     const quiet =
@@ -1377,6 +1598,14 @@ async function applyPolicy(ctx) {
     const plan = await policyPlan(ctx, s)
     check(plan.connected && !plan.missing.length, plan.missing.join(', ') || 'Destination unavailable')
     check(!plan.report.runs.some((r) => !rule.approved.includes(r.id)), 'New runs require a new review')
+    check(
+      plan.files.every(
+        (f) =>
+          ['weights', 'state'].includes(f.role) ||
+          (f.sha256 && rule.reviewedSidecars?.includes(digest([f.id, f.path, f.role, f.sha256]))),
+      ),
+      'Review new or changed raw configuration and tokenizer files',
+    )
     if (plan.fingerprint === rule.previous || (s.include !== 'metadata' && !plan.bytes)) return
     check(ctx.read().backupRule?.created === rule.created, 'Rule changed')
     const t = await launch(
@@ -1405,6 +1634,9 @@ export function startArchive(ctx) {
     busy = true
     try {
       await applyPolicy(ctx)
+      if (ctx.read().catalogSync?.enabled) await syncNow(ctx, makeReport)
+      if (ctx.read().offloadRule?.enabled)
+        await budgetCommand(ctx, 'storage.budget.run', {}, { storagePlan, validateOffload, offload })
     } catch (e) {
       console.error('Archive rule check failed:', e.message)
     } finally {
@@ -1419,7 +1651,13 @@ export function startArchive(ctx) {
 // remain recoverable even if the process exits before the catalog switch.
 const locationFields =
   'path name status identity sha256 size allocated links aliases volume machine distribution mtime changedNs'
-const physicalCopies = (f) => [f, f.original, f.alternative].filter(Boolean)
+const physicalCopies = (f) =>
+  [
+    f,
+    f.original,
+    f.alternative,
+    f.quarantine && f.status === 'drive' ? { ...f, path: f.quarantine, status: 'local' } : null,
+  ].filter(Boolean)
 function migrationIdle(p) {
   check(![...p.runs, ...p.jobs].some(active), 'Wait for running or queued jobs before switching paths')
   check(
@@ -1594,6 +1832,7 @@ async function migrate(ctx, a) {
       members.forEach((f, i) => {
         f.original = pick(f, locationFields)
         f.migration = op.id
+        f.managedIdentity = verified[i].identity
         switchLocation(f, verified[i])
       })
       job.status = 'completed'
@@ -1639,6 +1878,7 @@ async function rollbackMigration(ctx, a) {
       switchLocation(f, f.original)
       delete f.original
       delete f.migration
+      delete f.managedIdentity
     }
     record.status = 'rolled back'
     record.ended = now()
@@ -1739,4 +1979,105 @@ async function shareReport(ctx, a, grant) {
   const entry = { recipient, role: 'reader', permission, created: now(), actor: ctx.actor }
   ctx.edit((p) => p.reports.find((r) => r.id === record.id).grants.push(entry))
   return entry
+}
+
+// A portable revision never supplies a native path. Walk the explicitly chosen
+// root and hash size candidates in place. Even a uniquely named file needs a
+// complete hash match before its path can be attached to a logical artifact.
+async function mapLocalRoot(ctx, a, apply) {
+  const p = ctx.read()
+  const run = p.runs.find((r) => r.id === a.run)
+  check(run && !active(run), 'Select a stopped run')
+  const root = await realDirectory(a.root)
+  const target = run.checkpoints
+    .flatMap((cp) => cp.files)
+    .filter((f) => !isFileLocal(f) && f.sha256 && f.size != null)
+  check(target.length, 'No unavailable files with known checksums in this run')
+  const sizes = new Set(target.map((f) => f.size))
+  const byHash = new Map()
+  const seen = new Set()
+  let walked = 0,
+    skipped = 0
+  async function visit(folder, depth) {
+    for (const ent of await io.readdir(folder, { withFileTypes: true })) {
+      check(++walked <= 100000, 'Choose a narrower root with fewer than 100,000 entries')
+      if (
+        ent.name.startsWith('.') ||
+        ['node_modules', '__pycache__'].includes(ent.name) ||
+        ent.isSymbolicLink()
+      )
+        continue
+      const file = path.join(folder, ent.name)
+      try {
+        if (ent.isDirectory() && depth < 12 && (await io.realpath(file)) === file)
+          await visit(file, depth + 1)
+        if (!ent.isFile()) continue
+        const stat = await io.lstat(file, { bigint: true })
+        if (!stat.isFile() || !sizes.has(Number(stat.size)) || (await io.realpath(file)) !== file) continue
+        const identity = stat.dev + ':' + stat.ino
+        if (seen.has(identity)) continue
+        seen.add(identity)
+        const found = {
+          path: file,
+          name: ent.name,
+          size: Number(stat.size),
+          identity,
+          mtime: Number(stat.mtimeNs) / 1e6,
+        }
+        const sha256 = await hashSource(found)
+        if (!byHash.has(sha256)) byHash.set(sha256, [])
+        byHash.get(sha256).push({ ...found, sha256 })
+      } catch (e) {
+        if (!['EACCES', 'EPERM', 'ENOENT'].includes(e.code)) throw e
+        skipped++
+      }
+    }
+  }
+  await visit(root, 0)
+  const matches = [],
+    missing = [],
+    ambiguous = []
+  for (const f of target) {
+    const candidates = byHash.get(f.sha256) || []
+    if (!candidates.length) missing.push(f.name)
+    else if (candidates.length !== 1) ambiguous.push(f.name)
+    else matches.push({ ...candidates[0], id: f.id, expected: f.name })
+  }
+  const fingerprint = digest([run.id, root, matches, missing, ambiguous])
+  const plan = { root, matches, missing, ambiguous, skipped, fingerprint }
+  if (!apply) return plan
+  check(
+    a.confirm === true && a.fingerprint === fingerprint && matches.length,
+    'Review the verified path matches first',
+  )
+  const copies = []
+  for (const m of matches) copies.push(await locationForCopy(m, m.path))
+  ctx.edit((q) => {
+    const r = q.runs.find((r) => r.id === run.id)
+    check(r && !active(r), 'Run changed during mapping')
+    for (const cp of r.checkpoints) {
+      for (const file of cp.files) {
+        const i = matches.findIndex((x) => x.id === file.id)
+        if (i < 0) continue
+        check(
+          !isFileLocal(file) && file.sha256 === copies[i].sha256,
+          'Local reference changed during mapping',
+        )
+        switchLocation(file, copies[i])
+      }
+      if (
+        cp.declared &&
+        cp.files.length &&
+        cp.files.every((f) => isFileLocal(f)) &&
+        cp.files.some((f) => f.role === 'weights')
+      ) {
+        cp.complete = cp.declared.complete
+        cp.inference = cp.complete && cp.declared.inference
+        cp.resumable = cp.complete && cp.declared.resumable && cp.files.some((f) => f.role === 'state')
+        cp.missing = []
+      }
+    }
+    ;(q.rootMappings ||= []).push({ id: id(), run: r.id, root, count: copies.length, created: now() })
+  })
+  return plan
 }

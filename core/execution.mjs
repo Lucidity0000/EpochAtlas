@@ -1,4 +1,7 @@
 import fs from 'node:fs'
+import { remoteAction, serviceRemote } from './remote.mjs'
+import { referenceAction, prepareEnvironment } from './reproduction.mjs'
+import { score, metric as definition } from './analytics.mjs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
@@ -90,6 +93,7 @@ const properties = [
   'precision',
   'protocol',
   'hypothesis',
+  'initialization',
   'successCriteria',
   'baseline',
   'changes',
@@ -225,6 +229,7 @@ function metric(p, r, a) {
       throw Error('Use numbers, null or explicit non-finite values for ' + k)
     pt.values[k] = value
     let m = p.metrics.find((m) => m.key === k)
+    if (m?.formula) throw Error('Calculated fields are read-only. Record source metrics instead.')
     if (!m) {
       m = {
         key: k,
@@ -345,8 +350,33 @@ async function checkpoint(ctx, a) {
       source: 'SDK',
     }
     current.checkpoints.push(c)
-    if (complete) current.lastCheckpoint = id
-    else
+    if (complete) {
+      current.lastCheckpoint = id
+      const recent = current.checkpoints.filter((cp) => cp.complete && cp.recorded).slice(-6)
+      const sizes = recent.map((cp) => cp.files.reduce((sum, f) => sum + f.size, 0))
+      const interval =
+        recent.length > 1
+          ? (Date.parse(c.recorded) - Date.parse(recent[0].recorded)) / 1000 / (recent.length - 1)
+          : null
+      const projected = Math.max(...sizes)
+      const free = current.telemetry?.findLast((t) => Number.isFinite(t.freeBytes))?.freeBytes
+      const nextBytes = projected * 2
+      const saves = Number.isFinite(free)
+        ? Math.max(0, Math.floor((free - projected) / projected))
+        : undefined
+      current.capacity = {
+        interval,
+        projected,
+        nextBytes,
+        free,
+        saves,
+        secondsRemaining: interval && saves != null ? saves * interval : null,
+        assumption:
+          'Retain every save. One temporary copy. Last six complete checkpoints, largest size and mean interval.',
+      }
+      if (Number.isFinite(free) && nextBytes > free)
+        warn(project, current, 'capacity', 'The next save and temporary copy may exceed available space')
+    } else
       warn(
         project,
         current,
@@ -393,8 +423,36 @@ const signature = (value) =>
       : v,
   )
 
-function capacity(p, home, a) {
-  const space = volume(home, a.output)
+function sharedProjects(ctx, p) {
+  return [p, ...(ctx.workloads?.() || []).filter((other) => other.id !== p.id)]
+}
+
+function hostVolume(ctx, p, output) {
+  const projects = sharedProjects(ctx, p)
+  const raw = String(output || '').replaceAll('\\', '/')
+  const unc = /^\/\/(?:wsl\$|wsl\.localhost)\/([^/]+)(.*)$/i.exec(raw)
+  if (unc) {
+    const mount = projects
+      .flatMap((x) => x.wslVolumes || [])
+      .filter((m) => m.host === os.hostname() && m.name.toLowerCase() === unc[1].toLowerCase())
+      .sort((a, b) => b.measured.localeCompare(a.measured))[0]
+    if (!mount?.image)
+      throw Error('Inspect WSL in Settings to map this guest to its Windows disk before reserving capacity')
+    const host = volume(ctx.home, mount.image.replace(/^\\\\\?\\/, ''))
+    const alias = unc[2].match(/^\/mnt\/([A-Za-z])\//)
+    if (alias) return volume(ctx.home, unc[2])
+    const key = 'wsl:' + unc[1].toLowerCase() + path.posix.normalize(unc[2])
+    return {
+      ...host,
+      output: key,
+      collision: process.platform === 'win32' && fs.existsSync(output),
+      distribution: mount.name,
+    }
+  }
+  return volume(ctx.home, output)
+}
+function capacity(p, ctx, a) {
+  const space = hostVolume(ctx, p, a.output)
   const fields = own(a, [
     'experiment',
     'revision',
@@ -406,7 +464,16 @@ function capacity(p, home, a) {
     'parentCheckpoint',
   ])
   const key = digest(signature(sanitized(fields)))
-  const active = (p.reservations || []).filter((l) => !l.released && (!a.ignore || l.id !== a.ignore))
+  const active = sharedProjects(ctx, p).flatMap((project) =>
+    (project.reservations || [])
+      .filter((l) => !l.released && (!a.ignore || l.id !== a.ignore))
+      .map((l) => ({
+        ...l,
+        project: project.id,
+        limit: project.settings.diskBudget,
+        gpuLimit: project.settings.gpuBudget,
+      })),
+  )
   const same = active.filter((l) => l.key === key).map((l) => l.id)
   const drive = active.filter((l) => l.volume === space.volume)
   const disk = drive.reduce((n, l) => n + l.bytes, 0)
@@ -414,19 +481,28 @@ function capacity(p, home, a) {
   const bytes = amount(a.bytes),
     gpuHours = amount(a.gpuHours)
   const conflicts = []
-  const ceiling = Math.min(p.settings.diskBudget ?? Infinity, space.available ?? Infinity)
+  const ceiling = Math.min(
+    p.settings.diskBudget ?? Infinity,
+    space.available ?? Infinity,
+    ...drive.map((l) => l.limit ?? Infinity),
+  )
   if (same.length && !a.repeatReason?.trim())
     conflicts.push('Equivalent reservation. Give a reason for replication.')
   if (space.collision || (a.output && drive.some((l) => l.output === space.output)))
     conflicts.push('Output path is in use')
   if (disk + bytes > ceiling) conflicts.push('Shared drive capacity exceeded')
-  if (gpu + gpuHours > (p.settings.gpuBudget ?? Infinity)) conflicts.push('GPU hour budget exceeded')
+  if (
+    gpu + gpuHours >
+    Math.min(p.settings.gpuBudget ?? Infinity, ...active.map((l) => l.gpuLimit ?? Infinity))
+  )
+    conflicts.push('GPU hour budget exceeded')
   return {
     key,
     volume: space.volume,
     output: a.output ? space.output : undefined,
     available: space.available,
     duplicates: same,
+    otherProjectBytes: drive.filter((l) => l.project !== p.id).reduce((n, l) => n + l.bytes, 0),
     reservedBytes: disk,
     reservedGpuHours: gpu,
     shortfall: Math.max(0, disk + bytes - ceiling),
@@ -436,7 +512,7 @@ function capacity(p, home, a) {
   }
 }
 function reserve(p, ctx, a, runId) {
-  const info = capacity(p, ctx.home, { ...a, ignore: undefined })
+  const info = capacity(p, ctx, { ...a, ignore: undefined })
   if (info.conflicts.length) throw Error(info.conflicts.join(' · '))
   const item = {
     id: randomUUID(),
@@ -572,7 +648,9 @@ async function prepare(ctx, a, direct) {
     command: display(cmd),
     argv: safeArgv(cmd),
     direct,
-    revision: capture.revision,
+    revision:
+      capture.revision ||
+      (capture.files?.length ? 'snapshot-' + digest(signature(capture.files)) : undefined),
     manifest: capture,
     approvedBy: ctx.actor,
     approved: now(),
@@ -597,6 +675,7 @@ async function prepare(ctx, a, direct) {
     Object.assign(r, { root: cwd, output, manifest: capture, source: 'Managed', command: j.command, job: id })
     j.run = r.id
     j.reservation = reserve(project, ctx, j, r.id).id
+    j.approvalHash = jobFingerprint(j)
     project.jobs.unshift(j)
     return j
   })
@@ -739,15 +818,23 @@ function monitor(ctx, j, child, started, wait, log) {
         const r = run(p, id)
         heartbeat(p, r, { logs: pending, telemetry })
         const proc = telemetry?.processes.find((g) => g.pid === child.pid)
-        if (proc?.used != null) r.vram = Math.max(r.vram || 0, proc.used / 1024)
+        if (proc?.used != null) {
+          r.vram = Math.max(r.vram || 0, proc.used / 1024)
+          const seconds = Math.min(10, (Date.now() - Date.parse(r.lastGpuSample || r.started)) / 1000)
+          r.gpuHours = (r.gpuHours || 0) + Math.max(0, seconds) / 3600
+          r.gpuHoursMethod = 'Sampled NVIDIA process residency'
+          r.lastGpuSample = now()
+        }
         return {
           cancel: r.cancelRequested,
           max: j.maxSeconds || p.settings.maxSeconds,
+          gpuStop: p.settings.enforceGpuBudget === true && j.gpuHours > 0 && r.gpuHours >= j.gpuHours,
           halt: p.settings.stopOnLoss === true && p.alerts?.some((e) => e.run === r.id && e.type === 'loss'),
         }
       })
       pending = ''
       if (state.cancel) stop('canceled', 'Canceled by researcher')
+      else if (state.gpuStop) stop('canceled', 'Approved GPU time budget reached')
       else if (state.halt) stop('canceled', 'Stopped by approved loss rule')
       else if (state.max && (Date.now() - Date.parse(started.started)) / 1000 >= state.max)
         stop('canceled', 'Time budget reached')
@@ -786,7 +873,22 @@ function monitor(ctx, j, child, started, wait, log) {
           outcome: result.status,
           fields: ['status', 'ended', 'exit', 'signal', 'logs'],
         })
-        resolve(result)
+        if (j.verification && result.status === 'completed') {
+          ctx
+            .dispatch('verify', {
+              run: j.verification.run,
+              repeat: result.id,
+              metric: j.verification.metric,
+              tolerance: j.verification.tolerance,
+            })
+            .then(
+              (check) => resolve({ ...result, check }),
+              (error) => {
+                ctx.event('run.verification', id, { outcome: 'error', message: text(error.message) })
+                resolve(result)
+              },
+            )
+        } else resolve(result)
       } catch (e) {
         reject(e)
       }
@@ -797,7 +899,11 @@ function monitor(ctx, j, child, started, wait, log) {
 async function launch(ctx, id, wait, rawCommand) {
   requireHuman(ctx)
   const j = ctx.edit((p) => {
+    if (sharedProjects(ctx, p).some((x) => x.wslOperations?.some((item) => item.status === 'running')))
+      throw Error('Wait for host maintenance to finish')
     const j = job(p, id)
+    if (!j.direct && j.approvalHash && j.approvalHash !== jobFingerprint(j))
+      throw Error('The approved launch has changed. Review it again.')
     if (!['queued', 'paused'].includes(j.status)) throw Error('Only approved queued jobs can start')
     if (j.direct && !rawCommand)
       throw Error('A direct command must be launched from a trusted terminal or the desktop')
@@ -814,10 +920,9 @@ async function launch(ctx, id, wait, rawCommand) {
     const telemetry = await sample(path.dirname(j.output))
     await verifyInputs(j)
     const settings = ctx.read().settings
-    const wanted = ctx
-      .read()
-      .reservations.filter((r) => !r.released && r.volume === volume(ctx.home, j.output).volume)
-      .reduce((n, r) => n + r.bytes, 0)
+    const check = capacity(ctx.read(), ctx, { ...j, ignore: j.reservation, repeatReason: 'approved launch' })
+    if (check.conflicts.length) throw Error(check.conflicts.join(' · '))
+    const wanted = check.reservedBytes + check.bytes
     if (wanted > Math.min(telemetry.freeBytes ?? 0, settings.diskBudget ?? Infinity))
       throw Error('Insufficient disk capacity. Review the queue.')
     if (job(ctx.read(), j.id).status !== 'starting') throw Error('Canceled before launch')
@@ -857,6 +962,9 @@ async function launch(ctx, id, wait, rawCommand) {
     }
     const started = ctx.edit((p) => {
       const current = job(p, j.id)
+      if (j.batchId && (!current.batchId || current.batchId !== j.batchId))
+        throw Error('Queue approval was withdrawn')
+      if (p.executionPaused && j.batchId) throw Error('Queue paused before launch')
       if (current.status !== 'starting') throw Error('Job was canceled')
       current.status = 'running'
       const r = run(p, j.run)
@@ -956,6 +1064,22 @@ function reconcile(ctx) {
 }
 
 export async function handle(ctx, action, a = {}) {
+  if (action.startsWith('queue.remote.') || action.startsWith('queue.webhook.'))
+    return remoteAction(ctx, action, a)
+  if (action.startsWith('run.reference.')) return referenceAction(ctx, action, a)
+  if (action === 'queue.environment') return prepareEnvironment(ctx, a)
+  if (action === 'queue.repeat') return repeat(ctx, a)
+  if (action === 'queue.template.save') return saveTemplate(ctx, a)
+  if (action === 'queue.template.enqueue') {
+    requireHuman(ctx)
+    const template = ctx.read().templates?.find((row) => row.id === a.id)
+    if (!template || template.hash !== jobFingerprint(job(ctx.read(), template.job)))
+      throw Error('The registered template changed. Register it again.')
+    return repeat(ctx, { ...a, run: template.run }, template)
+  }
+  if (action === 'queue.batch' || action === 'queue.pause') return batch(ctx, action, a)
+  if (action === 'run.suggest') return suggest(ctx, a)
+  if (action === 'run.suggestion.review') return reviewSuggestion(ctx, a)
   const key = who(a)
   if (eventID(a) && action.startsWith('run.')) {
     const match = previous(ctx.read(), a)
@@ -981,6 +1105,8 @@ export async function handle(ctx, action, a = {}) {
     case 'run.interrupt':
       return mutateRun(ctx, a, action, (p, r) => {
         if (r.job) throw Error('Only the command recorder can finalize a managed launch')
+        if (p.remoteJobs?.some((j) => j.run === r.id) && !ctx.human)
+          throw Error('Linked scheduler attempts are reconciled by the scheduler')
         finish(
           p,
           r,
@@ -997,7 +1123,7 @@ export async function handle(ctx, action, a = {}) {
       return launch(ctx, j.id, !!a.wait, argv(a.command))
     }
     case 'queue.preview':
-      return capacity(ctx.read(), ctx.home, { ...a, ignore: undefined })
+      return capacity(ctx.read(), ctx, { ...a, ignore: undefined })
     case 'queue.reserve':
       return ctx.edit((p) => reserve(p, ctx, a))
     case 'queue.renew':
@@ -1044,5 +1170,349 @@ export async function handle(ctx, action, a = {}) {
     }
     default:
       throw Error('Unknown execution operation ' + action)
+  }
+}
+
+function jobFingerprint(j) {
+  return digest(
+    signature(
+      own(j, [
+        'id',
+        'run',
+        'actor',
+        'machine',
+        'output',
+        'cwd',
+        'argv',
+        'seed',
+        'checkpoint',
+        'inputs',
+        'manifest',
+        'config',
+        'maxSeconds',
+        'gpuHours',
+        'bytes',
+        'verification',
+      ]),
+    ),
+  )
+}
+
+// A repeat starts with the original captured files, even if the checkout and
+// its Git history have since changed. Input hashes and the job identity are rechecked.
+function saveTemplate(ctx, a) {
+  requireHuman(ctx)
+  if (a.confirm !== true || !a.name?.trim()) throw Error('Name and review this template first')
+  return ctx.edit((p) => {
+    const j = job(p, a.id)
+    if (
+      !j.approved ||
+      !j.manifest?.files?.length ||
+      j.approvalHash !== jobFingerprint(j) ||
+      j.argv.some((x) => x.includes('[redacted]'))
+    )
+      throw Error('A verified local snapshot and command are required')
+    if (p.templates?.some((t) => t.name === a.name.trim())) throw Error('Use a unique template name')
+    const template = {
+      id: randomUUID(),
+      name: text(a.name.trim()),
+      job: j.id,
+      run: j.run,
+      hash: j.approvalHash,
+      created: now(),
+      actor: ctx.actor,
+    }
+    ;(p.templates ??= []).unshift(template)
+    return template
+  })
+}
+async function repeat(ctx, a, template) {
+  requireHuman(ctx)
+  const p = ctx.read(),
+    sourceRun = run(p, a.run),
+    source = job(p, sourceRun.job)
+  if (
+    !source.manifest?.files?.length ||
+    source.machine !== os.hostname() ||
+    !source.approved ||
+    source.argv.some((v) => v.includes('[redacted]'))
+  )
+    throw Error('The complete launch snapshot is unavailable on this machine')
+  if (source.approvalHash !== jobFingerprint(source))
+    throw Error('Original launch is unavailable or changed. Capture a new approved run.')
+  if (a.confirm !== true) throw Error('Confirm the captured command, environment and input references')
+  const tolerance = amount(a.tolerance)
+  const metric = a.metric || p.metric
+  if (!p.metrics.some((m) => m.key === metric)) throw Error('Select a recorded metric')
+  await verifyInputs(source)
+  const environment =
+    a.environment && p.preparedEnvironments?.find((e) => e.id === a.environment && e.status === 'ready')
+  if (a.environment && !environment) throw Error('Choose a prepared environment')
+  const command = [...source.argv]
+  if (environment) {
+    if (!/^python(?:\d+(?:\.\d+)?)?(?:\.exe)?$/i.test(path.basename(command[0])))
+      throw Error('Only a Python command can switch to a prepared interpreter')
+    command[0] = environment.bin
+  }
+  const id = randomUUID(),
+    dir = rootFor(ctx, id)
+  await fsp.mkdir(dir, { mode: 0o700 })
+  await fsp.mkdir(path.join(dir, 'source'), { mode: 0o700 })
+  for (const item of source.manifest.files) {
+    if (path.isAbsolute(item.path) || item.path.split(/[\\/]/).includes('..'))
+      throw Error('Invalid source path')
+    const old = path.join(rootFor(ctx, source.id), 'source', item.path)
+    const content = await fsp.readFile(old)
+    if (digest(content) !== item.sha256) throw Error('The captured source failed verification')
+    const dest = path.join(dir, 'source', item.path)
+    await fsp.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 })
+    await fsp.writeFile(dest, content, { mode: (await fsp.stat(old)).mode & 0o700, flag: 'wx' })
+  }
+  const j = {
+    ...own(source, [...draftFields, 'manifest', 'checkpoint', 'revision', 'inputs']),
+    id,
+    created: now(),
+    machine: os.hostname(),
+    actor: ctx.actor,
+    status: 'queued',
+    output: path.join(dir, 'output'),
+    argv: command,
+    command: display(command),
+    name: source.name + ' · rerun',
+    parent: a.run,
+    relation: 'reproduction',
+    environment: environment ? environment.environment.python : source.environment,
+    approvedBy: ctx.actor,
+    approved: now(),
+    repeatReason: text(a.repeatReason || 'Controlled reproducibility check'),
+    verification: { run: a.run, metric, tolerance },
+    seed: a.seed ?? source.seed,
+  }
+  if (template) {
+    j.name = template.name
+    j.template = template.id
+    j.relation = 'recipe'
+    j.config = sanitized(a.config || source.config || {})
+    if (!j.config || Array.isArray(j.config) || typeof j.config !== 'object')
+      throw Error('Supply a configuration object')
+    delete j.verification
+  }
+  return ctx.edit((project) => {
+    const r = register(project, ctx, { ...j, id: undefined, host: undefined, remoteId: undefined }, 'queued')
+    Object.assign(r, {
+      root: j.cwd,
+      output: j.output,
+      manifest: j.manifest,
+      source: 'Managed',
+      command: j.command,
+      job: id,
+    })
+    j.run = r.id
+    j.reservation = reserve(project, ctx, j, r.id).id
+    j.approvalHash = jobFingerprint(j)
+    project.jobs.unshift(j)
+    return j
+  })
+}
+
+// Automation applies to an exact reviewed set. A proposal arriving tomorrow cannot
+// inherit last night's approval. The scheduler uses the same launching transaction.
+function batch(ctx, action, a) {
+  requireHuman(ctx)
+  return ctx.edit((p) => {
+    if (action === 'queue.pause') {
+      p.executionPaused = true
+      for (const j of p.jobs) if (j.status === 'queued') delete j.batchId
+      return { paused: true }
+    }
+    if (a.confirm !== true || !Array.isArray(a.jobs) || !a.jobs.length)
+      throw Error('Review at least one queued command')
+    const id = randomUUID(),
+      jobs = a.jobs.map((key) => job(p, key))
+    for (const j of jobs) {
+      if (
+        j.status !== 'queued' ||
+        j.direct ||
+        j.approvalHash !== jobFingerprint(j) ||
+        !j.approved ||
+        j.machine !== os.hostname()
+      )
+        throw Error('The reviewed queue changed. Inspect each captured command first.')
+      j.batchId = id
+    }
+    p.executionPaused = false
+    const record = { id, jobs: jobs.map((j) => j.id), created: now(), actor: ctx.actor }
+    ;(p.batches ??= []).unshift(record)
+    return record
+  })
+}
+function suggest(ctx, a) {
+  const kind = a.kind
+  if (!['metric', 'annotation', 'board', 'report', 'experiment'].includes(kind) || !a.text?.trim())
+    throw Error('Supply a supported suggestion and description')
+  return ctx.edit((p) => {
+    const evidence = (a.evidence || []).map((item) => {
+      const r = run(p, item.run_id)
+      if (!item.metric) return { run_id: r.id }
+      const m = definition(p, item.metric)
+      const points = r.points.filter(
+        (pt) =>
+          Number.isFinite(pt.values[item.metric]) &&
+          (item.epoch == null || pt.epoch === item.epoch) &&
+          (item.checkpoint == null || pt.checkpoint === item.checkpoint),
+      )
+      if (!points.length) throw Error('Missing observation for ' + r.id + ' / ' + item.metric)
+      const value = score({ ...r, points }, m)
+      if (item.value != null && item.value !== value)
+        throw Error('A claimed value differs from the stored observation')
+      return {
+        run_id: r.id,
+        metric: item.metric,
+        epoch: item.epoch,
+        checkpoint: item.checkpoint,
+        value,
+        unit: m.unit,
+      }
+    })
+    if (['annotation', 'board', 'report'].includes(kind) && !evidence.some((e) => e.metric))
+      throw Error('Link a recorded measurement')
+    if (
+      kind === 'metric' &&
+      (!/^[a-zA-Z_]\w*$/.test(a.definition?.key) || p.metrics.some((m) => m.key === a.definition.key))
+    )
+      throw Error('Propose a new metric key')
+    const record = {
+      id: randomUUID(),
+      actor: ctx.actor,
+      created: now(),
+      status: 'draft',
+      kind,
+      text: text(a.text),
+      evidence,
+      definition: sanitized(a.definition),
+      gpuHours: amount(a.gpuHours),
+      bytes: amount(a.bytes),
+    }
+    ;(p.suggestions ??= []).unshift(record)
+    return record
+  })
+}
+async function reviewSuggestion(ctx, a) {
+  requireHuman(ctx)
+  const record = ctx.read().suggestions?.find((s) => s.id === a.id && s.status === 'draft')
+  if (!record) throw Error('Draft is no longer available')
+  if (a.accept === true) {
+    if (record.kind === 'metric') await ctx.dispatch('metric', record.definition)
+    else if (record.kind === 'experiment')
+      await ctx.dispatch('queue.propose', {
+        ...record.definition,
+        brief: record.text,
+        gpuHours: record.gpuHours,
+        bytes: record.bytes,
+      })
+    else
+      await ctx.dispatch('note', {
+        text: record.text,
+        kind: record.kind,
+        evidence: record.evidence,
+        subject: record.evidence[0]?.run_id,
+      })
+  }
+  return ctx.edit((p) => {
+    const item = p.suggestions.find((s) => s.id === a.id)
+    Object.assign(item, {
+      status: a.accept === true ? 'accepted' : 'rejected',
+      reviewed: now(),
+      reviewer: ctx.actor,
+    })
+    return item
+  })
+}
+export async function advanceQueue(ctx) {
+  const p = ctx.read()
+  if (p.executionPaused || !ctx.human) return
+  const waiting = p.jobs
+    .filter(
+      (j) =>
+        j.batchId &&
+        j.status === 'queued' &&
+        p.batches?.some((b) => b.id === j.batchId && b.jobs.includes(j.id)),
+    )
+    .reverse()
+  for (const j of waiting) {
+    const latest = ctx.read()
+    if (
+      latest.executionPaused ||
+      latest.jobs.filter((row) => ['running', 'starting'].includes(row.status)).length >=
+        (latest.settings.concurrency ?? 1)
+    )
+      return
+    try {
+      await launch(ctx, j.id, false)
+      ctx.event('queue.automatic', j.run, { outcome: 'started', batch: j.batchId })
+    } catch (e) {
+      if (/Concurrency limit|Only approved queued/.test(e.message)) return
+      ctx.edit((project) => {
+        const current = job(project, j.id)
+        if (current.status === 'queued') {
+          current.status = 'paused'
+          current.error = text(e.message)
+        }
+      })
+      ctx.event('queue.automatic', j.run, { outcome: 'paused', message: text(e.message) })
+    }
+  }
+}
+export function startExecution(ctx) {
+  let active = false,
+    remote = false,
+    closed = false,
+    last = 0
+  const tick = async () => {
+    if (closed || active) return
+    active = true
+    try {
+      const p = ctx.metadata?.() ?? ctx.read()
+      if (p.jobs.some((j) => j.batchId && j.status === 'queued')) await advanceQueue(ctx)
+      if (closed) return
+      if (!remote && (p.scheduler || p.webhook)) {
+        remote = true
+        serviceRemote(ctx)
+          .catch((e) => {
+            if (!closed) ctx.event('scheduler.service', p.id, { outcome: 'error', message: scrub(e.message) })
+          })
+          .finally(() => {
+            remote = false
+          })
+      }
+      if (Date.now() - last > 15000) {
+        last = Date.now()
+        if (p.runs.some((r) => r.status === 'running' && (!r.job || !live.has(r.id)))) reconcile(ctx)
+        const failures = p.transfers.filter(
+          (t) => t.status === 'failed' && !p.alerts?.some((e) => e.transfer === t.id),
+        )
+        if (failures.length)
+          ctx.edit((project) => {
+            for (const t of failures)
+              (project.alerts ??= []).unshift({
+                id: randomUUID(),
+                time: now(),
+                transfer: t.id,
+                type: 'transfer',
+                message: text(t.error || 'Transfer failed'),
+              })
+          })
+      }
+    } catch (e) {
+      if (!closed) ctx.event('queue.tick', 'service', { outcome: 'error', message: text(e.message) })
+    } finally {
+      active = false
+    }
+  }
+  const timer = setInterval(tick, 2000)
+  timer.unref()
+  return () => {
+    closed = true
+    clearInterval(timer)
   }
 }

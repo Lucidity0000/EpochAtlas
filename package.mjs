@@ -1,4 +1,5 @@
-// Produce portable archives on a POSIX build host. No system changes or signing.
+// Build portable archives and native installers on Linux x64.
+import { normalize, ubuntu, windows as setup } from './packaging/installers.mjs'
 import {
   existsSync,
   readFileSync,
@@ -26,16 +27,20 @@ for (const platform of platforms) {
   if (!['linux', 'win32'].includes(platform)) throw Error('Use linux or win32')
   const windows = platform === 'win32'
   const archive = 'electron-v' + version + '-' + platform + '-x64.zip'
-  const runtime = resolve('.runtime/' + platform + '.zip')
-  if (!existsSync(runtime))
+  const runtime = resolve('.runtime/' + archive)
+  if (!existsSync(runtime)) {
+    const download = runtime + '.download'
     execFileSync('curl', [
       '-fLsS',
       '--retry',
       '2',
       '-o',
-      runtime,
+      download,
       'https://github.com/electron/electron/releases/download/v' + version + '/' + archive,
     ])
+    if (sha(download) !== checks[archive]) throw Error('Electron runtime checksum mismatch')
+    renameSync(download, runtime)
+  }
   if (sha(runtime) !== checks[archive]) throw Error('Electron runtime checksum mismatch')
   const stage = mkdtempSync(resolve('.runtime/assemble-'))
   const root = join(stage, 'MLManager')
@@ -60,13 +65,25 @@ for (const platform of platforms) {
     'README.md',
     'STORAGE.md',
     'STATUS.md',
+    'DISCOVERY.md',
+    'CHARTS.md',
+    'RESEARCH.md',
     'SPEC.md',
   ]) {
     if (existsSync(file))
       cpSync(file, join(dir, file), { recursive: true, filter: (f) => !f.includes('__pycache__') })
   }
   cpSync('sdk', join(root, 'sdk'), { recursive: true, filter: (f) => !f.includes('__pycache__') })
-  for (const name of ['README.md', 'AGENTS-GUIDE.md', 'STORAGE.md', 'STATUS.md', 'SPEC.md'])
+  for (const name of [
+    'README.md',
+    'AGENTS-GUIDE.md',
+    'STORAGE.md',
+    'STATUS.md',
+    'DISCOVERY.md',
+    'CHARTS.md',
+    'RESEARCH.md',
+    'SPEC.md',
+  ])
     if (existsSync(name)) cpSync(name, join(root, name))
   cpSync('dist/NOTICES.txt', join(root, 'NOTICES.txt'))
   if (windows) {
@@ -84,6 +101,9 @@ for (const platform of platforms) {
     for (const file of ['MLManager', 'mlm', 'chrome_crashpad_handler', 'chrome-sandbox'])
       chmodSync(join(root, file), 0o755)
   }
+  normalize(root)
+  const installer = windows ? setup(root, stage, out) : ubuntu(root, stage, out)
+  console.log(sha(installer), installer)
   const output = join(out, windows ? 'MLManager-Windows-x64.zip' : 'MLManager-Linux-x64.tar.gz')
   if (windows) {
     const archive = join(stage, 'windows.zip')

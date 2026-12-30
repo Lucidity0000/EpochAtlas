@@ -1,6 +1,6 @@
 {
   "name": "ml-experiment-manager",
-  "version": "0.1.0",
+  "version": "1.0.0-rc.1",
   "private": true,
   "type": "module",
   "main": "desktop.cjs",
@@ -22,12 +22,15 @@
   },
   "devDependencies": {
     "@fontsource-variable/inter": "^5.2.8",
-    "electron": "^42.5.1",
-    "esbuild": "^0.27.2",
+    "7zip-bin": "^5.2.0",
+    "electron": "42.11.18",
+    "esbuild": "0.27.2",
     "jspdf": "^4.0.0",
     "lucide-react": "^0.562.0",
+    "pe-library": "2.0.3",
     "prettier": "^3.7.4",
     "react": "^19.2.1",
-    "react-dom": "^19.2.1"
+    "react-dom": "^19.2.1",
+    "resedit": "^3.1.1"
   }
 }

@@ -35,7 +35,7 @@ def verify(root, home):
     scan = call("scan", "--human", "--project", project["id"], str(result["output"]))
     assert scan["state"] == "ready"
     smoke = subprocess.run(
-        [str(executable), "--ozone-platform=headless", "--disable-gpu",
+        [str(executable), *([] if win or os.getenv("DISPLAY") else ["--ozone-platform=headless"]), "--disable-gpu",
          "--user-data-dir=" + str(home / "profile"), "--smoke-test"],
         cwd=root, env=env, timeout=25
     )

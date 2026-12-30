@@ -1,3 +1,4 @@
+import { crc32cMasked } from './interchange.mjs'
 // The importer runs only these built-in adapters. A project's code and binary
 // model objects are never loaded. Text passed here is size limited by the walker.
 import path from 'node:path'
@@ -165,17 +166,7 @@ export function observations(rows, mapping = {}) {
 
 // TensorBoard stores a stream of checksummed protobufs. Only inspect the wire
 // fields needed for scalars. Skip images, graphs, plugin payloads and histograms.
-const crcTable = Uint32Array.from({ length: 256 }, (_, i) => {
-  let n = i
-  for (let b = 0; b < 8; b++) n = (n >>> 1) ^ (n & 1 ? 0x82f63b78 : 0)
-  return n
-})
-function crc32cMasked(bytes) {
-  let crc = 0xffffffff
-  for (const b of bytes) crc = crcTable[(crc ^ b) & 0xff] ^ (crc >>> 8)
-  crc = ~crc
-  return (((crc >>> 15) | (crc << 17)) + 0xa282ead8) >>> 0
-}
+
 function* fields(bytes) {
   let offset = 0
   function take(n) {
@@ -351,5 +342,252 @@ export function parseFile(file, buffer, { mapping = {}, rules = [] } = {}, warn 
     // Do not echo parser exceptions containing a copy of the input document.
     file.inspection = 'unknown'
     warn('Unable to safely parse file. Its metadata remains in the index.')
+  }
+}
+
+// Incremental adapters consume the same bytes as the hash pass. Retain a single
+// bounded record (not the entire log), and only commit observations after the
+// matching final stat check in the walker.
+const recordCap = 8 * 1024 * 1024
+function eventReader(mapping, warn) {
+  const points = []
+  const prefix = Buffer.alloc(12)
+  let size = 0,
+    offset = 0,
+    frame = null,
+    skip = 0,
+    invalid = false
+  return {
+    count: () => points.length,
+    write(bytes) {
+      for (let i = 0; i < bytes.length && !invalid;) {
+        if (skip) {
+          const n = Math.min(skip, bytes.length - i)
+          skip -= n
+          i += n
+          continue
+        }
+        if (!frame) {
+          const n = Math.min(12 - offset, bytes.length - i)
+          bytes.copy(prefix, offset, i, i + n)
+          i += n
+          offset += n
+          if (offset < 12) break
+          size = Number(prefix.readBigUInt64LE(0))
+          if (!Number.isSafeInteger(size) || crc32cMasked(prefix.subarray(0, 8)) !== prefix.readUInt32LE(8)) {
+            invalid = true
+            warn('Invalid TensorBoard frame header. Remaining records skipped.')
+            break
+          }
+          if (size > recordCap) {
+            warn('Large TensorBoard event skipped. Other records will still be read.')
+            offset = 0
+            skip = size + 4
+            continue
+          }
+          frame = Buffer.allocUnsafe(size + 16)
+          prefix.copy(frame)
+        }
+        const n = Math.min(frame.length - offset, bytes.length - i)
+        bytes.copy(frame, offset, i, i + n)
+        i += n
+        offset += n
+        if (offset === frame.length) {
+          try {
+            for (const row of observations(tensorBoard(frame), mapping)) points.push(row)
+          } catch {
+            warn('Invalid TensorBoard event skipped')
+          }
+          offset = 0
+          frame = null
+        }
+      }
+    },
+    finish() {
+      if ((offset || skip) && !invalid) warn('Incomplete TensorBoard tail skipped')
+      return { points }
+    },
+  }
+}
+
+function delimitedRecords(format, read, warn) {
+  const quotedFormat = ['csv', 'tsv'].includes(format)
+  let pending = '',
+    quoted = false,
+    oversize = false,
+    header
+  function flush() {
+    const text = pending
+    pending = ''
+    if (oversize) {
+      oversize = false
+      return
+    }
+    if (!text.trim()) return
+    try {
+      if (quotedFormat) {
+        if (!header) {
+          header = text
+          return
+        }
+        const [row] = csv(header + '\n' + text, format === 'tsv' ? '\t' : ',')
+        if (row) read(row)
+      } else if (format === 'mlflow') {
+        const [time, value, step] = text.trim().split(/\s+/)
+        read({ time, value, step })
+      } else read(JSON.parse(text))
+    } catch {
+      warn('Skipped malformed record')
+    }
+  }
+  function append(part) {
+    if (oversize) return
+    if (part.length + pending.length > recordCap) {
+      pending = ''
+      oversize = true
+      warn('Oversize record skipped')
+      return
+    }
+    pending += part
+  }
+  return {
+    write(text) {
+      let start = 0
+      for (let i = 0; i < text.length; i++) {
+        if (quotedFormat && text[i] === '"') quoted = !quoted
+        if (text[i] === '\n' && !quoted) {
+          append(text.slice(start, i))
+          flush()
+          start = i + 1
+        }
+      }
+      append(text.slice(start))
+    },
+    finish() {
+      if (quoted) warn('Unclosed CSV field skipped')
+      else flush()
+    },
+  }
+}
+
+// Stream either a top-level array or a recognized array in a sidecar. Preserve
+// bounded top-level metadata on both sides, including trainer epoch and step.
+function jsonRecords(read, warn) {
+  let depth = 0,
+    quoted = false,
+    escaped = false,
+    state = 'prefix',
+    root = 0,
+    buffer = '',
+    prefix = '',
+    invalid = false
+  function append(part) {
+    if (invalid) return
+    if (buffer.length + part.length > recordCap) {
+      invalid = true
+      buffer = ''
+      warn('JSON sidecar or individual record exceeds the inspection limit')
+    } else buffer += part
+  }
+  function item() {
+    if (buffer.trim())
+      try {
+        read(JSON.parse(buffer))
+      } catch {
+        warn('Skipped malformed JSON record')
+      }
+    buffer = ''
+  }
+  return {
+    write(text) {
+      let start = 0
+      for (let i = 0; i < text.length && !invalid; i++) {
+        const c = text[i]
+        if (quoted) {
+          if (escaped) escaped = false
+          else if (c === '\\') escaped = true
+          else if (c === '"') quoted = false
+          continue
+        }
+        if (c === '"') {
+          quoted = true
+          continue
+        }
+        if (c === '[' && state === 'prefix' && depth <= 1) {
+          append(text.slice(start, i))
+          if (!depth || /"(?:points|log_history|history|records|metrics)"\s*:\s*$/.test(buffer)) {
+            state = 'records'
+            prefix = buffer
+            buffer = ''
+            start = i + 1
+            root = depth + 1
+          } else {
+            append('[')
+            start = i + 1
+          }
+        } else if (state === 'records' && depth === root && (c === ',' || c === ']')) {
+          append(text.slice(start, i))
+          item()
+          start = i + 1
+          if (c === ']') state = 'suffix'
+        }
+        if (c === '{' || c === '[') depth++
+        if (c === '}' || c === ']') depth--
+      }
+      append(text.slice(start))
+    },
+    finish() {
+      if (invalid) return
+      if (state !== 'suffix' || depth !== 0) {
+        warn('Missing or incomplete JSON array. Complete observations retained.')
+        return
+      }
+      if (root === 1) return
+      try {
+        const data = sanitize(JSON.parse(prefix + '[]' + buffer))
+        const { points, log_history, history, records, metrics, ...meta } = data
+        return meta
+      } catch {
+        warn('Invalid sidecar metadata omitted')
+      }
+    },
+  }
+}
+export function streamReader(filename, { mapping = {}, rules = [] } = {}, warn = () => {}) {
+  const name = path.basename(filename)
+  const rule = rules.find((r) => r.name === name)
+  const cols = rule?.mapping ? { ...mapping, ...rule.mapping } : mapping
+  if (/^events\.out\.tfevents/.test(name)) return eventReader(cols, warn)
+  const format =
+    rule?.format ??
+    (/[\\/]metrics[\\/]/.test(filename) && !path.extname(name)
+      ? 'mlflow'
+      : path.extname(name).slice(1).toLowerCase())
+  if (!['csv', 'tsv', 'log', 'json', 'jsonl', 'ndjson', 'mlflow'].includes(format)) return
+  const decoder = new TextDecoder()
+  if (format === 'log') {
+    let tail = ''
+    return {
+      count: () => 0,
+      write: (b) => {
+        tail = (tail + decoder.decode(b, { stream: true })).slice(-65536)
+      },
+      finish: () => ({ logs: safeText(tail + decoder.decode()) }),
+    }
+  }
+  const points = []
+  function receive(data) {
+    const record = format === 'mlflow' ? { time: data.time, step: data.step, [name]: data.value } : data
+    for (const point of observations([sanitize(record)], cols)) points.push(point)
+  }
+  const parser = format === 'json' ? jsonRecords(receive, warn) : delimitedRecords(format, receive, warn)
+  return {
+    count: () => points.length,
+    write: (bytes) => parser.write(decoder.decode(bytes, { stream: true })),
+    finish: () => {
+      parser.write(decoder.decode())
+      const meta = parser.finish()
+      return { points, meta }
+    },
   }
 }

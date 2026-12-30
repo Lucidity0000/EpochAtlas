@@ -1,4 +1,7 @@
-import React, { useEffect, useState, useRef, useId } from 'react'
+import React, { useEffect, useState, useRef, useId, useMemo } from 'react'
+import { Report } from './Report.jsx'
+import { plotRows, downsample, bound, displayDefinition, conversions } from '../../core/plotData.mjs'
+import './chart.css'
 import { Advanced } from './Advanced.jsx'
 import { Maximize2, Download, Pin, CloudUpload, Save, Check, Copy } from 'lucide-react'
 import {
@@ -21,7 +24,9 @@ import {
 import { rowsFor, metric, format, finite, best, latest, csv } from '../../core/analytics.mjs'
 export const colors = ['#8562db', '#159d92', '#3374f4', '#ee8a3b', '#d3497c', '#307fac']
 const color = (p, id, custom) =>
-  custom?.[id] || colors[p.runs.findIndex((r) => r.id === id) % colors.length] || colors[0]
+  (/^#[0-9a-f]{6}$/i.test(custom?.[id]) ? custom[id] : null) ||
+  colors[p.runs.findIndex((r) => r.id === id) % colors.length] ||
+  colors[0]
 export const basePlot = (p) => ({
   runs: p.runs.filter((r) => r.status === 'completed').map((r) => r.id),
   metrics: [p.metric],
@@ -33,54 +38,88 @@ export const basePlot = (p) => ({
   kind: 'line',
 })
 const tick = (n) => (Math.abs(n) >= 10000 ? (n / 1000).toFixed(1) + 'k' : +n.toPrecision(4))
-function downsample(set, width) {
-  if (set.length < width * 2) return set
-  let out = []
-  const size = Math.ceil(set.length / width)
-  for (let j = 0; j < set.length; j += size) {
-    let slice = set.slice(j, j + size)
-    let sorted = slice.filter((d) => finite(d.value)).sort((a, b) => a.value - b.value)
-    out.push(
-      ...slice.filter((d) => d === sorted[0] || d === sorted.at(-1) || d.checkpoint || d.value == null),
-    )
-  }
-  return out
+const chartPoint = (row) => {
+  if (!Object.hasOwn(row, 'plotted')) return row
+  return { ...row, value: row.plotted, raw: row.value }
 }
-export function Chart({ p, rows, m, query, compact = false, onPoint }) {
+const xName = (q, p) => {
+  const item = (q.definitions || p.metrics).find((m) => m.key === q.x)
+  if (item) return item.name + (item.unit ? ' (' + item.unit + ')' : '')
+  return q.x === 'elapsed' ? 'Elapsed (s)' : q.x === 'time' ? 'Wall time' : label(q.x || 'epoch')
+}
+function bandPoints(data, valid, scaleX, scaleY, log) {
+  const groups = new Map()
+  for (const row of data)
+    if (row.cohort && valid(row) && finite(row.lower) && finite(row.upper) && (!log || row.lower > 0)) {
+      if (!groups.has(row.cohort)) groups.set(row.cohort, new Map())
+      groups.get(row.cohort).set(row.x, row)
+    }
+  return [...groups].map(([key, map]) => {
+    const points = [...map.values()].sort((a, b) => a.x - b.x)
+    const poly = (field) => points.map((d) => scaleX(d) + ',' + scaleY(d[field]))
+    return (
+      <g key={key} fill="#7695d3" stroke="#5679b6" strokeWidth="1.4" pointerEvents="none">
+        <title>{points[0].n} matched seeds</title>
+        {points.length === 1 ? (
+          <line
+            x1={scaleX(points[0])}
+            x2={scaleX(points[0])}
+            y1={scaleY(points[0].lower)}
+            y2={scaleY(points[0].upper)}
+            strokeWidth="5"
+          />
+        ) : (
+          <polygon
+            stroke="none"
+            fillOpacity=".22"
+            points={[...poly('upper'), ...poly('lower').reverse()].join(' ')}
+          />
+        )}
+        <polyline fill="none" strokeDasharray="5 4" points={poly('mean').join(' ')} />
+      </g>
+    )
+  })
+}
+export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) {
   const ref = useRef(),
+    drag = useRef(),
+    [selection, select] = useState(null),
     [w, width] = useState(620),
     [hover, focus] = useState(),
-    uid = useId().replaceAll(':', '')
+    uid = useId().replace(/[^a-zA-Z0-9]/g, '')
   useEffect(() => {
-    const ro = new ResizeObserver(([e]) => width(Math.max(260, e.contentRect.width)))
+    const ro = new ResizeObserver(([e]) => width(Math.max(260, Math.round(e.contentRect.width))))
     ro.observe(ref.current)
     return () => ro.disconnect()
   }, [])
-  const { kind = 'line', log, low, high, x = 'epoch', smooth } = query
+  const { kind = 'line', log, x = 'epoch' } = query
   const isBar = kind === 'bar',
     isScatter = kind === 'scatter',
     isDate = x === 'time'
+  const logX = !!query.logX && !isDate && !isBar
   const scale = (n) => (log ? Math.log10(n) : n)
-  const valid = (d) => finite(d.value) && (isBar || finite(d.x)) && (!log || d.value > 0)
-  const raw = rows.filter((d) => d.metric === m.key)
-  const ids = [...new Set(raw.map((d) => d.run))]
-  const series = ids.map((id) => {
-    let data = raw.filter((d) => d.run === id).sort((a, b) => a.x - b.x)
-    if (isBar && !query.checkpoints)
-      data = [
-        data.filter(valid).sort((a, b) => (m.direction === 'min' ? 1 : -1) * (a.value - b.value))[0],
-      ].filter(Boolean)
-    if (smooth && !isBar)
-      data = data.map((d, i) => {
-        const group = data.slice(Math.max(i - 2, 0), i + 1).filter(valid)
-        return valid(d) && !d.checkpoint
-          ? { ...d, raw: d.value, value: group.reduce((n, g) => n + g.value, 0) / group.length }
-          : d
-      })
-    return downsample(data, w)
-  })
-  const all = series.flat().filter(valid)
-  const warning = log && raw.some((d) => finite(d.value) && d.value <= 0)
+  const scaleX = (n) => (logX ? Math.log10(n) : n)
+  const valid = (d) =>
+    finite(d.value) && (isBar || (finite(d.x) && (!logX || d.x > 0))) && (!log || d.value > 0)
+  const allData = useMemo(() => {
+    const raw = rows.filter((d) => d.metric === m.key).map(chartPoint),
+      byRun = new Map()
+    for (const d of raw) {
+      if (!byRun.has(d.run)) byRun.set(d.run, [])
+      byRun.get(d.run).push(d)
+    }
+    const ids = [...byRun.keys()]
+    const series = ids.map((id) => {
+      const data = byRun.get(id)
+      if (data.every((d) => finite(d.x))) data.sort((a, b) => a.x - b.x)
+      return isBar ? data : downsample(data, w)
+    })
+    return { raw, ids, series, all: series.flat().filter(valid) }
+  }, [rows, m.key, w, kind, log, logX])
+  const { raw, ids, series, all } = allData
+  const warning = raw.some(
+    (d) => (log && finite(d.raw ?? d.value) && (d.raw ?? d.value) <= 0) || (logX && finite(d.x) && d.x <= 0),
+  )
   if (!all.length)
     return (
       <div ref={ref}>
@@ -91,47 +130,125 @@ export function Chart({ p, rows, m, query, compact = false, onPoint }) {
         </Empty>
       </div>
     )
-  const ys = all.map((d) => scale(d.value)),
-    xs = all.map((d) => d.x)
-  const min = Math.min(...ys),
-    max = Math.max(...ys)
-  const interval = Math.max(0.000001, (max - min || Math.abs(max) * 0.1 || 1) / 4),
-    factor = 10 ** Math.floor(Math.log10(interval))
-  let step = [1, 2, 2.5, 5, 10].find((n) => n * factor >= interval) * factor
-  let y0 = low !== '' && finite(+low) && (!log || +low > 0) ? scale(+low) : Math.floor(min / step) * step
-  let y1 = high !== '' && finite(+high) && (!log || +high > 0) ? scale(+high) : Math.ceil(max / step) * step
-  if (isBar && !log) y0 = Math.min(0, y0)
+  const axis = query.axisLimits?.[m.key] ?? query
+  const low = bound(axis.low),
+    high = bound(axis.high)
+  let min = Infinity,
+    max = -Infinity,
+    x0 = Infinity,
+    x1 = -Infinity,
+    bestPoint = all[0]
+  for (const d of all) {
+    min = Math.min(min, scale(d.value))
+    max = Math.max(max, scale(d.value))
+    if (finite(d.lower) && finite(d.upper) && (!log || d.lower > 0)) {
+      min = Math.min(min, scale(d.lower))
+      max = Math.max(max, scale(d.upper))
+    }
+    if (!isBar) {
+      x0 = Math.min(x0, scaleX(d.x))
+      x1 = Math.max(x1, scaleX(d.x))
+    }
+    if (m.direction === 'min' ? d.value < bestPoint.value : d.value > bestPoint.value) bestPoint = d
+  }
+  const interval = Math.max(1e-12, (max - min || Math.abs(max) * 0.1 || 1) / 4)
+  const factor = 10 ** Math.floor(Math.log10(interval))
+  const step = ([1, 2, 2.5, 5, 10].find((n) => n * factor >= interval) || 10) * factor
+  const limitWarning = (low != null && high != null && low >= high) || (log && (low <= 0 || high <= 0))
+  let y0 = !limitWarning && low != null ? scale(low) : Math.floor(min / step) * step
+  let y1 = !limitWarning && high != null ? scale(high) : Math.ceil(max / step) * step
+  if (isBar && !log) {
+    if (low == null) y0 = Math.min(0, y0)
+    if (high == null) y1 = Math.max(0, y1)
+  }
   if (y1 <= y0) {
     y0 = min - step
     y1 = max + step
   }
-  if (y0 === min && !isBar) y0 -= step
-  if (y1 === max) y1 += step
+  if (y0 === min && !isBar && low == null) y0 -= step
+  if (y1 === max && high == null) y1 += step
   const count = Math.max(2, Math.min(6, Math.round((y1 - y0) / step)))
-  const x0 = Math.min(...xs),
-    x1 = Math.max(...xs)
-  const l = isDate ? 67 : 50,
-    r = w - (isDate ? 45 : 24),
+  const l = isDate ? 67 : 58,
+    r = w - (isDate ? 45 : 26),
     t = 33,
     b = compact ? 207 : 245,
     H = b + 46
+  const barIndex = isBar ? new Map(all.map((d, i) => [d, i])) : null
   const X = (d) =>
     isBar
-      ? l + ((all.indexOf(d) + 0.5) * (r - l)) / all.length
-      : l + (r - l) * (x1 === x0 ? 0.5 : (d.x - x0) / (x1 - x0))
+      ? l + ((barIndex.get(d) + 0.5) * (r - l)) / all.length
+      : l + (r - l) * (x1 === x0 ? 0.5 : (scaleX(d.x) - x0) / (x1 - x0))
   const Y = (y) => b - ((b - t) * (scale(y) - y0)) / (y1 - y0)
   const yTicks = Array.from({ length: count + 1 }, (_, i) => y0 + (i * (y1 - y0)) / count)
-  const countX = x0 === x1 ? 0 : w > 620 && !isDate ? 10 : 5
-  const xTicks = Array.from({ length: countX + 1 }, (_, i) => x0 + (i * (x1 - x0)) / (countX || 1))
-  const bestPoint = [...all].sort((a, b) => (m.direction === 'min' ? 1 : -1) * (a.value - b.value))[0]
-  const xLabel = (n) => (isDate ? new Date(n).toLocaleTimeString() : tick(n))
+  const countX = x0 === x1 || isBar ? 0 : Math.max(2, Math.min(10, Math.floor((r - l) / (isDate ? 115 : 65))))
+  const xTicks = isBar
+    ? []
+    : Array.from({ length: countX + 1 }, (_, i) => x0 + (i * (x1 - x0)) / (countX || 1))
+  const xLabel = (n) =>
+    isDate
+      ? new Date(n).toLocaleString(undefined, {
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        })
+      : tick(n)
   const val = (n) => tick(n) + (m.unit === '%' ? '%' : '')
-  const pathFor = (group) =>
-    group.map((d, i) => (!i ? 'M' + X(d) + ',' + Y(d.value) : 'L' + X(d) + ',' + Y(d.value))).join(' ')
+  const pathFor = (group) => group.map((d, i) => (i ? 'L' : 'M') + X(d) + ',' + Y(d.value)).join(' ')
   const marked = hover || bestPoint
+  const showBand = query.band && query.band !== 'none' && kind === 'line'
+  const selectable = !!onRange && !isBar && x0 !== x1
+  function pointer(e) {
+    const rect = e.currentTarget.getBoundingClientRect()
+    return Math.max(l, Math.min(r, ((e.clientX - rect.left) * w) / rect.width))
+  }
+  function start(e) {
+    if (!selectable || e.button !== 0) return
+    drag.current = { x: pointer(e), id: e.pointerId, dragging: false }
+  }
+  function move(e) {
+    const d = drag.current
+    if (!d || d.id !== e.pointerId || !e.buttons) return
+    const at = pointer(e)
+    if (!d.dragging && Math.abs(at - d.x) < 5) return
+    if (!d.dragging) e.currentTarget.setPointerCapture(e.pointerId)
+    d.dragging = true
+    focus(null)
+    select([Math.min(at, d.x), Math.max(at, d.x)])
+  }
+  function finish(e) {
+    const d = drag.current
+    drag.current = null
+    select(null)
+    if (!d?.dragging || !selectable || e.type === 'pointercancel') return
+    const convert = (v) => {
+      const n = x0 + ((v - l) * (x1 - x0)) / (r - l)
+      return logX ? 10 ** n : n
+    }
+    const a = convert(d.x),
+      b = convert(pointer(e))
+    const selected = raw.filter((d) => finite(d.x) && d.x >= Math.min(a, b) && d.x <= Math.max(a, b))
+    if (!selected.length) return
+    const min = selected.reduce((a, d) => Math.min(a, d.x), Infinity)
+    const max = selected.reduce((a, d) => Math.max(a, d.x), -Infinity)
+    onRange({ xLow: min, xHigh: max })
+  }
+  const bands = showBand ? bandPoints(all, valid, X, Y, log) : []
+  const barGap = Math.max(1, Math.ceil((all.length * 108) / (r - l)))
   return (
-    <div className="chart" ref={ref}>
-      {warning && <small className="warn">Nonpositive values omitted from logarithmic scale.</small>}
+    <div className="chart plot-chart" ref={ref} data-selectable={selectable ? 'true' : undefined}>
+      {warning && <div className="plot-warning">Nonpositive values omitted from logarithmic axes.</div>}
+      {limitWarning && <div className="plot-warning">Invalid limits. Automatic bounds are shown.</div>}
+      {showBand && (
+        <div className="plot-band muted small">
+          {bands.length
+            ? query.band === 'ci'
+              ? 'Matched seeds · Mean and 95% t interval'
+              : 'Matched seeds · Mean ± one sample SD'
+            : 'No band available. Select completed repeats with distinct seeds, matching resolved settings and protocol, and a common coordinate.'}
+        </div>
+      )}
       <svg
         role="img"
         aria-label={m.name + ' by ' + x}
@@ -141,9 +258,20 @@ export function Chart({ p, rows, m, query, compact = false, onPoint }) {
         fontFamily="Inter, sans-serif"
         fontSize="11"
         fill="#748197"
+        onPointerDown={start}
+        onPointerMove={move}
+        onPointerUp={finish}
+        onPointerCancel={finish}
+        onPointerLeave={() => {
+          if (!drag.current?.dragging) drag.current = null
+        }}
       >
         <title>
-          {m.name} by {x}
+          {m.name}
+          {m.unit ? ' (' + m.unit + ')' : ''} by {xName(query, p)}
+          {log ? ' · Log Y' : ''}
+          {logX ? ' · Log X' : ''}
+          {bands.length ? ' · ' + (query.band === 'ci' ? '95% CI' : '± SD') : ''}
         </title>
         <defs>
           <clipPath id={uid + 'clip'}>
@@ -157,7 +285,7 @@ export function Chart({ p, rows, m, query, compact = false, onPoint }) {
           ))}
         </defs>
         {yTicks.map((v, i) => {
-          let y = b - ((b - t) * i) / count
+          const y = b - ((b - t) * i) / count
           return (
             <g key={i}>
               <line
@@ -176,27 +304,30 @@ export function Chart({ p, rows, m, query, compact = false, onPoint }) {
           )
         })}
         {isBar
-          ? all.map((d, i) => (
-              <text key={i} textAnchor="middle" x={X(d)} y={b + 20}>
-                {d.checkpoint || d.run}
-              </text>
-            ))
+          ? all.map((d, i) =>
+              i % barGap ? null : (
+                <text key={i} textAnchor="middle" x={X(d)} y={b + 20}>
+                  {String(d.checkpoint || d.run).slice(0, 15)}
+                </text>
+              ),
+            )
           : xTicks.map((v, i) => (
-              <text key={i} x={X({ x: v })} textAnchor="middle" y={b + 19}>
-                {xLabel(v)}
+              <text key={i} x={X({ x: logX ? 10 ** v : v })} textAnchor="middle" y={b + 19}>
+                {xLabel(logX ? 10 ** v : v)}
               </text>
             ))}
         <text x={(l + r) / 2} y={H - 4} textAnchor="middle" fontWeight="500">
-          {isBar ? 'Selection' : x === 'elapsed' ? 'Elapsed (s)' : label(x)}
+          {isBar ? 'Selection' : xName(query, p)}
         </text>
         <g clipPath={'url(#' + uid + 'clip)'}>
+          {bands}
           {series.map((set, i) => {
             const id = ids[i],
-              c = color(p, id, query.colors)
-            const groups = [[]]
+              c = color(p, id, query.colors),
+              groups = [[]]
             for (const d of set) {
               if (valid(d)) groups.at(-1).push(d)
-              else groups.push([])
+              else if (groups.at(-1).length) groups.push([])
             }
             return (
               <g key={id} data-series={query.runs.indexOf(id)}>
@@ -222,25 +353,38 @@ export function Chart({ p, rows, m, query, compact = false, onPoint }) {
                       )}
                       {g.map((d, j) => {
                         const props = {
-                          onMouseEnter: () => focus(d),
+                          onMouseEnter: () => !drag.current?.dragging && focus(d),
                           onMouseLeave: () => focus(null),
-                          onClick: () => onPoint?.(d),
+                          onClick: () => !drag.current?.dragging && onPoint?.(d),
                           style: { cursor: 'pointer' },
                         }
                         const bw = Math.min(74, ((r - l) / all.length) * 0.6)
                         const show = isScatter || d.checkpoint || g.length === 1 || j === g.length - 1
-                        return isBar ? (
-                          <rect
-                            key={j}
-                            x={X(d) - bw / 2}
-                            width={bw}
-                            y={Y(d.value)}
-                            height={Math.max(2, b - Y(d.value))}
-                            rx={4}
-                            fill={c}
-                            {...props}
-                          />
-                        ) : (
+                        const baseline = log ? b : Math.max(t, Math.min(b, Y(0)))
+                        const title =
+                          id +
+                          ' · ' +
+                          (d.checkpoint || xLabel(d.x)) +
+                          ' · ' +
+                          (d.raw ?? d.value) +
+                          ' ' +
+                          (d.unit || '')
+                        if (isBar)
+                          return (
+                            <rect
+                              key={j}
+                              x={X(d) - bw / 2}
+                              width={bw}
+                              y={Math.min(Y(d.value), baseline)}
+                              height={Math.max(2, Math.abs(baseline - Y(d.value)))}
+                              rx={4}
+                              fill={c}
+                              {...props}
+                            >
+                              <title>{title}</title>
+                            </rect>
+                          )
+                        return (
                           <g key={j} {...props}>
                             {show && (
                               <circle
@@ -253,9 +397,7 @@ export function Chart({ p, rows, m, query, compact = false, onPoint }) {
                               />
                             )}
                             <circle cx={X(d)} cy={Y(d.value)} r="8" fill="transparent">
-                              <title>
-                                {id} · {xLabel(d.x)} · {format(d.raw ?? d.value, m)}
-                              </title>
+                              <title>{title}</title>
                             </circle>
                           </g>
                         )
@@ -289,16 +431,16 @@ export function Chart({ p, rows, m, query, compact = false, onPoint }) {
               <g
                 transform={
                   'translate(' +
-                  Math.max(33, Math.min(w - 34, X(marked))) +
+                  Math.max(44, Math.min(w - 44, X(marked))) +
                   ',' +
                   (Y(marked.value) - 19) +
                   ')'
                 }
               >
                 <rect
-                  x="-30"
+                  x="-39"
                   y="-13"
-                  width="60"
+                  width="78"
                   height="22"
                   rx="6"
                   fill={color(p, marked.run, query.colors)}
@@ -310,35 +452,63 @@ export function Chart({ p, rows, m, query, compact = false, onPoint }) {
             )}
           </g>
         )}
+        {selection && (
+          <rect
+            x={selection[0]}
+            y={t}
+            width={selection[1] - selection[0]}
+            height={b - t}
+            fill="#2463e5"
+            fillOpacity=".13"
+            stroke="#2463e5"
+            pointerEvents="none"
+          />
+        )}
       </svg>
-      {hover && (
+      {hover && !selection && (
         <div
           className="tooltip"
           style={{
-            left: Math.min(w - 182, Math.max(0, X(hover) - 70)),
+            left: Math.min(w - 185, Math.max(0, X(hover) - 70)),
             top: Math.max(0, Y(hover.value) - 76),
           }}
         >
-          {hover.run} · {label(x)} {xLabel(hover.x)}
+          {hover.run} · {isBar ? hover.checkpoint || 'Best' : xName(query, p) + ' ' + xLabel(hover.x)}
           <br />
-          <b>{format(hover.raw ?? hover.value, m)}</b>
-          {hover.checkpoint ? ' · Checkpoint' : ''}
+          <b>
+            {hover.raw ?? hover.value} {hover.unit}
+          </b>
+          {hover.checkpoint ? ' · ' + hover.checkpoint : ''}
+          {hover.raw != null && hover.raw !== hover.value && (
+            <>
+              <br />
+              Plotted {format(hover.value, m)}
+            </>
+          )}
+          {hover.n && (
+            <>
+              <br />
+              {hover.n} seeds · {format(hover.lower, m)} to {format(hover.upper, m)}
+            </>
+          )}
         </div>
       )}
     </div>
   )
 }
-export function Legend({ p, ids, selected, set, custom }) {
+export function Legend({ p, ids, selected, set, custom, groups, disabled }) {
   return (
     <div className="legend row wrap">
       {ids.map((id) => (
         <button
           key={id}
           aria-pressed={selected.includes(id)}
+          disabled={disabled}
           onClick={() => set(toggle(selected, id))}
           style={{ opacity: selected.includes(id) ? 1 : 0.45 }}
         >
           <span style={{ background: color(p, id, custom) }} />
+          {groups?.get(id) ? groups.get(id) + ' · ' : ''}
           {id}
         </button>
       ))}
@@ -428,6 +598,7 @@ function combineSVG(ref, p, q) {
     const clone = chart.cloneNode(true),
       { width: w, height: h } = chart.viewBox.baseVal
     text(chart.querySelector('title').textContent, offset + 15)
+    clone.removeAttribute('style')
     attr(clone, 'x', 20)
     attr(clone, 'y', offset + 24)
     attr(clone, 'width', w)
@@ -464,58 +635,254 @@ async function exportImage(svg, type) {
   if (type === 'Copy') return navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
   download('plot.png', blob, 'image/png')
 }
-const safeHTML = (s) => String(s).replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';')
-function reportHTML(p, rows, svg, q, notes) {
-  const toggles = q.runs
-    .map(
-      (id, i) => '<label><input type="checkbox" id="series' + i + '" checked> ' + safeHTML(id) + '</label>',
-    )
-    .join(' ')
-  const style = q.runs
-    .map((id, i) => 'body:has(#series' + i + ':not(:checked)) [data-series="' + i + '"]{display:none}')
-    .join('')
-  const body = rows
-    .map(
-      (r) =>
-        '<tr><td>' +
-        [r.run, r.checkpoint, r.x, r.metric, r.value, r.unit]
-          .map((s) => safeHTML(s ?? '—'))
-          .join('</td><td>') +
-        '</td></tr>',
-    )
-    .join('')
+function AxisControls({ q, update, fields }) {
+  const axis = q.x || 'epoch',
+    bar = q.kind === 'bar'
+  const override = (m, prop, value) =>
+    update({ axisLimits: { ...q.axisLimits, [m.key]: { ...q.axisLimits?.[m.key], [prop]: value } } })
   return (
-    '<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src &apos;none&apos;; style-src &apos;unsafe-inline&apos;"><title>Experiment report</title><style>body{font:16px system-ui;color:#213048;max-width:960px;margin:30px auto;padding:20px}svg{max-width:100%}td,th{padding:8px;text-align:left}tr:hover{background:#eef4ff}pre{white-space:pre-wrap}' +
-    style +
-    '</style><h1>' +
-    safeHTML(q.name || 'Experiment report') +
-    '</h1><p>Frozen ' +
-    new Date().toISOString() +
-    '</p>' +
-    toggles +
-    svg +
-    '<pre>' +
-    safeHTML(notes) +
-    '</pre><details><summary>Inspect source observations</summary><table><tr><th>Run</th><th>Checkpoint</th><th>Axis</th><th>Metric</th><th>Raw</th><th>Unit</th></tr>' +
-    body +
-    '</table></details></html>'
+    <>
+      <div className="row wrap plot-controls">
+        <label>
+          Chart
+          <Select
+            options={['line', 'bar', 'scatter']}
+            value={q.kind}
+            onChange={(e) => update({ kind: e.target.value })}
+          />
+        </label>
+        {!bar && (
+          <label>
+            Horizontal axis
+            <Select
+              options={['epoch', 'step', 'elapsed', 'time', ...fields.map((f) => [f.key, f.name])]}
+              value={axis}
+              onChange={(e) => update({ x: e.target.value, xLow: undefined, xHigh: undefined, logX: false })}
+            />
+          </label>
+        )}
+        <label>
+          Group by
+          <Select
+            options={['run', 'experiment', 'dataset', 'location', 'source']}
+            value={q.group || 'run'}
+            onChange={(e) => update({ group: e.target.value })}
+          />
+        </label>
+        {!bar && axis !== 'time' && (
+          <CheckBox checked={!!q.logX} change={() => update({ logX: !q.logX })}>
+            Log X
+          </CheckBox>
+        )}
+        <CheckBox checked={!!q.log} change={() => update({ log: !q.log })}>
+          Log Y
+        </CheckBox>
+        {q.kind === 'line' && (
+          <>
+            <CheckBox checked={!!q.smooth} change={() => update({ smooth: !q.smooth })}>
+              Rolling mean
+            </CheckBox>
+            {q.smooth && (
+              <label>
+                Window
+                <input
+                  type="number"
+                  style={{ width: 76 }}
+                  min={2}
+                  max={100}
+                  value={q.window ?? 3}
+                  onChange={(e) => update({ window: e.target.value })}
+                />
+              </label>
+            )}
+            <label>
+              Uncertainty
+              <Select
+                value={q.band || 'none'}
+                options={[
+                  ['none', 'None'],
+                  ['ci', '95% CI across seeds'],
+                  ['sd', '±1 SD across seeds'],
+                ]}
+                onChange={(e) => update({ band: e.target.value })}
+              />
+            </label>
+          </>
+        )}
+      </div>
+      <details>
+        <summary>Axis limits and display units</summary>
+        {!bar && (
+          <div className="row wrap plot-options">
+            <b className="grow small">X {axis === 'time' ? '(UTC milliseconds)' : '· ' + label(axis)}</b>
+            {['xLow', 'xHigh'].map((k) => (
+              <label key={k}>
+                {k === 'xLow' ? 'X min' : 'X max'}
+                <input
+                  type="number"
+                  step="any"
+                  style={{ width: 120 }}
+                  value={q[k] ?? ''}
+                  placeholder="Auto"
+                  onChange={(e) => update({ [k]: e.target.value })}
+                />
+              </label>
+            ))}
+          </div>
+        )}
+        {fields
+          .filter((m) => q.metrics.includes(m.key))
+          .map((m) => (
+            <div className="row wrap plot-options" key={m.key}>
+              <b className="grow small">{m.name}</b>
+              <label>
+                Display unit
+                <Select
+                  value={q.unitOverrides?.[m.key] || ''}
+                  options={[
+                    ['', m.unit || 'Original'],
+                    ...Object.entries(conversions)
+                      .filter(([, def]) => def.source.includes(m.unit || ''))
+                      .map(([key, def]) => [key, def.unit]),
+                  ]}
+                  onChange={(e) => update({ unitOverrides: { ...q.unitOverrides, [m.key]: e.target.value } })}
+                />
+              </label>
+              {['low', 'high'].map((k) => (
+                <label key={k}>
+                  {k === 'low' ? 'Y min' : 'Y max'}
+                  <input
+                    type="number"
+                    style={{ width: 120 }}
+                    step="any"
+                    value={q.axisLimits?.[m.key]?.[k] ?? q[k] ?? ''}
+                    placeholder="Auto"
+                    onChange={(e) => override(m, k, e.target.value)}
+                  />
+                </label>
+              ))}
+            </div>
+          ))}
+      </details>
+      {bound(q.xLow) != null || bound(q.xHigh) != null ? (
+        <div className="plot-range row wrap spread">
+          <span>
+            Range · {q.xLow || q.xLow === 0 ? q.xLow : 'Start'} to{' '}
+            {q.xHigh || q.xHigh === 0 ? q.xHigh : 'End'}
+          </span>
+          <button className="link" onClick={() => update({ xLow: undefined, xHigh: undefined })}>
+            Clear range
+          </button>
+        </div>
+      ) : (
+        !bar && <small>Drag across a chart to select a range for all panels and exports.</small>
+      )}
+    </>
   )
 }
+function SourceData({ rows, frozen, point }) {
+  const [page, jump] = useState(0)
+  const per = 80,
+    last = Math.max(0, Math.ceil(rows.length / per) - 1)
+  const start = Math.min(page, last) * per
+  const hasBands = rows.some((d) => d.n)
+  return (
+    <Card title={'Source data · ' + rows.length} className="flush plot-rows">
+      <Table
+        headers={[
+          'Run',
+          'Checkpoint',
+          'Epoch',
+          'Step',
+          'Metric',
+          'Raw value',
+          'Unit',
+          'X',
+          'X unit',
+          'Plotted',
+          'Display unit',
+          ...(hasBands ? ['Seeds', 'Mean', 'Lower', 'Upper'] : []),
+        ]}
+        rows={rows.slice(start, start + per).map((d) => [
+          frozen ? d.run : <RunLink id={d.run} />,
+          d.checkpoint ? (
+            <button className="link" onClick={() => point(d)}>
+              {d.checkpoint}
+            </button>
+          ) : (
+            '—'
+          ),
+          d.epoch,
+          d.step,
+          d.metric,
+          <button className="link" onClick={() => point(d)}>
+            {d.value ?? 'Missing'}
+          </button>,
+          d.unit,
+          d.x,
+          d.axisUnit,
+          Object.hasOwn(d, 'plotted') ? d.plotted : d.value,
+          d.displayUnit ?? d.unit,
+          ...(hasBands ? [d.n, d.mean, d.lower, d.upper] : []),
+        ])}
+      />
+      {last > 0 && (
+        <div className="row spread plot-row-count">
+          <Btn disabled={!start} onClick={() => jump(Math.max(0, Math.min(last, page) - 1))}>
+            Previous
+          </Btn>
+          <small>
+            {start + 1}–{Math.min(rows.length, start + per)} of {rows.length}
+          </small>
+          <Btn disabled={page >= last} onClick={() => jump(page + 1)}>
+            Next
+          </Btn>
+        </div>
+      )}
+    </Card>
+  )
+}
+
 export function QuickPlot() {
-  const { p, param, go, openCP, backup, form, act, message } = useApp(),
+  const { p, param, show, openCP, backup, form, act, message } = useApp(),
     [query, set] = useState(param || basePlot(p)),
     [report, preview] = useState(null),
-    [notes, edit] = useState(''),
-    ref = useRef(),
-    [limit, more] = useState(80)
+    ref = useRef()
   const [tab, mode] = useState('Training charts')
+  const drafted = useRef(false)
+  useEffect(() => {
+    if (query.reportDraft && ref.current && !drafted.current && rows.length) {
+      drafted.current = true
+      preview({
+        p,
+        q: query,
+        rows,
+        svg: combineSVG(ref.current, p, query),
+        timestamp: new Date().toISOString(),
+      })
+    }
+  }, [query, p])
   const q = query,
     update = (change) => set({ ...query, ...change }),
     runs = p.runs.filter((r) => q.runs.includes(r.id)),
     m = metric(p, q.metrics[0])
-  const cps = runs.flatMap((r) => r.checkpoints)
-  const rows = q.frozen || rowsFor(p, q),
-    fields = q.definitions || p.metrics
+  const rows = useMemo(() => q.frozen || plotRows(p, q), [p, q])
+  const fields = q.definitions || p.metrics
+  const markers = useMemo(
+    () => Object.fromEntries(runs.map((r) => [r.id, { best: best(r, m)?.id, latest: latest(r)?.id }])),
+    [p, q],
+  )
+  const groupNames = new Map(rows.map((d) => [d.run, d.group]))
+  const legendIds = q.group && q.group !== 'run' ? [...new Set([...groupNames.keys(), ...q.runs])] : q.runs
+  const withinRange = bound(q.xLow) != null || bound(q.xHigh) != null
+  const backupTargets = withinRange
+    ? [...new Set(rows.map((r) => r.checkpoint).filter(Boolean))]
+    : q.checkpoints
+  const savedQuery = () => {
+    const { frozen, definitions, ...query } = q
+    const colors = Object.fromEntries(q.runs.map((id) => [id, color(p, id, q.colors)]))
+    return { ...query, colors, ...(frozen ? { copyFrom: q.id } : {}) }
+  }
   const choose = (fn) =>
     update({
       checkpoints: runs
@@ -531,25 +898,31 @@ export function QuickPlot() {
         ['freeze', 'Freeze source values and definitions', 'check', !!q.frozen],
         ['pinned', 'Pin to overview', 'check', pinned],
       ],
-      async (d) => act('plot.save', { ...q, ...d }, 'Plot saved'),
+      async (d) => act('plot.save', { ...savedQuery(), ...d }, 'Plot saved'),
     )
   const point = (d) =>
-    d.checkpoint
-      ? openCP(d.run, d.checkpoint)
-      : form(
-          'Annotate observation',
-          [['text', 'Note', 'text']],
-          async (a) =>
-            act('note', {
-              ...a,
-              subject: d.run,
-              evidence: [{ run_id: d.run, metric: d.metric, epoch: d.epoch }],
-            }),
-          'Save note',
-          <div>
-            {d.run} · {d.metric} · {d.value} {d.unit} · {q.x} {d.x}
-          </div>,
-        )
+    q.frozen
+      ? show({
+          type: 'json',
+          title: 'Frozen observation',
+          data: { recorded: q.created, observation: d, definition: fields.find((f) => f.key === d.metric) },
+        })
+      : d.checkpoint
+        ? openCP(d.run, d.checkpoint)
+        : form(
+            'Annotate observation',
+            [['text', 'Note', 'text']],
+            async (a) =>
+              act('note', {
+                ...a,
+                subject: d.run,
+                evidence: [{ run_id: d.run, metric: d.metric, epoch: d.epoch }],
+              }),
+            'Save note',
+            <div>
+              {d.run} · {d.metric} · {d.raw ?? d.value} {d.unit} · {q.x} {d.x}
+            </div>,
+          )
   return (
     <>
       <Title
@@ -571,17 +944,31 @@ export function QuickPlot() {
             <Btn
               tone="primary"
               icon={CloudUpload}
-              disabled={!q.runs.length || !rows.length}
-              onClick={() => backup(q.checkpoints, q.runs)}
+              disabled={!q.runs.length || !rows.length || (withinRange && !backupTargets.length)}
+              onClick={() => backup(backupTargets, q.runs)}
             >
               Backup preview
             </Btn>
           </>
         )}
       </Title>
-      <Tabs values={['Training charts', 'Advanced charts']} value={tab} set={mode} />
+      {!q.frozen && <Tabs values={['Training charts', 'Advanced charts']} value={tab} set={mode} />}
       {tab === 'Advanced charts' ? (
         <div className="stack">
+          <Card>
+            <div className="row wrap">
+              <b>Runs</b>
+              {p.runs.map((r) => (
+                <CheckBox
+                  key={r.id}
+                  checked={q.runs.includes(r.id)}
+                  change={() => update({ runs: toggle(q.runs, r.id), checkpoints: undefined })}
+                >
+                  {r.id}
+                </CheckBox>
+              ))}
+            </div>
+          </Card>
           <Advanced p={p} runs={runs} />
         </div>
       ) : (
@@ -677,8 +1064,11 @@ export function QuickPlot() {
                       >
                         {r.id} ·{' '}
                         {c.epoch != null ? 'Epoch ' + c.epoch : c.step != null ? 'Step ' + c.step : c.id}
-                        {best(r, m)?.id === c.id ? ' · Best' : ''}
-                        {latest(r)?.id === c.id ? ' · Latest' : ''}
+                        {markers[r.id]?.best === c.id ? ' · Best' : ''}
+                        {markers[r.id]?.latest === c.id ? ' · Latest' : ''}
+                        {c.files.some((f) => ['offline', 'missing', 'drive'].includes(f.status))
+                          ? ' · ' + [...new Set(c.files.map((f) => f.status))].join(', ')
+                          : ''}
                       </CheckBox>
                     )),
                   )}
@@ -687,44 +1077,7 @@ export function QuickPlot() {
             </Card>
             <div className="stack">
               <Card className="stack">
-                {!q.frozen && (
-                  <div className="row wrap">
-                    <label>
-                      Chart
-                      <Select
-                        options={['line', 'bar', 'scatter']}
-                        value={q.kind}
-                        onChange={(e) => update({ kind: e.target.value })}
-                      />
-                    </label>
-                    <label>
-                      Horizontal axis
-                      <Select
-                        options={['epoch', 'step', 'elapsed', 'time', ...fields.map((f) => [f.key, f.name])]}
-                        value={q.x}
-                        onChange={(e) => update({ x: e.target.value })}
-                      />
-                    </label>
-                    {['low', 'high'].map((k) => (
-                      <label key={k}>
-                        {k === 'low' ? 'Y min' : 'Y max'}
-                        <input
-                          type="number"
-                          style={{ width: 84 }}
-                          value={q[k] ?? ''}
-                          placeholder="Auto"
-                          onChange={(e) => update({ [k]: e.target.value })}
-                        />
-                      </label>
-                    ))}
-                    <CheckBox checked={!!q.log} change={() => update({ log: !q.log })}>
-                      Log Y
-                    </CheckBox>
-                    <CheckBox checked={!!q.smooth} change={() => update({ smooth: !q.smooth })}>
-                      3-point mean
-                    </CheckBox>
-                  </div>
-                )}
+                {!q.frozen && <AxisControls {...{ q, fields, update }} />}
                 <div className="row wrap">
                   {['PNG', 'SVG', 'PDF', 'CSV', 'Copy', 'HTML report'].map((type) => (
                     <Btn
@@ -735,7 +1088,14 @@ export function QuickPlot() {
                       onClick={async () => {
                         if (type === 'CSV') return download('plot.csv', csv(rows), 'text/csv')
                         const svg = combineSVG(ref.current, p, q)
-                        if (type === 'HTML report') return preview(svg)
+                        if (type === 'HTML report')
+                          return preview({
+                            p,
+                            q,
+                            rows,
+                            svg,
+                            timestamp: q.frozen ? q.created : new Date().toISOString(),
+                          })
                         await exportImage(svg, type)
                         message(type === 'Copy' ? 'Copied plot' : 'Figure exported')
                       }}
@@ -747,18 +1107,21 @@ export function QuickPlot() {
               </Card>
               <div ref={ref} className="stack">
                 {q.metrics.map((key) => {
-                  let f = fields.find((m) => m.key === key) || metric(p, key)
+                  let f = displayDefinition(fields.find((m) => m.key === key) || metric(p, key), q)
                   return (
                     <Card key={key} title={f.name + (f.unit ? ' (' + f.unit + ')' : '')}>
                       <Legend
-                        ids={q.runs}
+                        ids={legendIds}
                         selected={q.runs}
+                        groups={q.group && q.group !== 'run' ? groupNames : null}
+                        disabled={!!q.frozen}
                         p={p}
                         custom={q.colors}
                         set={(runs) => !q.frozen && update({ runs })}
                       />
                       <Chart
-                        key={JSON.stringify(q).slice(0, 500)}
+                        key={key}
+                        onRange={q.frozen ? undefined : update}
                         p={p}
                         rows={rows}
                         m={f}
@@ -769,90 +1132,12 @@ export function QuickPlot() {
                   )
                 })}
               </div>
-              <Card title={'Source data · ' + rows.length} className="flush">
-                <Table
-                  headers={['Run', 'Checkpoint', 'Epoch', 'Step', 'Metric', 'Raw value', 'Unit']}
-                  rows={rows.slice(0, limit).map((d) => [
-                    <RunLink id={d.run} />,
-                    d.checkpoint ? (
-                      <button className="link" onClick={() => openCP(d.run, d.checkpoint)}>
-                        {d.checkpoint}
-                      </button>
-                    ) : (
-                      '—'
-                    ),
-                    d.epoch,
-                    d.step,
-                    d.metric,
-                    d.value,
-                    d.unit,
-                  ])}
-                />
-                {rows.length > limit && <Btn onClick={() => more(limit + 80)}>Load more</Btn>}
-              </Card>
+              <SourceData rows={rows} frozen={!!q.frozen} point={point} />
             </div>
           </div>
         </>
       )}
-      {report && (
-        <Modal title="Review offline report" wide close={() => preview(null)}>
-          <p>
-            Only the figure, plotted observations and the text below will leave the application. Check for
-            sensitive content before saving.
-          </p>
-          <div className="row wrap">
-            <Btn onClick={() => edit(notes + '\n' + p.brief)}>Include project brief</Btn>
-            <Btn
-              onClick={() =>
-                edit(
-                  notes +
-                    '\n' +
-                    runs
-                      .map(
-                        (r) =>
-                          r.id +
-                          ' · ' +
-                          JSON.stringify(
-                            Object.fromEntries(
-                              Object.entries(r.config || {}).filter(
-                                ([key, v]) =>
-                                  /^[a-z0-9_]+$/i.test(key) &&
-                                  !/secret|token|key|pass|prompt|sample|private|auth|id|cookie/i.test(key) &&
-                                  ['number', 'boolean'].includes(typeof v),
-                              ),
-                            ),
-                          ),
-                      )
-                      .join('\n'),
-                )
-              }
-            >
-              Include numeric settings
-            </Btn>
-          </div>
-          <textarea
-            rows={4}
-            placeholder="Approved findings, configuration, reproduction steps…"
-            value={notes}
-            onChange={(e) => edit(e.target.value)}
-          />
-          <iframe
-            title="Report preview"
-            sandbox=""
-            style={{ height: 340, background: '#fff', border: 0 }}
-            srcDoc={reportHTML(p, rows, report, q, notes)}
-          />
-          <Btn
-            tone="primary"
-            onClick={() => {
-              download('report.html', reportHTML(p, rows, report, q, notes), 'text/html')
-              preview(null)
-            }}
-          >
-            Save offline HTML
-          </Btn>
-        </Modal>
-      )}
+      {report && <Report snapshot={report} close={() => preview(null)} />}
     </>
   )
 }

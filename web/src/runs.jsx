@@ -1,3 +1,5 @@
+import { tensorBoardExport } from '../../core/interchange.mjs'
+import { Artifact } from './Artifact.jsx'
 import React, { useState } from 'react'
 import {
   Star,
@@ -57,7 +59,7 @@ import {
   predictions,
   rowsFor,
   score,
-  statistics,
+  matchedSeeds,
   totals,
   trials,
 } from '../../core/analytics.mjs'
@@ -376,21 +378,30 @@ export function Runs() {
     </>
   )
 }
-function capabilities(r, c) {
+function capabilities(r, c, record) {
+  const failed = (record?.findings || []).filter(
+    (item) => !['Verified', 'Example only'].includes(item.status),
+  )
+  const invalid = failed.filter((f) => !['No previous hash'].includes(f.status))
+  const problem = failed.map((f) => f.name + ' · ' + f.status).join(', ')
+  const general = failed.filter((f) => !f.checkpoint)
   const missing =
     c?.files.some((f) => ['missing', 'offline', 'removed', 'denied'].includes(f.status)) ||
     c?.missing?.length ||
-    c?.missingDependencies?.length
+    c?.missingDependencies?.length ||
+    invalid.some((f) => f.checkpoint)
   const state = (v) =>
     !c
       ? 'Unknown'
       : missing || c.complete === false || v === false
         ? 'Blocked'
         : c.files.some((f) => f.status === 'drive')
-          ? 'Restore required'
-          : v && c.complete
-            ? 'Ready'
-            : 'Unknown'
+          ? 'Blocked'
+          : failed.some((f) => f.checkpoint)
+            ? 'Unknown'
+            : v && c.complete
+              ? 'Ready'
+              : 'Unknown'
   const needs = [
     ['Source snapshot', r.manifest?.files?.length],
     ['Environment', r.environment],
@@ -406,17 +417,17 @@ function capabilities(r, c) {
     [
       'Inference',
       state(c?.inference),
-      'Verify weights, model definition, config, tokenizer and base dependencies.',
+      problem || 'Verify weights, model definition, config, tokenizer and base dependencies.',
     ],
     [
       'Exact continuation',
       state(c?.resumable),
-      'Confirm optimizer, scheduler, RNG and sampler state against the framework.',
+      problem || 'Confirm optimizer, scheduler, RNG and sampler state against the framework.',
     ],
     [
       'Retrain from scratch',
-      needs.length ? 'Unknown' : 'Ready',
-      needs.length ? 'Check ' + needs.join(', ') : 'Recipe present',
+      invalid.some((f) => !f.checkpoint) ? 'Blocked' : needs.length || general.length ? 'Unknown' : 'Ready',
+      general.length ? problem : needs.length ? 'Check ' + needs.join(', ') : 'Recipe present',
     ],
     [
       'Result reproduced',
@@ -426,15 +437,64 @@ function capabilities(r, c) {
   ]
 }
 function Checks({ r, c }) {
+  const { act, show } = useApp()
+  const [busy, set] = useState(false)
+  const record = r.readiness?.find((t) => t.checkpoint === c?.id)
   return (
-    <Table
-      headers={['Capability', 'Evidence', 'Next check']}
-      rows={capabilities(r, c).map(([t, status, s]) => [
-        t,
-        <Status value={status} />,
-        <div style={{ whiteSpace: 'normal' }}>{s}</div>,
-      ])}
-    />
+    <>
+      <Table
+        headers={['Capability', 'Evidence', 'Next check']}
+        rows={capabilities(r, c, record).map(([t, status, s]) => [
+          t,
+          <button
+            className="link"
+            onClick={() =>
+              show({
+                type: 'json',
+                title: t,
+                data: {
+                  status,
+                  checkpoint: c?.id,
+                  files: c?.files,
+                  dependencies: c?.dependencies,
+                  missing: c?.missing,
+                  invocation: r.command,
+                  initialization: r.initialization,
+                  source: r.revision,
+                  environment: r.environment,
+                  referenceTests: r.checks,
+                  integrity: record,
+                },
+              })
+            }
+          >
+            <Status value={status} />
+          </button>,
+          <div style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>{s}</div>,
+        ])}
+      />
+      <div className="row wrap" style={{ padding: 16 }}>
+        <Btn
+          disabled={busy}
+          onClick={async () => {
+            set(true)
+            try {
+              const data = await act('readiness.check', { run: r.id, checkpoint: c?.id })
+              show({ type: 'json', title: 'Local file integrity', data })
+            } finally {
+              set(false)
+            }
+          }}
+        >
+          {busy ? 'Checking…' : 'Check local files'}
+        </Btn>
+        <small>
+          {record
+            ? 'Last checked ' + date(record.created)
+            : 'Recheck recorded file hashes, dependencies and snapshot inputs.'}
+        </small>
+      </div>
+    </>
   )
 }
 function FileTable({ list }) {
@@ -462,7 +522,9 @@ function FileTable({ list }) {
       {preview && (
         <div className="stack">
           {preview.truncated && <p>Preview truncated</p>}
-          {!preview.media ? (
+          {preview.kind ? (
+            <Artifact key={preview.fileId} preview={preview} />
+          ) : !preview.media ? (
             <Json data={preview.text} />
           ) : (
             React.createElement(preview.media.startsWith('image') ? 'img' : preview.media.split('/')[0], {
@@ -620,6 +682,7 @@ export function CheckpointView() {
           Epoch {c.epoch ?? '—'} · Step {c.step ?? '—'}
         </span>
         {star(r, act, c)}
+        <Btn onClick={() => go('Library', { tab: 'Evaluations', checkpoint: c.id })}>Evaluations</Btn>
         <Btn icon={Pin} onClick={() => act('correct', { run: r.id, checkpoint: c.id, pinned: !c.pinned })}>
           {c.pinned ? 'Unpin' : 'Pin'}
         </Btn>
@@ -699,7 +762,7 @@ export function CheckpointView() {
   )
 }
 export function RunDetail() {
-  const { p, param, show, act, form, plot, backup, go } = useApp(),
+  const { p, param, show, act, form, plot, backup, go, call } = useApp(),
     r = p.runs.find((r) => r.id === param),
     [tab, set] = useState('Metrics'),
     [key, change] = useState(p.metric)
@@ -734,6 +797,8 @@ export function RunDetail() {
           'protocol',
         ].map((k) => [k, label(k), 'input', r[k]]),
         ['seed', 'Seed', 'number', r.seed],
+        ['initialization', 'Original initialization', 'input', r.initialization],
+        ['revision', 'Source revision', 'input', r.revision],
         ['config', 'Intended settings', 'json', r.config],
         ['observed', 'Observed runtime settings', 'json', r.observed],
       ],
@@ -838,7 +903,25 @@ export function RunDetail() {
               m={m}
               query={q}
               rows={rowsFor(p, q)}
-              onPoint={(d) => show({ type: 'json', title: 'Observation evidence', data: r.points[d.index] })}
+              onPoint={(d) => {
+                const pt = r.points[d.index]
+                if (!pt) return
+                const nearby = (r.telemetry || []).filter(
+                  (t) => Math.abs(Date.parse(t.time) - Date.parse(pt.time)) <= 60000,
+                )
+                const alert = p.alerts?.find((t) => t.run === r.id && t.time === pt.time)
+                show({
+                  type: 'json',
+                  title: 'Observation evidence',
+                  data: {
+                    measurement: pt,
+                    batch: pt.batch || 'No sample attribution recorded',
+                    telemetryWithinOneMinute: nearby,
+                    alert,
+                    latestConsoleTail: r.logs?.slice(-2000),
+                  },
+                })
+              }}
             />
           </Card>
           <Checkpoints run={r} />
@@ -883,7 +966,9 @@ export function RunDetail() {
                 t.key,
                 JSON.stringify(t.declared),
                 JSON.stringify(t.observed),
-                <Status value={t.status} />,
+                <span>
+                  <Status value={t.status} /> {t.confounders?.join(', ')}
+                </span>,
               ])}
             />
           </Card>
@@ -958,13 +1043,61 @@ export function RunDetail() {
         <Card
           title="Evaluation records"
           actions={
-            <Btn onClick={() => download('observations.json', JSON.stringify(r.points, null, 2))}>
-              Export JSON
+            <Btn
+              onClick={async () => {
+                const data = await call('scan.export', { run: r.id })
+                form(
+                  'Review measurement export',
+                  [
+                    [
+                      'format',
+                      'Export format',
+                      [
+                        ['json', 'JSON · run.json'],
+                        ['tensorboard', 'TensorBoard · scalar events'],
+                      ],
+                    ],
+                  ],
+                  ({ format }) => {
+                    const at = Date.now()
+                    if (format === 'tensorboard')
+                      download(
+                        'events.out.tfevents.' + Math.floor(at / 1000) + '.' + r.id,
+                        tensorBoardExport(r, at),
+                        'application/octet-stream',
+                      )
+                    else download('run.json', JSON.stringify(data, null, 2), 'application/json')
+                  },
+                  'Download',
+                  <>
+                    <p>
+                      JSON includes run metadata, checkpoint names and measurements. TensorBoard includes
+                      finite scalar measurements at the recorded step, integer epoch or row index. Both
+                      exclude sample identifiers and logs.
+                    </p>
+                    <details>
+                      <summary>Inspect source records</summary>
+                      <Json data={data} />
+                    </details>
+                  </>,
+                )
+              }}
+            >
+              Export measurements
             </Btn>
           }
         >
+          <Btn onClick={() => go('Library', { tab: 'Evaluations' })}>Checkpoint tests</Btn>
           <Json
-            data={{ dataset: r.dataset, split: r.split, protocol: r.evaluation, observations: r.points }}
+            data={{
+              dataset: r.dataset,
+              split: r.split,
+              protocol: r.evaluation,
+              tests: p.evaluations?.filter(
+                (e) => e.run === r.id || r.checkpoints.some((c) => e.checkpoint === c.id),
+              ),
+              observations: r.points,
+            }}
           />
         </Card>
       )}
@@ -990,7 +1123,7 @@ export function RunForm() {
   const {
     p,
     close,
-    modal: { r, c, draft, config },
+    modal: { r, c, draft, config, dataset },
     act,
     go,
   } = useApp()
@@ -999,6 +1132,7 @@ export function RunForm() {
   const restore = c?.files.some((f) => f.status === 'drive')
   const fields = [
     ['experiment', 'Experiment', 'input', draft?.experiment || r?.experiment || '', '', true],
+    ...(dataset ? [['revisionInfo', 'Required dataset file', 'fixed', dataset.file.path]] : []),
     ['brief', 'Purpose and planned changes', 'text', draft?.brief || ''],
     ...(c
       ? [
@@ -1030,7 +1164,16 @@ export function RunForm() {
             'python train.py --output {output}',
             true,
           ],
-          ['inputs', 'Required input paths', 'tags', draft?.inputs?.join(', '), 'Comma-separated'],
+          [
+            'inputs',
+            'Required input paths',
+            'tags',
+            draft?.inputs?.map((i) => i.path || i).join(', '),
+            'Comma-separated',
+          ],
+          ...(mode === 'Queue'
+            ? [['seeds', 'Matched seeds · optional, replaces single seed', 'tags', '', '11, 22, 33']]
+            : []),
         ]
       : []),
     ['config', 'Declared configuration', 'json', draft?.config || config || r?.config || {}],
@@ -1038,9 +1181,12 @@ export function RunForm() {
     ...['dataset', 'split', 'preprocessing', 'evaluation'].map((k) => [
       k,
       label(k),
-      'input',
-      draft?.[k] || r?.[k],
+      dataset && k === 'dataset' ? 'fixed' : 'input',
+      draft?.[k] ||
+        (dataset ? (k === 'dataset' ? dataset.name + '@' + dataset.version : dataset[k]) : r?.[k]),
     ]),
+    ['initialization', 'Original initialization', 'input', draft?.initialization || r?.initialization],
+    ['hypothesis', 'Hypothesis', 'input', draft?.hypothesis],
     ['successCriteria', 'Success criteria', 'input', draft?.successCriteria],
     ['gpuHours', 'Estimated GPU hours', 'number', draft?.gpuHours],
     ['gb', 'Estimated storage (GB)', 'number', draft?.bytes / 1e9 || ''],
@@ -1055,7 +1201,8 @@ export function RunForm() {
       <p className="muted small">
         {
           {
-            Queue: 'Freeze the selected source folder and inputs. Start separately from Queue.',
+            Queue:
+              'Capture the source folder and inputs. Each seed gets its own run and output. Use {seed} or MLM_SEED in the command. Start separately from Queue.',
             Launch:
               'Launch your trusted command now in the selected folder. Use {output} for a fresh output path. Commands can change local files.',
             Register: 'Track an existing process using the SDK. No command will run.',
@@ -1071,12 +1218,40 @@ export function RunForm() {
         save={async (data) => {
           const d = {
             ...data,
+            inputs: [
+              ...(data.inputs || []),
+              ...(dataset ? [{ path: dataset.file.path, sha256: dataset.file.sha256 }] : []),
+            ],
             bytes: (data.gb || 0) * 1e9,
             parent: r?.id || draft?.parent,
             parentCheckpoint: c?.id || draft?.parentCheckpoint,
             relation: data.relation || draft?.relation || (r ? 'recipe' : undefined),
             baseline: p.baseline,
             id: draft?.id,
+          }
+          if (data.seeds?.length) {
+            const seeds = data.seeds.map(Number)
+            if (
+              seeds.some((n) => !Number.isSafeInteger(n)) ||
+              new Set(seeds).size !== seeds.length ||
+              seeds.length > 100
+            )
+              throw Error('Enter up to 100 distinct integer seeds')
+            const added = []
+            for (const seed of seeds) {
+              try {
+                const job = await act('queue.enqueue', {
+                  ...d,
+                  seed,
+                  config: { ...d.config, ...(Object.hasOwn(d.config, 'seed') ? { seed } : {}) },
+                })
+                added.push(job.run)
+              } catch (e) {
+                throw Error(e.message + (added.length ? ' · Already queued ' + added.join(', ') : ''))
+              }
+            }
+            go('Queue')
+            return
           }
           const item = await act(
             {
@@ -1096,13 +1271,15 @@ export function RunForm() {
   )
 }
 export function Compare() {
-  const { p, param, plot, act, show } = useApp(),
+  const { p, param, plot, act, show, form } = useApp(),
     [base, baseline] = useState(param?.baseline || p.baseline || p.runs[0]?.id),
     [ids, select] = useState(Array.isArray(param) ? param : param?.runs || p.runs.map((r) => r.id)),
-    [key, set] = useState(p.metric),
+    [key, set] = useState(param?.key || p.metric),
     [window, limit] = useState(''),
     [threshold, target] = useState(''),
-    [tab, change] = useState('Results')
+    [tab, change] = useState(param?.predictions ? 'Predictions' : 'Results'),
+    [constraint, constrain] = useState(''),
+    [ceiling, cap] = useState('')
   const m = metric(p, key)
   const runs = ids.map((id) => p.runs.find((r) => r.id === id)).filter(Boolean)
   const result = compare(
@@ -1112,13 +1289,20 @@ export function Compare() {
     key,
     +window,
   )
+  const allowed = (id) => {
+    if (!constraint || ceiling === '') return true
+    const r = runs.find((r) => r.id === id)
+    const measured = constraint === 'disk' ? totals([r]) / 1e9 : r[constraint]
+    return finite(measured) && measured <= Number(ceiling)
+  }
   const top = result
     .filter(
       (x) =>
         x.comparable &&
+        allowed(x.id) &&
         (!threshold || (m.direction === 'min' ? x.value <= +threshold : x.value >= +threshold)),
     )
-    .sort((a, b) => (a.value - b.value) * (m.direction === 'min' ? 1 : -1))[0]
+    .sort((a, b) => (a.value - b.value) * (m.direction === 'min' ? 1 : -1) || a.id.localeCompare(b.id))[0]
   const fields = [
     'dataset',
     'split',
@@ -1138,20 +1322,7 @@ export function Compare() {
     'disk',
     ...new Set(runs.flatMap((r) => Object.keys(r.config || {}).map((k) => 'config.' + k))),
   ]
-  const groups = Object.entries(
-    Object.groupBy(runs, (r) =>
-      JSON.stringify([
-        r.dataset,
-        r.split,
-        r.preprocessing,
-        r.evaluation,
-        r.revision,
-        Object.entries(r.config || {})
-          .filter(([k]) => k !== 'seed')
-          .sort(),
-      ]),
-    ),
-  )
+  const groups = tab === 'Repeated seeds' ? matchedSeeds(runs, m) : []
   return (
     <>
       <Title name="Compare runs" subtitle="Incompatible or unknown protocols are excluded from the ranking.">
@@ -1199,6 +1370,65 @@ export function Compare() {
           >
             Set defaults
           </Btn>
+        </div>
+        <div className="row wrap">
+          <Select
+            aria-label="Saved rankings"
+            value=""
+            placeholder="Saved rankings"
+            options={(p.comparisons || []).map((c) => [c.id, c.name])}
+            onChange={(e) => {
+              const c = p.comparisons?.find((t) => t.id === e.target.value)
+              if (c) {
+                baseline(c.baseline)
+                set(c.key)
+                limit(c.window)
+                target(c.threshold)
+                select(c.runs)
+                constrain(c.constraint || '')
+                cap(c.limit ?? '')
+              }
+            }}
+          />
+          <Select
+            value={constraint}
+            placeholder="No resource limit"
+            options={[
+              ['vram', 'VRAM (GiB)'],
+              ['gpuHours', 'GPU hours'],
+              ['duration', 'Duration (s)'],
+              ['disk', 'Local disk (GB)'],
+            ]}
+            onChange={(e) => constrain(e.target.value)}
+          />
+          {constraint && (
+            <input
+              type="number"
+              min="0"
+              style={{ width: 135 }}
+              aria-label="Maximum resource use"
+              placeholder="Maximum"
+              value={ceiling}
+              onChange={(e) => cap(e.target.value)}
+            />
+          )}
+          <Btn
+            icon={Save}
+            onClick={() =>
+              form('Save ranking', [['name', 'Name', 'input', '', '', true]], (d) =>
+                act(
+                  'comparison.save',
+                  { ...d, baseline: base, key, window, threshold, runs: ids, constraint, limit: ceiling },
+                  'Ranking saved',
+                ),
+              )
+            }
+          >
+            Save ranking
+          </Btn>
+          <small>
+            Rank by {m.name} · {m.direction === 'max' ? 'highest' : 'lowest'} first · ties by run ID
+          </small>
         </div>
         <div className="row wrap">
           {p.runs.map((r) => (
@@ -1278,23 +1508,35 @@ export function Compare() {
       {tab === 'Repeated seeds' && (
         <Card title="Matched configuration groups" className="flush">
           <Table
-            headers={['Runs', 'Seeds', 'Valid / failed', 'Mean', 'Sample SD', 'Approx. 95% CI (normal)']}
-            rows={groups.map(([, repeats]) => {
-              const s = statistics(
-                repeats.filter((r) => r.status === 'completed'),
-                m,
-              )
+            headers={[
+              'Runs',
+              'Seed and result',
+              'Valid / failed',
+              'Mean',
+              'Sample SD',
+              '95% CI · Student t',
+              'Checks',
+              '',
+            ]}
+            rows={groups.map(({ group: repeats, summary: s, warnings }) => {
               return [
                 <div className="row">
                   {repeats.map((r) => (
                     <RunLink key={r.id} id={r.id} />
                   ))}
                 </div>,
-                repeats.map((r) => r.seed ?? 'Missing').join(', '),
+                repeats.map((r) => (r.seed ?? 'Missing') + ' · ' + format(score(r, m), m)).join(', '),
                 s.n + ' / ' + repeats.filter((r) => r.status === 'failed').length,
                 format(s.mean, m),
                 format(s.sd, m),
                 s.ci != null ? '± ' + format(s.ci, m) : '—',
+                warnings.join(' · ') || '—',
+                <Btn
+                  disabled={!s.n}
+                  onClick={() => show({ type: 'note', group: { ids: repeats.map((r) => r.id), key } })}
+                >
+                  Link evidence
+                </Btn>,
               ]
             })}
           />
@@ -1345,10 +1587,11 @@ function Tradeoffs({ runs, m }) {
   )
 }
 function PredictionDiff() {
-  const { p, act } = useApp(),
-    [a, setA] = useState([]),
-    [b, setB] = useState([]),
-    [state, filter] = useState('Newly incorrect'),
+  const { p, act, param } = useApp(),
+    [a, setA] = useState(param?.predictions?.[0] || []),
+    [b, setB] = useState(param?.predictions?.[1] || []),
+    [chosen, choose] = useState([]),
+    [state, filter] = useState(param?.predictions ? '' : 'Newly incorrect'),
     [cat, category] = useState(''),
     [page, turn] = useState(0)
   const load = async (e, set) => {
@@ -1364,6 +1607,7 @@ function PredictionDiff() {
             .map((l) => JSON.parse(l))
     predictions(rows, [])
     set(rows)
+    choose([])
     turn(0)
   }
   const results = predictions(a, b),
@@ -1371,6 +1615,8 @@ function PredictionDiff() {
   const regressions = counts['Newly incorrect'] || [],
     better = counts['Newly correct'] || [],
     matched = results.length - (counts.Unmatched || []).length
+  const identity = (row) => JSON.stringify([row.version, row.id])
+  const selected = regressions.filter((r) => chosen.includes(identity(r)))
   const shown = results.filter(
     (r) => (!state || r.status === state) && (!cat || String(r.slice || r.expected).includes(cat)),
   )
@@ -1426,7 +1672,10 @@ function PredictionDiff() {
                   ...(p.testSets || []),
                   {
                     created: new Date().toISOString(),
-                    samples: regressions.map(({ id, version }) => ({ id, version })),
+                    samples: (chosen.length ? selected : regressions).map(({ id, version }) => ({
+                      id,
+                      version,
+                    })),
                   },
                 ],
               },
@@ -1434,16 +1683,22 @@ function PredictionDiff() {
             )
           }
         >
-          Pin regressions
+          {chosen.length ? 'Pin selected · ' + chosen.length : 'Pin regressions'}
         </Btn>
       </div>
       <Table
-        headers={['ID', 'Version', 'Expected', 'Before', 'After', 'Result']}
-        rows={shown
-          .slice(page * 50, page * 50 + 50)
-          .map((r) =>
-            [r.id, r.version, r.expected, r.before, r.after, r.status].map((x) => String(x ?? '—')),
-          )}
+        headers={['Select', 'ID', 'Version', 'Expected', 'Before', 'After', 'Result']}
+        rows={shown.slice(page * 50, page * 50 + 50).map((r) => [
+          r.status === 'Newly incorrect' ? (
+            <CheckBox
+              checked={chosen.includes(identity(r))}
+              change={() => choose(toggle(chosen, identity(r)))}
+            >
+              Pin
+            </CheckBox>
+          ) : null,
+          ...[r.id, r.version, r.expected, r.before, r.after, r.status].map((x) => String(x ?? '—')),
+        ])}
       />
       <div className="row">
         <Btn disabled={!page} onClick={() => turn(page - 1)}>

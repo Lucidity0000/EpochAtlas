@@ -125,7 +125,115 @@ function Review({ plan }) {
     </>
   )
 }
+function DesktopSignIn({ close, connected }) {
+  const { p, act, call } = useApp()
+  const [id, setId] = useState(''),
+    [secret, setSecret] = useState(''),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState('')
+  const [destination, setDestination] = useState(
+    p.drive?.provider === 'google' ? p.drive.destination : 'root',
+  )
+  async function importClient(event) {
+    const file = event.target.files[0]
+    event.target.value = ''
+    if (!file) return
+    try {
+      if (file.size > 65536) throw Error()
+      const { installed } = JSON.parse(await file.text())
+      if (!installed?.client_id || !installed.client_secret) throw Error()
+      setId(installed.client_id)
+      setSecret(installed.client_secret)
+      setError('')
+    } catch {
+      setError('Choose a desktop OAuth client JSON file downloaded from Google Cloud.')
+    }
+  }
+  async function start(e) {
+    e.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      const data = await act(
+        'drive.oauth',
+        { clientId: id, clientSecret: secret, destination },
+        'Google Drive connected',
+      )
+      connected(data)
+      close()
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const cancel = () => {
+    if (busy) call('drive.oauth.cancel')
+    close()
+  }
+  return (
+    <Modal title="Sign in with Google Drive" close={cancel}>
+      <p>
+        Use a Google Desktop OAuth client with the Drive API enabled. Your browser will ask for access to
+        app-created or selected files only.
+      </p>
+      <label className="btn baImport">
+        Import desktop client JSON
+        <input disabled={busy} type="file" accept="application/json,.json" onChange={importClient} />
+      </label>
+      <form onSubmit={start} className="stack">
+        <label>
+          Desktop client ID
+          <input
+            autoComplete="off"
+            value={id}
+            disabled={busy}
+            onChange={(e) => setId(e.target.value)}
+            required
+          />
+        </label>
+        <label>
+          Client secret
+          <input
+            autoComplete="new-password"
+            type="password"
+            value={secret}
+            disabled={busy}
+            onChange={(e) => setSecret(e.target.value)}
+            required
+          />
+        </label>
+        <label>
+          Private Drive folder ID
+          <input
+            value={destination}
+            disabled={busy}
+            onChange={(e) => setDestination(e.target.value)}
+            required
+          />
+        </label>
+        <p className="muted small">
+          Use root for My Drive. The system credential store protects the refresh token. Disconnect to forget
+          it on this computer.
+        </p>
+        {error && (
+          <div className="warn" role="alert">
+            {error}
+          </div>
+        )}
+        <div className="row end">
+          <Btn onClick={cancel}>Cancel</Btn>
+          <Btn type="submit" tone="primary" disabled={busy}>
+            {busy ? 'Waiting for browser…' : 'Continue in browser'}
+          </Btn>
+        </div>
+      </form>
+    </Modal>
+  )
+}
+
 function Connection({ account, setAccount }) {
+  const [signIn, begin] = useState(false)
   const { p, form, act } = useApp()
   function connect(google) {
     form(
@@ -212,8 +320,14 @@ function Connection({ account, setAccount }) {
               Local folder
             </Btn>
             <Btn icon={Cloud} onClick={() => connect(true)}>
-              Google Drive
+              {account?.desktopOAuth ? 'Access token' : 'Google Drive'}
             </Btn>
+            {account?.desktopOAuth && (
+              <Btn tone="primary" icon={Cloud} onClick={() => begin(true)}>
+                Sign in with Google
+              </Btn>
+            )}
+            {signIn && <DesktopSignIn close={() => begin(false)} connected={setAccount} />}
           </>
         )}
       </div>
@@ -292,9 +406,9 @@ function TransferList() {
     </Card>
   )
 }
-function Archives() {
-  const { p, act, call, form, show } = useApp()
-  function restore(a) {
+function useArchiveRestore() {
+  const { act, call, form } = useApp()
+  return function restore(a, checkpoints) {
     form(
       'Restore archive',
       [
@@ -304,7 +418,11 @@ function Archives() {
       async ({ base, folder }) => {
         if (!folder.trim() || folder === '.' || folder === '..' || /[\\/:]/.test(folder))
           throw Error('Choose a new folder name')
-        const args = { archive: a.id, destination: base + (base.includes('\\') ? '\\' : '/') + folder }
+        const args = {
+          archive: a.id,
+          checkpoints,
+          destination: base + (base.includes('\\') ? '\\' : '/') + folder,
+        }
         const plan = await call('drive.restore.preview', args)
         if (plan.missing.length) throw Error('Missing dependencies: ' + plan.missing.join(', '))
         if (plan.bytes > plan.available) throw Error('The selected drive does not have enough free space')
@@ -332,6 +450,10 @@ function Archives() {
       'Preview restore',
     )
   }
+}
+function Archives() {
+  const { p, show } = useApp()
+  const restore = useArchiveRestore()
   return (
     <Card title="Archive history" className="flush">
       <Table
@@ -476,6 +598,209 @@ function DriveReports({ request, ready, account }) {
               </div>,
             ])}
           />
+        )}
+      </div>
+    </Card>
+  )
+}
+
+function SyncControls({ account }) {
+  const { p, call, act, form, show } = useApp()
+  const status = p.catalogSync
+  const origin = p.portable?.origin || p.id
+  const unresolved = p.runs.filter((r) =>
+    r.checkpoints.some((c) => c.files.some((f) => f.status !== 'local' && f.sha256)),
+  )
+  function configure() {
+    form(
+      'Link project revisions',
+      [['origin', 'Project sync ID', 'input', origin, null, true]],
+      async (args) => {
+        const data = await call('drive.sync.preview', args)
+        form(
+          'Review automatic metadata exchange',
+          [
+            [
+              'approve',
+              'I approve syncing these records and future metadata edits in this project.',
+              'check',
+            ],
+          ],
+          async (d) => {
+            if (!d.approve)
+              throw Error('Review the metadata and destination before enabling synchronization.')
+            await act(
+              'drive.sync.enable',
+              { ...args, confirm: true, fingerprint: data.fingerprint },
+              'Metadata synchronization enabled',
+            )
+          },
+          'Enable sync',
+          <>
+            <p>
+              Exchange catalog revisions with {data.destination} every minute while the app is open. Records
+              include measurements, notes, filenames, checksums and scalar configuration. Model files stay
+              where they are.
+            </p>
+            <Summary
+              items={[
+                ['Runs', data.report.runs.length],
+                ['Notes', data.report.notes.length],
+                ['Remote revisions', data.revisions],
+              ]}
+            />
+            <details open>
+              <summary>Outgoing metadata</summary>
+              <div className="baScroll">
+                <Json data={data.report} />
+              </div>
+            </details>
+          </>,
+        )
+      },
+      'Preview exchange',
+      <p>
+        Keep this ID to link another computer. To join an existing project, paste its ID into an empty project
+        connected to the same archive.
+      </p>,
+    )
+  }
+  function map() {
+    form(
+      'Map existing local files',
+      [
+        ['run', 'Run', unresolved.map((r) => [r.id, r.id + ' · ' + (r.name || r.experiment)])],
+        ['root', 'Search this folder only', 'path', '', null, true],
+      ],
+      async (args) => {
+        const plan = await call('drive.map.preview', args)
+        if (!plan.matches.length)
+          throw Error(
+            'No unique checksum matches. ' +
+              plan.ambiguous.length +
+              ' ambiguous files and ' +
+              plan.missing.length +
+              ' missing.',
+          )
+        form(
+          'Confirm local references',
+          [],
+          () =>
+            act(
+              'drive.map',
+              { ...args, fingerprint: plan.fingerprint, confirm: true },
+              'Verified references linked',
+            ),
+          'Link verified files',
+          <>
+            <Summary
+              items={[
+                ['Verified', plan.matches.length],
+                ['Ambiguous', plan.ambiguous.length],
+                ['Missing', plan.missing.length],
+              ]}
+            />
+            <p>Only these local paths will be attached. No files will be copied or moved.</p>
+            <div className="baScroll">
+              <Table
+                headers={['File', 'Local path', 'Size']}
+                rows={plan.matches.map((m) => [
+                  m.expected,
+                  <div className="baWrap">{m.path}</div>,
+                  bytes(m.size),
+                ])}
+              />
+            </div>
+            {(plan.missing.length > 0 || plan.ambiguous.length > 0) && (
+              <Json data={{ missing: plan.missing, ambiguous: plan.ambiguous }} />
+            )}
+          </>,
+        )
+      },
+      'Find matches',
+      <p>
+        Verify files by size and content. Symbolic links and hidden directories are skipped. Duplicate matches
+        require a narrower root.
+      </p>,
+    )
+  }
+  return (
+    <Card
+      title="Metadata sync"
+      actions={
+        <div className="row wrap">
+          {status?.enabled ? (
+            <>
+              <Btn icon={Pause} onClick={() => act('drive.sync.disable', {}, 'Automatic sync paused')}>
+                Pause
+              </Btn>
+              <Btn
+                disabled={!account?.connected}
+                icon={RotateCw}
+                onClick={() => act('drive.sync.now', {}, 'Revisions checked')}
+              >
+                Sync now
+              </Btn>
+            </>
+          ) : (
+            <Btn disabled={!account?.connected} icon={Cloud} onClick={configure}>
+              Link revisions
+            </Btn>
+          )}
+          {unresolved.length > 0 && (
+            <Btn icon={FolderOpen} onClick={map}>
+              Map local files
+            </Btn>
+          )}
+        </div>
+      }
+    >
+      <div className="stack">
+        <div className="row wrap">
+          <div className="grow">
+            <b>{status?.status || 'Disabled'}</b>
+            <p className="small muted">
+              {status?.last
+                ? 'Checked ' +
+                  date(status.last.at) +
+                  ' · ' +
+                  status.last.sent +
+                  ' sent · ' +
+                  status.last.received +
+                  ' received'
+                : 'Connect the same private archive on another computer to exchange immutable catalog revisions.'}
+            </p>
+          </div>
+          <div className="row">
+            <span className="small muted">Project sync ID</span>
+            <code>{origin}</code>
+            <CopyButton text={origin} />
+          </div>
+        </div>
+        {(p.portable || p.rootMappings) && (
+          <div className="row wrap">
+            <button
+              className="link"
+              onClick={() =>
+                show({
+                  type: 'json',
+                  title: 'Device mappings and revisions',
+                  data: {
+                    revisions: p.portable?.revisions,
+                    removed: p.portable?.deletions,
+                    mappings: p.rootMappings,
+                  },
+                })
+              }
+            >
+              Review revision history and local mappings
+            </button>
+            {!!p.portable?.deletions?.length && (
+              <span className="small muted">
+                {p.portable.deletions.length} remote removals retained for review
+              </span>
+            )}
+          </div>
         )}
       </div>
     </Card>
@@ -877,6 +1202,7 @@ export function Backups() {
       <TransferList />
       <Archives />
       <DriveReports request={request} ready={ready} account={account} />
+      <SyncControls account={account} />
       <Recovery />
       <Card>
         <Rules />
@@ -937,6 +1263,18 @@ function diskRows(p) {
     r.checkpoints.forEach((c) =>
       c.files.forEach((f) => {
         add(f, c)
+        if (f.quarantine && f.status === 'drive')
+          add(
+            {
+              ...f,
+              path: f.quarantine,
+              role: 'Quarantined copy',
+              status: 'local',
+              verified: false,
+              id: f.id + '-held',
+            },
+            c,
+          )
         const retained = f.original || f.alternative
         if (retained) add({ ...retained, role: 'Retained copy', id: f.id + '-retained' }, c)
       }),
@@ -1007,6 +1345,193 @@ function FileTable({ rows }) {
     </>
   )
 }
+function Budget() {
+  const { p, call, act, form, show } = useApp()
+  const rule = p.offloadRule
+  const restore = useArchiveRestore()
+  const history = (p.quarantine || []).filter((x) => x.automated)
+  function configure() {
+    form(
+      'Local storage budget',
+      [
+        ['budget', 'Project storage target', 'input', rule?.settings.budget || '300GB', '300GB', true],
+        ['days', 'Minimum days since last run activity', 'number', rule?.settings.days ?? 30, null, true],
+        [
+          'protect',
+          'Additional tags to preserve',
+          'tags',
+          rule?.settings.protect?.join(', ') || 'published,important',
+        ],
+      ],
+      async (settings) => {
+        const plan = await call('storage.budget.preview', settings)
+        const eligible = plan.items.filter((i) => i.eligible)
+        const details = (
+          <div className="stack">
+            <Summary
+              items={[
+                ['Local storage', bytes(plan.total)],
+                ['Potential savings', bytes(plan.release)],
+                ['Shortfall', bytes(plan.shortfall)],
+                ['Restore transfer', bytes(plan.restoreBytes)],
+              ]}
+            />
+            {!!plan.uncertain && (
+              <p className="muted small">
+                Physical allocation is uncertain for {bytes(plan.uncertain)}. The projection uses file size
+                for these entries.
+              </p>
+            )}
+            {plan.shortfall > 0 && (
+              <div className="warn">
+                The target cannot be met safely. No files will be removed. Adjust the budget, back up more
+                checkpoints or migrate verified copies.
+              </div>
+            )}
+            <div className="baScroll">
+              <Table
+                headers={['Checkpoint', 'Size', 'Protection or impact']}
+                rows={plan.items.map((i) => [
+                  <div className="baWrap">
+                    {i.run} · {i.checkpoint}
+                  </div>,
+                  bytes(i.bytes),
+                  <div className="baWrap">{(i.eligible ? i.losses : i.protections).join(' · ')}</div>,
+                ])}
+              />
+            </div>
+          </div>
+        )
+        if (!eligible.length || !plan.connected || plan.shortfall) {
+          form(
+            'Budget preview',
+            [],
+            async () => {},
+            'Close',
+            <>
+              {details}
+              {!plan.connected && <p>Connect an independent archive to use managed offload.</p>}
+            </>,
+          )
+          return
+        }
+        form(
+          'Approve managed offload',
+          [
+            ...eligible.map((i, n) => [
+              'cp' + n,
+              <div className="baWrap">
+                {i.run} · {i.checkpoint} · {bytes(i.bytes)}
+                <div className="small muted">{i.paths.join(' · ')}</div>
+              </div>,
+              'check',
+              false,
+            ]),
+            [
+              'approve',
+              'I have checked these files are outside synchronization folders and not in use by external tools. I authorize automatic removal of these specific managed copies.',
+              'check',
+            ],
+          ],
+          async (data) => {
+            const checkpoints = eligible.filter((_, n) => data['cp' + n]).map((i) => i.checkpoint)
+            if (!checkpoints.length || !data.approve)
+              throw Error('Select and confirm the specific managed copies to include')
+            await act(
+              'storage.budget.enable',
+              { ...settings, checkpoints, confirm: true, fingerprint: plan.fingerprint },
+              'Offload rule enabled for the selected copies',
+            )
+          },
+          'Enable automatic offload',
+          <>
+            {details}
+            <div className="warn">
+              Above the target, the app may remove the selected local copies without another prompt. It checks
+              their contents and independent archive before removal. Restore from {plan.destination} to
+              reverse the action. This requires space and may use network bandwidth.
+            </div>
+          </>,
+        )
+      },
+      'Preview budget',
+      <p>
+        Only copies created by migration or restore are eligible. Every file needs a verified independent
+        archive. Imported originals remain protected.
+      </p>,
+    )
+  }
+  return (
+    <Card
+      title="Managed offload"
+      actions={
+        <div className="row wrap">
+          {rule?.enabled && (
+            <>
+              <Btn onClick={() => act('storage.budget.disable', {}, 'Offload disabled')}>Disable</Btn>
+              <Btn icon={Play} onClick={() => act('storage.budget.run', {}, 'Budget check finished')}>
+                Apply approved rule
+              </Btn>
+            </>
+          )}
+          <Btn icon={SlidersHorizontal} onClick={configure}>
+            Preview budget
+          </Btn>
+        </div>
+      }
+    >
+      <p>{rule?.enabled ? rule.status : 'Disabled · Original files remain outside automatic cleanup.'}</p>
+      {rule && (
+        <div className="row wrap muted small">
+          <span>
+            Target {rule.settings.budget} · {rule.settings.days} days inactive ·{' '}
+            {rule.settings.approved.length} checkpoints approved
+          </span>
+          {rule.checked && (
+            <span>
+              Last checked {date(rule.checked)} · {bytes(rule.shortfall)} shortfall
+            </span>
+          )}
+          <button className="link" onClick={() => show({ type: 'json', title: 'Reviewed rule', data: rule })}>
+            Rule details
+          </button>
+        </div>
+      )}
+      {!!history.length && (
+        <Table
+          headers={['Reviewed operation', 'Status', 'Space released', 'Recovery']}
+          rows={history.toReversed().map((op) => [
+            <button
+              className="link"
+              onClick={() => show({ type: 'json', title: 'Managed copy history', data: op })}
+            >
+              {date(op.created)}
+            </button>,
+            op.status,
+            bytes(op.released),
+            <div className="row wrap">
+              {op.restore.map((r) => (
+                <Btn
+                  key={r.checkpoint}
+                  icon={Download}
+                  onClick={() =>
+                    restore(
+                      p.archives.find((a) => a.id === r.archive),
+                      [r.checkpoint],
+                    )
+                  }
+                >
+                  Restore {r.checkpoint}
+                </Btn>
+              ))}
+            </div>,
+          ])}
+        />
+      )}
+    </Card>
+  )
+}
+
 function Offload({ plan, target, setTarget }) {
   const { p, call, act, form, backup, openCP } = useApp()
   const [chosen, setChosen] = useState([])
@@ -1045,7 +1570,8 @@ function Offload({ plan, target, setTarget }) {
       </>,
     )
   }
-  const operations = p.quarantine?.filter((q) => q.status !== 'restored') || []
+  const operations =
+    p.quarantine?.filter((q) => !['restored', 'releasing', 'offloaded'].includes(q.status)) || []
   return (
     <Card
       title="Cleanup preview"
@@ -1090,8 +1616,42 @@ function Offload({ plan, target, setTarget }) {
             <details className="baWrap small">
               <summary>{i.losses[0] || 'Review details'}</summary>
               <p>{i.losses.join(', ')}</p>
-              <p>Restore · {bytes(i.restoreBytes)}</p>
-              <p>{i.alternatives.join(' · ')}</p>
+              <p>
+                Checkpoint restore · {i.restoreBytes == null ? 'size unknown' : bytes(i.restoreBytes)}{' '}
+                excluding dependencies.{' '}
+                {i.restoreSeconds == null
+                  ? 'Transfer time unknown.'
+                  : 'About ' +
+                    i.restoreSeconds +
+                    ' s at ' +
+                    bytes(i.restoreRateBps) +
+                    '/s from the last verified restore, including verification time.'}
+              </p>
+              <p>
+                {i.observedGpuHours != null
+                  ? 'Run recorded ' + i.observedGpuHours.toLocaleString() + ' GPU h. '
+                  : ''}
+                Retraining cost unknown.
+              </p>
+              {!!i.options?.length && (
+                <>
+                  <strong>Ranked alternatives</strong>
+                  <p>
+                    Simulated file sizes overlap. Actual savings depend on protections, shared blocks and
+                    retained copies.
+                  </p>
+                  <ol>
+                    {i.options.map((o) => (
+                      <li key={o.name}>
+                        <b>
+                          {o.name} · {o.bytes == null ? 'unknown' : bytes(o.bytes)}
+                        </b>{' '}
+                        {o.impact}
+                      </li>
+                    ))}
+                  </ol>
+                </>
+              )}
               <p>{i.paths.join(' · ')}</p>
             </details>,
             i.eligible ? (
@@ -1490,6 +2050,7 @@ export function Storage() {
       </Card>
       {error && <div className="warn">{error}</div>}
       <MigrationHistory />
+      <Budget />
       {plan && <Offload plan={plan} target={target} setTarget={setTarget} />}
       <Card
         title={group ? 'Files · ' + group : 'All files'}
