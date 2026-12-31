@@ -16,8 +16,7 @@ const lazy = new WeakMap()
 // Both the Python ML Experiment Manager and early EpochAtlas releases used
 // ~/.mlm/catalog.sqlite with user_version=1. Identify the former by its own
 // schema before opening a writable handle or trying our v1 migration.
-export function isManagerCatalog(db) {
-  if (db.prepare('PRAGMA user_version').get().user_version !== 1) return false
+function tableLayout(db) {
   const tables = db
     .prepare("SELECT name FROM sqlite_schema WHERE type='table'")
     .all()
@@ -30,12 +29,45 @@ export function isManagerCatalog(db) {
       .map((r) => r.name)
     return expected.every((key) => columns.includes(key))
   }
+  return { tables, fields }
+}
+export function isManagerCatalog(db) {
+  if (db.prepare('PRAGMA user_version').get().user_version !== 1) return false
+  const { fields } = tableLayout(db)
   return (
     fields('projects', ['id', 'data']) &&
     fields('tasks', ['id', 'project', 'data']) &&
     fields('audit', ['ts', 'actor', 'fields', 'result']) &&
     fields('migrations', ['version', 'applied'])
   )
+}
+function checkLayout(db, version) {
+  if (version > schema)
+    throw Error('This catalog was created by a newer version of EpochAtlas. Update before opening it.')
+  if (isManagerCatalog(db))
+    throw Error('This location contains another ML Experiment Manager catalog. Choose a separate MLM_HOME.')
+  const { tables, fields } = tableLayout(db)
+  if (!version && !tables.length) return
+  const required = {
+    projects: ['id', 'data'],
+    audit: ['id', 'project', 'data'],
+    preferences: ['id', 'data'],
+    migrations: ['version', 'created', 'backup'],
+  }
+  if (version === schema) {
+    required.projects.push('summary', 'revision')
+    required.series = ['project', 'stream', 'block', 'count', 'digest', 'content']
+  }
+  // v1 can have just the projects table. A different application may
+  // also use catalog.sqlite, including an unversioned SQLite database.
+  if (
+    version === 0 ||
+    !Object.entries(required).every(
+      ([name, columns]) =>
+        (version === 1 && name !== 'projects' && !tables.includes(name)) || fields(name, columns),
+    )
+  )
+    throw Error('Unrecognized catalog database. Choose a separate MLM_HOME or restore a verified snapshot.')
 }
 
 function databaseLocation(home) {
@@ -84,17 +116,22 @@ export function connect(home, summarize) {
   fs.mkdirSync(home, { recursive: true, mode: 0o700 })
   const location = databaseLocation(home)
   const db = new DatabaseSync(location.filename)
-  db.exec('PRAGMA busy_timeout=15000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;')
   const current = () => db.prepare('PRAGMA user_version').get().user_version
-  if (isManagerCatalog(db)) {
+  try {
+    db.exec(
+      'PRAGMA busy_timeout=15000; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;',
+    )
+    // A second CLI can be initializing or upgrading this same catalog.
+    // Read the version and table definitions in one consistent snapshot.
+    db.exec('BEGIN')
+    checkLayout(db, current())
+    db.exec('COMMIT')
+    db.exec('PRAGMA journal_mode=WAL;')
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK')
     db.close()
-    throw Error('This location contains another ML Experiment Manager catalog. Choose a separate MLM_HOME.')
+    throw error
   }
-  if (current() > schema) {
-    db.close()
-    throw Error('This catalog was created by a newer version of EpochAtlas. Update before opening it.')
-  }
-  db.exec('PRAGMA journal_mode=WAL;')
   const transact = (fn, write = false) => {
     if (db.isTransaction) return fn()
     db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN')

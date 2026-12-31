@@ -102,6 +102,27 @@ function setup(t) {
   const write = (project) => fs.writeFileSync(json, JSON.stringify({ schema: 1, project, revision: 1 }))
   return { home, file, json, connect, write }
 }
+test('An unrelated SQLite database at either catalog path is left alone', (t) => {
+  const { home, file, connect } = setup(t)
+  function prepare(target, version) {
+    const db = new DatabaseSync(target)
+    db.exec(
+      "CREATE TABLE inventory(id TEXT PRIMARY KEY); INSERT INTO inventory VALUES('keep'); PRAGMA user_version=" +
+        version,
+    )
+    db.close()
+    const original = fs.readFileSync(target)
+    assert.throws(connect, /Unrecognized catalog/)
+    assert.deepEqual(fs.readFileSync(target), original)
+    assert.ok(!fs.existsSync(target + '-wal'))
+    assert.ok(!fs.existsSync(path.join(home, 'backups')))
+  }
+  prepare(file, 0)
+  fs.renameSync(file, file + '.old')
+  createOriginal(file)
+  prepare(path.join(home, 'epochatlas.sqlite'), 1)
+})
+
 function createOriginal(file) {
   const db = new DatabaseSync(file)
   db.exec(`CREATE TABLE projects(id TEXT PRIMARY KEY,data TEXT NOT NULL);
