@@ -18,6 +18,27 @@ function fixture(t) {
   return { root, ctx: db.context('transformer') }
 }
 
+test('Rejected, retried and duplicate requests leave only the accepted source snapshot', async (t) => {
+  const { root, ctx } = fixture(t)
+  const cwd = path.join(root, 'source')
+  fs.mkdirSync(cwd)
+  fs.writeFileSync(path.join(cwd, 'train.cjs'), 'process.exitCode = 0')
+  const args = { cwd, command: [process.execPath, 'train.cjs'] }
+  const approved = await ctx.dispatch('queue.enqueue', { ...args, eventId: 'approved' })
+  await assert.rejects(ctx.dispatch('queue.enqueue', args), /Equivalent reservation/)
+  const duplicate = await ctx.dispatch('queue.enqueue', { ...args, eventId: 'approved' })
+  assert.equal(duplicate.id, approved.id)
+  const jobs = path.join(ctx.home, 'jobs')
+  assert.deepEqual(fs.readdirSync(jobs), [approved.id])
+  const source = path.join(jobs, approved.id, 'source', 'train.cjs')
+  fs.writeFileSync(source, 'modified')
+  await assert.rejects(ctx.dispatch('queue.repeat', { run: approved.run, confirm: true }), /verification/)
+  await assert.rejects(ctx.dispatch('queue.start', { id: approved.id }), /Captured source changed/)
+  assert.deepEqual(fs.readdirSync(jobs), [approved.id])
+  assert.deepEqual(fs.readdirSync(path.join(jobs, approved.id)), ['source'])
+  assert.equal(fs.readFileSync(source, 'utf8'), 'modified')
+})
+
 test('Pause starts revokes an automatic launch before the recorder claims the job', async (t) => {
   const { root, ctx } = fixture(t)
   const cwd = path.join(root, 'source')
@@ -69,6 +90,7 @@ test('Revoking a batch during staging leaves the job available for a newly revie
   assert.equal(state().status, 'queued')
   assert.equal(state().batchId, undefined)
   assert.equal(fs.existsSync(job.output), false)
+  assert.deepEqual(fs.readdirSync(path.dirname(job.output)), ['source'])
 
   const next = await review()
   await assert.rejects(claim(), /approval was withdrawn/)
@@ -113,6 +135,51 @@ test('Independent scheduler API bases on the same host can reuse a job ID', asyn
   assert.equal(again.run, first.run)
   assert.equal(again.status, 'completed')
   assert.equal(ctx.read().remoteJobs.length, 2)
+})
+
+test('Only the linked scheduler can end an attempt and cancellation produces one accurate alert', async (t) => {
+  const { ctx } = fixture(t)
+  await ctx.dispatch('queue.remote.configure', { url: 'https://scheduler.invalid', confirm: true })
+  const link = await ctx.dispatch('queue.remote.attach', { remoteId: '123', confirm: true })
+  const run = link.run
+  for (const action of ['run.finalize', 'run.fail', 'run.interrupt']) {
+    await assert.rejects(ctx.dispatch(action, { run }), /scheduler/)
+  }
+  const poll = (data) =>
+    remoteAction(ctx, 'queue.remote.poll', { id: link.id }, async () => Response.json(data))
+  await poll({ status: 'canceled', cursor: 'more', more: true })
+  assert.equal((await ctx.dispatch('run.status', { run })).status, 'running')
+  await poll({ status: 'canceled', events: [{ type: 'metric', id: 'loss', values: { loss: 0.5 } }] })
+  await poll({ status: 'failed' })
+  const p = ctx.read()
+  const attempt = p.runs.find((r) => r.id === run)
+  assert.equal(attempt.status, 'canceled')
+  assert.equal(p.remoteJobs[0].status, 'canceled')
+  assert.equal(attempt.points[0].values.loss, 0.5)
+  assert.deepEqual(
+    p.alerts.filter((a) => a.run === run).map((a) => a.type),
+    ['canceled'],
+  )
+  await assert.rejects(
+    remoteAction(ctx, 'queue.remote.cancel', { id: link.id, confirm: true }, async () =>
+      assert.fail('A finished scheduler job must not be canceled again'),
+    ),
+    /already ended/,
+  )
+})
+
+test('A late scheduler response cannot add measurements after the final page', async (t) => {
+  const { ctx } = fixture(t)
+  await ctx.dispatch('queue.remote.configure', { url: 'https://scheduler.invalid', confirm: true })
+  const link = await ctx.dispatch('queue.remote.attach', { remoteId: '2', confirm: true })
+  const poll = (send) => remoteAction(ctx, 'queue.remote.poll', { id: link.id }, send)
+  const { promise, resolve } = Promise.withResolvers()
+  const late = poll(() => promise)
+  await poll(async () => Response.json({ status: 'completed' }))
+  resolve(Response.json({ status: 'running', events: [{ type: 'metric', id: 'late', values: { loss: 3 } }] }))
+  assert.equal((await late).status, 'completed')
+  const r = await ctx.dispatch('run.status', { run: link.run })
+  assert.equal(r.points.length, 0)
 })
 
 test('Legacy scheduler links and standalone SDK registrations deduplicate independently', async (t) => {
