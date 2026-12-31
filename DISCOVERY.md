@@ -10,6 +10,8 @@ Open a project, choose **Scan folders**, then select an absolute training folder
 
 The initial size estimate counts referenced bytes. Hard links can contribute more than one reference. The catalog estimate approximates serialized metadata before database overhead. Use **Disk map** to inspect known physical allocations, shared files and verified duplicate content.
 
+If the preview flags a raw column with the same key as a calculated metric, open **Column mapping and custom files**. Assign the logged column a distinct key such as `logged_score`, scan again, then review both values. This check also applies to watched folders and to definitions changed after preview.
+
 ## Recognized evidence
 
 | Format | Collected evidence |
@@ -59,4 +61,4 @@ In **Run → Files**, select a Safetensors file to inspect its index, filter ten
 
 ## Export compatible records
 
-Open **Run → Evaluation → Export measurements** and review the records. Choose JSON for a `run.json` sidecar or TensorBoard for a TFRecord scalar event file. The latter uses finite non-stale float32 values, the recorded step or integer epoch, and the observation index when neither is usable. It uses export time for missing timestamps. Save the event file in a new log folder and point TensorBoard at its parent folder. The JSON option retains the run identifier and source when available, checkpoint names and hashes, measurement positions and protocol fields. Both exports exclude console logs and instrumented batch samples.
+Open **Run → Evaluation → Export measurements** and review the records. Choose JSON for a `run.json` sidecar or TensorBoard for a TFRecord scalar event file. The latter uses finite non-stale float32 values, the recorded step or integer epoch, and the observation index when neither is usable. It uses export time for missing timestamps. Save the event file in a new log folder and point TensorBoard at its parent folder. The JSON option retains the run identifier and source when available, checkpoint names and hashes, measurement positions, stale flags, metric versions and per-measurement protocol fields. Both exports exclude console logs and instrumented batch samples.

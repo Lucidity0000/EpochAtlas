@@ -1,8 +1,8 @@
 // Catalog plans are read only. Transfers are explicit and independently journaled.
 // No training data is deserialized and no command from metadata is executed.
-import { promises as io, constants as fs } from 'node:fs'
+import { promises as io, constants as fs, lstatSync, realpathSync, renameSync } from 'node:fs'
 import path from 'node:path'
-import { observationMismatches } from './analytics.mjs'
+import { checkpointScores, metric, observationMismatches } from './analytics.mjs'
 import { validMetricKey, validMetricValue } from './measurements.mjs'
 import { budgetCommand } from './archive-budget.mjs'
 import { syncCommand, syncNow } from './archive-sync.mjs'
@@ -43,14 +43,22 @@ function matchedCheckpoint(r, q) {
   })
   return hits.length === 1 ? hits[0] : undefined
 }
-const values = (r, c, key) =>
-  r.points
-    .filter((q) => matchedCheckpoint(r, q)?.id === c.id)
-    .map((q) => q.values?.[key])
-    .filter(Number.isFinite)
+// Match Compare's aggregation and keep every tie for the best score. Backup
+// rules can restrict the candidates and optionally supply a fixed threshold.
+function selectByScore(run, m, candidates = run.checkpoints, threshold) {
+  const scores = checkpointScores(run, m)
+  const direction = m.direction === 'min' ? -1 : 1
+  const scored = candidates.filter((c) => scores.has(c.id))
+  const cutoff =
+    threshold == null
+      ? scored.reduce((n, c) => Math.max(n, scores.get(c.id) * direction), -Infinity)
+      : threshold * direction
+  return new Set(scored.filter((c) => scores.get(c.id) * direction >= cutoff).map((c) => c.id))
+}
 const unique = (l) => [...new Set(l)]
 const isFileLocal = (f) => (!f.status || f.status === 'local') && f.path
-const weightsRole = (r) => ['weights', 'tokenizer', 'config'].includes(r)
+const sidecarRole = (role) => role === 'tokenizer' || role === 'config'
+const weightsRole = (role) => role === 'weights' || sidecarRole(role)
 const rolesAllowed = new Set(['weights', 'state', 'config', 'tokenizer', 'data', 'log', 'other', 'source'])
 const safeString = (s) =>
   String(s ?? '')
@@ -356,7 +364,7 @@ async function preview(ctx, a) {
   const included = new Set()
   const expanded = new Set()
   const dependencies = []
-  const add = (run, cp, f) => {
+  const add = (run, cp, f, runShared = false) => {
     if (included.has(f.id)) return
     included.add(f.id)
     const copy = sourceCopy(p, f)
@@ -366,6 +374,7 @@ async function preview(ctx, a) {
       existing,
       run: run.id,
       checkpoint: cp?.id,
+      ...(runShared ? { runShared: true } : {}),
     })
     if (!existing && !isFileLocal(f)) missing.push((f.name || f.id) + ' · ' + (f.status || 'not accessible'))
     if (!existing && active(run)) missing.push('Active run ' + run.id + ' may still be writing')
@@ -381,8 +390,10 @@ async function preview(ctx, a) {
       missing.push(c.id + ' · incomplete checkpoint ' + (c.missing || []).join(', '))
     if ((dependency || mode !== 'custom') && !c.files.some((f) => f.role === 'weights'))
       missing.push(c.id + ' · no weights recorded')
-    for (const f of [...c.files, ...r.files.filter((f) => ['tokenizer', 'config'].includes(f.role))])
-      if (selected(f.role)) add(r, c, f)
+    for (const f of c.files) if (selected(f.role)) add(r, c, f)
+    // Keep the original checkpoint association for v1 readers, but mark shared
+    // files so any selected checkpoint from this run can restore them.
+    for (const f of r.files) if (sidecarRole(f.role) && selected(f.role)) add(r, c, f, true)
     if (!dependency && mode === 'full' && c.resumable === true && !c.files.some((f) => f.role === 'state'))
       missing.push(c.id + ' · training state required for continuation')
     // A selected checkpoint may also be a dependency. Collect both sets of
@@ -399,7 +410,8 @@ async function preview(ctx, a) {
   if (mode !== 'report' && mode !== 'metadata') {
     for (const r of runs) {
       for (const c of r.checkpoints.filter(chosen)) addGroup(r, c)
-      if (mode === 'custom') for (const f of r.files) if (roles.includes(f.role)) add(r, null, f)
+      if (mode === 'custom')
+        for (const f of r.files) if (roles.includes(f.role)) add(r, null, f, sidecarRole(f.role))
     }
     if (!files.length) missing.push('No matching files in this selection')
     if (!missing.length && cps.length && cps.every((c) => c.inference === true) && mode !== 'custom')
@@ -456,7 +468,8 @@ function sourceEntries(plan, p) {
     check(original && (original.path === f.path || !f.path), 'File changed after preview')
     const remote = sourceCopy(p, original)
     check(!f.existing || remote, 'Existing archive unavailable')
-    const prefix = safeComponent(f.run) + '/' + safeComponent(f.checkpoint || 'other') + '/'
+    const folder = f.runShared ? 'shared' : safeComponent(f.checkpoint || 'other')
+    const prefix = safeComponent(f.run) + '/' + folder + '/'
     const name = safeComponent(f.name || path.basename(f.path))
     let relative = prefix + name
     let n = 1
@@ -480,17 +493,19 @@ function sourceEntries(plan, p) {
     })
   return entries
 }
-async function currentFile(f) {
-  check(f.path && path.isAbsolute(f.path), 'Unavailable source path')
-  const s = await io.lstat(f.path)
+function checkedFile(f, s) {
+  const mtime = Number(s.mtimeNs) / 1e6
   check(
-    s.isFile() && s.size === f.size && (f.mtime == null || Math.abs(s.mtimeMs - f.mtime) < 0.01),
+    s.isFile() && Number(s.size) === f.size && (f.mtime == null || Math.abs(mtime - f.mtime) < 0.01),
     'Source changed: ' + f.name,
   )
-  const big = await io.lstat(f.path, { bigint: true })
-  const identity = big.dev + ':' + big.ino
+  const identity = s.dev + ':' + s.ino
   check(!f.identity || f.identity === identity, 'File identity changed: ' + f.name)
-  return { identity, mtime: s.mtimeMs, links: s.nlink, size: s.size }
+  return { identity, mtime, links: Number(s.nlink), size: Number(s.size) }
+}
+async function currentFile(f) {
+  check(f.path && path.isAbsolute(f.path), 'Unavailable source path')
+  return checkedFile(f, await io.lstat(f.path, { bigint: true }))
 }
 async function sourceHandle(f) {
   const expected = await currentFile(f)
@@ -671,7 +686,9 @@ async function runBackup(ctx, t, store) {
   }
   for (const f of t.files) if (f.path && !f.existing) await currentFile(f)
   guard(ctx, t)
-  const files = t.files.map((f) => pick(f, 'id name relative size role sha256 parts run checkpoint'))
+  const files = t.files.map((f) =>
+    pick(f, 'id name relative size role sha256 parts run checkpoint runShared'),
+  )
   const manifest = {
     schema: 1,
     id: t.archive,
@@ -766,7 +783,23 @@ async function restorePlan(ctx, a) {
       for (const d of archive.dependencies.filter((d) => d.checkpoint === cp)) required.add(d.requires)
     }
   }
-  const files = archive.files.filter((f) => !required.size || required.has(f.checkpoint))
+  const runs = new Set()
+  for (const f of archive.files) if (f.run && required.has(f.checkpoint)) runs.add(f.run)
+  // Older manifests assigned shared files to the first checkpoint only. Use
+  // the original run's file ID and checksum when available. A filename alone
+  // cannot distinguish a shared tokenizer from a checkpoint-specific one.
+  const shared = new Map()
+  for (const run of p.runs) {
+    if (!runs.has(run.id)) continue
+    shared.set(run.id, new Map(run.files.filter((f) => sidecarRole(f.role)).map((f) => [f.id, f])))
+  }
+  const files = archive.files.filter((f) => {
+    if (!required.size || required.has(f.checkpoint)) return true
+    if (!sidecarRole(f.role) || !runs.has(f.run)) return false
+    if (f.runShared === true) return true
+    const original = shared.get(f.run)?.get(f.id)
+    return !!original?.sha256 && original.role === f.role && original.sha256 === f.sha256
+  })
   for (const dep of archive.dependencies)
     if (
       (!required.size || required.has(dep.checkpoint)) &&
@@ -872,7 +905,7 @@ async function runRestore(ctx, t, store) {
     }
     check((await hashSource({ ...f, path: target })) === f.sha256, 'Restore finalization failed')
     restored.push({
-      ...pick(f, 'id name role size sha256 checkpoint run'),
+      ...pick(f, 'id name role size sha256 checkpoint run runShared'),
       path: target,
       ...(await currentFile({ ...f, path: target })),
       volume: String((await io.lstat(target, { bigint: true })).dev),
@@ -1141,16 +1174,34 @@ function scenarios(run, cp, local, hashes) {
       copies.length && copies.length === local.length ? 0 : run.status === 'failed' ? 1 : older ? 2 : 3,
   }
 }
-function storagePlan(p, a) {
+function otherProjectReferences(ctx, p) {
+  const references = new Set()
+  function add(f) {
+    for (const address of [f.identity, f.path, ...(f.aliases || []), ...(f.copies || [])])
+      if (address) references.add(address)
+  }
+  for (const project of ctx.workloads?.() || []) {
+    if (project.id === p.id) continue
+    for (const file of allFiles(project)) for (const copy of physicalCopies(file)) add(copy)
+    for (const job of project.jobs || []) {
+      if (!active(job) && job.status !== 'approved') continue
+      for (const input of job.inputs || []) add(typeof input === 'string' ? { path: input } : input)
+    }
+  }
+  return references
+}
+function storagePlan(ctx, p, a) {
   const restoreRateBps = lastRestoreRate(p)
   const { known, hashes, ...stats } = inventory(p)
+  const other = otherProjectReferences(ctx, p)
   const items = []
   const ids = list(a.checkpoints)
   const protect = list(a.protect)
   const candidates = allCheckpoints(p).filter(({ cp }) => !ids.length || ids.includes(cp.id))
   const sign = []
   const projectBusy = [...p.jobs, ...p.runs].some(active)
-  const direction = p.metrics.find((m) => m.key === p.metric)?.direction === 'min' ? -1 : 1
+  const primary = metric(p)
+  const winners = new Map()
   for (const { run, cp } of candidates) {
     const local = cp.files.filter(isFileLocal)
     const reasons = []
@@ -1170,6 +1221,8 @@ function storagePlan(p, a) {
         .map((r) => r.id),
     )
     if (consumers.length) reasons.push('Shared with ' + consumers.join(', '))
+    if (cp.files.some((f) => other.has(f.path) || other.has(f.identity)))
+      reasons.push('Used by another project')
     if (projectBusy) reasons.push('Active or queued work')
     if (run.starred || cp.starred) reasons.push('Starred')
     if (run.published || cp.published) reasons.push('Published')
@@ -1179,11 +1232,8 @@ function storagePlan(p, a) {
     if (!['completed', 'failed', 'canceled'].includes(run.status)) reasons.push('Unfinished or unknown run')
     if (protect.some((tag) => (run.tags || []).includes(tag) || (cp.tags || []).includes(tag)))
       reasons.push('Protected tag')
-    const bestScore = run.checkpoints
-      .flatMap((c) => values(run, c, p.metric))
-      .reduce((n, v) => Math.max(n, v * direction), -Infinity)
-    if (cp.best || values(run, cp, p.metric).some((v) => v * direction === bestScore))
-      reasons.push('Best ' + p.metric)
+    if (!winners.has(run)) winners.set(run, selectByScore(run, primary))
+    if (cp.best || winners.get(run).has(cp.id)) reasons.push('Best ' + p.metric)
     const resume = run.checkpoints
       .filter((c) => c.complete && c.resumable)
       .sort((a, b) => (b.step ?? b.epoch ?? 0) - (a.step ?? a.epoch ?? 0))
@@ -1293,7 +1343,7 @@ async function validateOffload(ctx, files) {
 async function offload(ctx, a, checkRule) {
   check(ctx.human && a.confirm === true && a.fingerprint, 'Review a plan and confirm quarantine')
   const verifyPlan = () => {
-    const plan = storagePlan(ctx.read(), a)
+    const plan = storagePlan(ctx, ctx.read(), a)
     check(plan.fingerprint === a.fingerprint, 'Stale plan. Review the changed selection.')
     check(plan.items.length && plan.items.every((i) => i.eligible), 'Protected or unavailable checkpoint')
     return plan
@@ -1325,26 +1375,32 @@ async function offload(ctx, a, checkRule) {
       const entry = { id: f.id, path: f.path, quarantine, sha256: f.sha256, size: f.size, status: 'moving' }
       op.files.push(entry)
       record('in progress')
-      check(
-        (await currentFile(f)).links === 1 && (await io.realpath(f.path)) === f.path,
-        'Source changed during review',
-      )
-      const latest = storagePlan(ctx.read(), {
-        ...a,
-        checkpoints: [allCheckpoints(ctx.read()).find((c) => c.cp.files.some((z) => z.id === f.id))?.cp.id],
-      })
-      // Earlier files in this same group are already safely quarantined.
-      check(
-        latest.items.every((x) => x.protections.every((reason) => reason === 'Local group unavailable')),
-        'New protection detected',
-      )
-      getStore(ctx, ctx.read().archives.find((z) => z.id === f.archive)?.drive)
-      checkRule?.()
-      await io.rename(f.path, quarantine)
-      entry.status = 'quarantined'
+      // Serialize the last cross-project check and rename with catalog writers.
+      // File and archive checks that require streaming run outside this transaction.
       ctx.edit((p) => {
-        const original = allFiles(p).find((z) => z.id === f.id)
-        check(original && original.path === f.path, 'Catalog changed while quarantining')
+        const group = allCheckpoints(p).find(({ cp }) => cp.files.some((z) => z.id === f.id))
+        const original = group?.cp.files.find((z) => z.id === f.id)
+        check(
+          original &&
+            isFileLocal(original) &&
+            original.path === f.path &&
+            original.identity === f.identity &&
+            original.sha256 === f.sha256 &&
+            original.archive === f.archive,
+          'Catalog changed while quarantining',
+        )
+        const latest = storagePlan(ctx, p, { ...a, checkpoints: [group.cp.id] })
+        // Earlier files in this same group are already safely quarantined.
+        check(
+          latest.items.every((x) => x.protections.every((reason) => reason === 'Local group unavailable')),
+          'New protection detected',
+        )
+        getStore(ctx, p.archives.find((z) => z.id === f.archive)?.drive)
+        checkRule?.()
+        const current = checkedFile(f, lstatSync(f.path, { bigint: true }))
+        check(current.links === 1 && realpathSync(f.path) === f.path, 'Source changed during review')
+        renameSync(f.path, quarantine)
+        entry.status = 'quarantined'
         Object.assign(original, { status: 'drive', quarantine })
         Object.assign(
           p.quarantine.find((q) => q.id === op.id),
@@ -1354,6 +1410,11 @@ async function offload(ctx, a, checkRule) {
     }
     record('completed')
   } catch (e) {
+    // A blocked move has no private copy to undo. Keep the successful moves.
+    if (op.files.at(-1)?.status === 'moving') {
+      const unmoved = op.files.pop()
+      await io.rmdir(path.dirname(unmoved.quarantine)).catch(() => {})
+    }
     record('failed', e.message)
     throw e
   }
@@ -1415,7 +1476,7 @@ async function branch(ctx, a) {
 
 export async function handle(ctx, action, a = {}) {
   if (action === 'drive.preview') return preview(ctx, a)
-  if (action === 'storage.plan') return storagePlan(ctx.read(), a)
+  if (action === 'storage.plan') return storagePlan(ctx, ctx.read(), a)
   if (action === 'drive.backup') {
     if (!ctx.human) {
       const approval = ctx.read().driveApproval
@@ -1522,13 +1583,14 @@ export async function handle(ctx, action, a = {}) {
 function ruleRequest(p, settings) {
   const include = settings.include || 'metadata'
   check(['metadata', 'weights', 'full'].includes(include), 'Invalid automatic preservation set')
-  const metric = settings.metric || p.metric
   const target = settings.select || 'starred'
   check(['best', 'starred', 'latest', 'threshold'].includes(target), 'Unknown checkpoint rule')
   const excluded = list(settings.exclusions)
   if (include === 'metadata')
     return { include, runs: p.runs.filter((r) => !excluded.includes(r.id)).map((r) => r.id) }
-  const direction = p.metrics.find((m) => m.key === metric)?.direction === 'min' ? -1 : 1
+  const selectedMetric = metric(p, settings.metric || p.metric)
+  const threshold = target === 'threshold' ? Number(settings.threshold) : undefined
+  if (target === 'threshold') check(Number.isFinite(threshold), 'A numeric threshold is required')
   const checkpoints = []
   for (const r of p.runs) {
     if (excluded.includes(r.id) || active(r) || r.status !== 'completed') continue
@@ -1546,15 +1608,7 @@ function ruleRequest(p, settings) {
     } else if (target === 'starred') {
       checkpoints.push(...candidates.filter((c) => c.starred).map((c) => c.id))
     } else {
-      const threshold =
-        target === 'threshold'
-          ? Number(settings.threshold) * direction
-          : candidates
-              .flatMap((c) => values(r, c, metric))
-              .reduce((n, v) => Math.max(n, v * direction), -Infinity)
-      if (target === 'threshold') check(Number.isFinite(threshold), 'A numeric threshold is required')
-      for (const cp of candidates)
-        if (values(r, cp, metric).some((v) => v * direction >= threshold)) checkpoints.push(cp.id)
+      for (const id of selectByScore(r, selectedMetric, candidates, threshold)) checkpoints.push(id)
     }
   }
   check(checkpoints.length, 'No eligible checkpoints match the rule')

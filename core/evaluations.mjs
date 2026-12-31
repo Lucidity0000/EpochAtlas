@@ -3,6 +3,7 @@ import fs from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { identifyFile, argv, digest, sanitized } from './recorder.mjs'
 import { canonical, predictions } from './analytics.mjs'
+import { isEvaluationMetric } from './formulas.mjs'
 import { now } from './example.mjs'
 
 const scalar = (v) => typeof v === 'string' || typeof v === 'boolean' || Number.isFinite(v)
@@ -143,9 +144,11 @@ async function collect(ctx, record, p) {
     const r = project.runs.find((r) => r.id === e.run)
     const metric = 'prompt_exact_match'
     const prior = project.metrics.find((m) => m.key === metric)
-    if (prior && prior.source !== 'Evaluation')
-      throw Error('The reserved metric prompt_exact_match has another definition')
-    if (!prior)
+    if (prior) {
+      if (!isEvaluationMetric(project, prior))
+        throw Error('The reserved metric prompt_exact_match has another definition')
+      prior.source = 'Evaluation'
+    } else
       project.metrics.push({
         key: metric,
         source: 'Evaluation',

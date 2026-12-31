@@ -2,6 +2,8 @@ EpochAtlas is a local desktop app for organizing training runs, comparing experi
 
 ## Changes in RC3
 
+- Quarantine rechecks other projects before each move. Selective restores include shared configs and tokenizers. Cleanup protects tied winners using the same checkpoint scores as Compare.
+- Scan previews flag raw columns that would overwrite a formula. Remap the column to keep both values. JSON round trips preserve stale flags and measurement protocol warnings.
 - Full backups include the training state for selected parent checkpoints. Restore and local mapping refresh the availability of synced files.
 - Import overlapping receipts without losing checkpoint scores. Sync preserves names like `val/loss` and keeps observation warnings attached to the right measurements.
 - Compare and Quick Plot agree on repeated checkpoint measurements. Confidence intervals exclude conflicting runtime seeds. Frozen chart reports retain comparison evidence.

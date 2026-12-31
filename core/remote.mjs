@@ -324,9 +324,18 @@ async function applyEvents(ctx, link, data) {
   }
 }
 async function poll(ctx, id, send, auto = false) {
-  const c = ctx.read().scheduler
-  const link = ctx.read().remoteJobs?.find((j) => j.id === id)
+  const p = ctx.read()
+  const c = p.scheduler
+  const link = p.remoteJobs?.find((j) => j.id === id)
   need(c && link && link.namespace === c.namespace, 'Reconnect the same scheduler before polling')
+  // Earlier catalogs can contain observations from several jobs in one run.
+  // Leave these records intact and avoid retrying ambiguous imports.
+  if (p.remoteJobs.some((other) => other.run === link.run && other.id !== link.id)) {
+    if (auto) return
+    throw Error(
+      'Multiple scheduler jobs share this run. Imports have stopped. Check the original results on each scheduler and link the jobs in a new project.',
+    )
+  }
   if (terminal.includes(link.status)) return link
   const resource = encodeURIComponent(link.remoteId)
   const slurm = c.type === 'slurm'

@@ -65,11 +65,11 @@ export function scale(numbers, direction) {
   }
 }
 
-export function eligible(p, runs, dimensions, base) {
+export function eligible(p, runs, dimensions, base, window = 0) {
   const ids = runs.map((r) => r.id)
   const rows = runs.map((run) => ({ run, issues: new Set(), values: {} }))
   for (const axis of dimensions) {
-    const checks = axis.kind === 'metric' ? compare(p, ids, base?.id, axis.key) : null
+    const checks = axis.kind === 'metric' ? compare(p, ids, base?.id, axis.key, window) : null
     rows.forEach(({ run, issues, values }, i) => {
       const value = axis.value(run)
       values[axis.id] = value
@@ -85,6 +85,25 @@ export function eligible(p, runs, dimensions, base) {
     })
   }
   return rows.map((row) => ({ ...row, issues: [...row.issues] }))
+}
+
+// Compare's Trade-offs tab shares the gallery's two-axis eligibility checks.
+export function metricFrontier(p, runs, baseline, first, second, window = 0) {
+  const base = p.runs.find((r) => r.id === baseline)
+  const [x, y] = [first, second].map((m) => ({
+    ...m,
+    kind: 'metric',
+    id: 'metric:' + m.key,
+    value: (r) => score(r, m, window),
+  }))
+  const rows = eligible(p, runs, [x, y], base, window)
+  return frontier(rows, x, y).map((row) => ({
+    id: row.run.id,
+    x: row.values[x.id],
+    y: row.values[y.id],
+    issues: row.issues,
+    dominated: row.dominated,
+  }))
 }
 
 export function frontier(rows, x, y, thresholds = {}, weight = 0.5) {

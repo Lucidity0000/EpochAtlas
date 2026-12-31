@@ -37,6 +37,16 @@ export function derive(r, ordered, points = r.points) {
     ;(r.metricVersions ??= {})[f.key] = f.version
   }
 }
+// Older catalogs replaced the evaluator's source with the editor's name.
+// Only recover it when the original definition belongs to the evaluator.
+export function isEvaluationMetric(p, m) {
+  return (
+    m?.key === 'prompt_exact_match' &&
+    !m.formula &&
+    (m.source === 'Evaluation' ||
+      p.metricHistory?.find((prior) => prior.key === m.key)?.source === 'Evaluation')
+  )
+}
 export function saveMetric(p, a, actor) {
   if (!Number.isInteger(a.precision ?? 3) || (a.precision ?? 3) < 0 || (a.precision ?? 3) > 10)
     throw Error('Precision must be an integer from 0 to 10')
@@ -68,7 +78,7 @@ export function saveMetric(p, a, actor) {
   if (!item.name?.trim() || !['min', 'max'].includes(item.direction))
     throw Error('Name and direction are required')
   item.version = (prior?.version || 0) + 1
-  item.source = actor
+  item.source = isEvaluationMetric(p, prior) ? 'Evaluation' : actor
   if (prior) (p.metricHistory ??= []).push(prior)
   p.metrics = prior ? p.metrics.map((m) => (m === prior ? item : m)) : [...p.metrics, item]
   const order = plan(p.metrics)

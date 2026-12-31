@@ -77,6 +77,47 @@ test('Explicit sync publishes metadata only, converges, retains note conflicts a
   await assert.rejects(b.call('drive.sync.now'), /Enable/)
   assert.equal(b.p.runs.length, 1)
 })
+test('Sync keeps observation protocol, stale data and equal readings without duplicating them on replay', async (t) => {
+  const { a, b } = await linked(t)
+  const source = a.p.runs[0]
+  await a.enable()
+  await b.enable(a.p.id)
+  source.metricVersions = { accuracy: 2 }
+  source.mixedMetrics = ['accuracy']
+  const reading = {
+    epoch: 1,
+    values: { accuracy: 57 },
+    split: 'test',
+    stale: true,
+    versions: { accuracy: 2 },
+  }
+  source.points.push(reading, structuredClone(reading), {
+    ...reading,
+    id: 'reading-3',
+    dataset: 'D',
+    evaluation: 'v2',
+  })
+  await a.call('drive.sync.now')
+  await b.call('drive.sync.now')
+  source.points.push({ epoch: 2, values: { accuracy: 89 } })
+  await a.call('drive.sync.now')
+  await b.call('drive.sync.now')
+  await a.call('drive.sync.now')
+  const target = b.p.runs[0]
+  assert.equal(source.points.length, 5)
+  assert.deepEqual(
+    target.points,
+    source.points.map(({ dataset, split, evaluation, ...pt }, sourceIndex) => ({
+      ...pt,
+      sourceIndex,
+      protocolMismatches: Object.entries({ dataset, split, evaluation })
+        .filter(([, v]) => v != null)
+        .map(([k]) => k),
+    })),
+  )
+  assert.deepEqual(target.metricVersions, source.metricVersions)
+  assert.deepEqual(target.mixedMetrics, source.mixedMetrics)
+})
 test('Sync after a disconnect preserves offline changes, records deletions, and never removes another device’s file', async (t) => {
   const { a, b, destination } = await linked(t)
   await a.enable()

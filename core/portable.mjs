@@ -124,6 +124,21 @@ function pointRecord(q, reviewed) {
     ),
   }
 }
+function mergeFiles(files, incoming, includeMissing) {
+  const byId = new Map(files.map((f) => [f.id, f]))
+  for (const f of incoming) {
+    const prev = byId.get(f.id)
+    if (!prev) {
+      if (includeMissing || f.status === 'drive') {
+        files.push(f)
+        byId.set(f.id, f)
+      }
+      continue
+    }
+    if (prev.sha256 && f.sha256) check(prev.sha256 === f.sha256, 'Conflicting file content for ' + f.id)
+    if (f.status === 'drive' && prev.status === 'missing' && prev.sha256 === f.sha256) Object.assign(prev, f)
+  }
+}
 function runRecord(raw, archives) {
   check(validID(raw.id) && Array.isArray(raw.checkpoints) && Array.isArray(raw.points), 'Invalid run')
   const run = {
@@ -145,22 +160,31 @@ function runRecord(raw, archives) {
     dependencies: entries(raw.dependencies).filter(validID),
   }
   if (!['completed', 'failed', 'interrupted', 'canceled'].includes(run.status)) run.status = 'interrupted'
+  const byCheckpoint = new Map()
+  const shared = []
+  for (const archive of archives) {
+    for (const f of archive.files) {
+      if (f.run !== run.id || f.role === 'report') continue
+      const file = {
+        ...only(f, 'id role size name sha256'),
+        archive: archive.id,
+        remoteId: archive.object.id,
+        status: 'drive',
+      }
+      if (f.runShared === true && ['config', 'tokenizer'].includes(f.role)) shared.push(file)
+      else {
+        if (!byCheckpoint.has(f.checkpoint)) byCheckpoint.set(f.checkpoint, [])
+        byCheckpoint.get(f.checkpoint).push(file)
+      }
+    }
+  }
+  mergeFiles(run.files, shared)
   for (const c of raw.checkpoints) {
     check(validID(c.id), 'Invalid checkpoint ID')
-    const matches = archives.flatMap((archive) =>
-      archive.files
-        .filter((f) => f.checkpoint === c.id && f.run === run.id && f.role !== 'report')
-        .map((f) => ({
-          ...only(f, 'id role size name sha256'),
-          archive: archive.id,
-          remoteId: archive.object.id,
-          status: 'drive',
-        })),
-    )
-    const referenced = entries(c.files)
+    const files = entries(c.files)
       .filter((f) => validID(f.id) && size(f.size))
       .map((f) => ({ ...only(f, 'id role size name sha256'), status: 'missing' }))
-    const files = [...new Map([...referenced, ...matches].map((f) => [f.id, f])).values()]
+    mergeFiles(files, byCheckpoint.get(c.id) || [])
     const cp = {
       ...only(c, 'id step epoch'),
       declared: {
@@ -296,7 +320,7 @@ function merge(p, snapshot) {
   const fresh = !p.runs.length && !p.notes.length
   p.portable ||= { origin: main.project, revisions: [], conflicts: [] }
   // Explicitly importing an old receipt again can repair missing measurements.
-  // Avoid replaying historical project fields, files, notes or deletions.
+  // Only refresh existing observations and immutable file references on replay.
   const replay = p.portable.revisions.includes(main.id)
   for (const a of archives) {
     const prior = p.archives.find((z) => z.id === a.id)
@@ -329,8 +353,8 @@ function merge(p, snapshot) {
     const run = runRecord(raw, archives)
     const local = p.runs.find((r) => r.id === run.id)
     if (local) mergeObservations(local, run, p.notes)
-    if (replay) continue
     if (!local) {
+      if (replay) continue
       check(
         !p.runs.some((r) => r.checkpoints.some((c) => run.checkpoints.some((d) => c.id === d.id))),
         'Duplicate checkpoint ID in another run',
@@ -338,19 +362,21 @@ function merge(p, snapshot) {
       p.runs.push(run)
       continue
     }
-    if (local.brief !== run.brief && local.brief && run.brief)
+    mergeFiles(local.files, run.files)
+    if (!replay && local.brief !== run.brief && local.brief && run.brief)
       conflict(p, 'brief', only(local, 'id brief'), only(run, 'id brief'))
     for (const c of run.checkpoints) {
       const existing = local.checkpoints.find((x) => x.id === c.id)
       if (!existing) {
+        if (replay) continue
+        check(
+          !p.runs.some((r) => r !== local && r.checkpoints.some((d) => d.id === c.id)),
+          'Duplicate checkpoint ID in another run',
+        )
         local.checkpoints.push(c)
         continue
       }
-      for (const f of c.files.filter((f) => f.status === 'drive')) {
-        const prev = existing.files.find((z) => z.id === f.id)
-        if (prev?.status === 'missing' && prev.sha256 === f.sha256) Object.assign(prev, f)
-        else if (!prev) existing.files.push(f)
-      }
+      mergeFiles(existing.files, c.files, !!existing.declared)
       refreshPortableCheckpoint(existing)
     }
   }

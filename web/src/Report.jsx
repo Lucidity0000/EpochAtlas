@@ -58,8 +58,10 @@ export function Report({ snapshot, close }) {
         />
       </label>
       <div className="row wrap">
-        {p.brief && (
-          <Btn onClick={() => change('notes', [options.notes, clean(p.brief)].filter(Boolean).join('\n'))}>
+        {choices.brief && (
+          <Btn
+            onClick={() => change('notes', [options.notes, clean(choices.brief)].filter(Boolean).join('\n'))}
+          >
             Include project brief
           </Btn>
         )}

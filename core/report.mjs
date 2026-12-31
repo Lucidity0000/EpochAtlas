@@ -35,6 +35,7 @@ function field(settings, key) {
   return candidateSettings([{ config: { [key]: value } }]).length ? value : undefined
 }
 export function reportChoices(p, q, rows) {
+  if (q.frozen) return { runs: [], notes: [], settings: [], links: [] }
   const runs = p.runs.filter((r) => q.runs.includes(r.id))
   const checkpoints = new Set(rows.map((d) => d.checkpoint).filter(Boolean))
   const superseded = new Set(p.notes.map((n) => n.supersedes))
@@ -58,7 +59,8 @@ export function reportChoices(p, q, rows) {
           if (driveURL.test(url)) links.push({ id: f.id, checkpoint: cp.id, url })
         }
       }
-  return { runs, notes, settings: candidateSettings(runs), links }
+  const privateBrief = p.notes.some((n) => n.private && (n.id === p.featured || n.text === p.brief))
+  return { runs, notes, settings: candidateSettings(runs), links, brief: privateBrief ? undefined : p.brief }
 }
 function table(headers, rows) {
   return (

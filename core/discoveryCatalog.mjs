@@ -2,6 +2,7 @@
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { isRecord } from './importFormats.mjs'
+import { metricHistory } from './observationFields.mjs'
 
 export const digest = (value) => createHash('sha256').update(String(value)).digest('hex').slice(0, 16)
 export const allFiles = (r) => [...r.files, ...r.checkpoints.flatMap((c) => c.files)]
@@ -301,6 +302,7 @@ function reconstructRun(job, dir, records, old, runIds, cpIds) {
       configSources.push(file.path)
     }
     if (!manifest.test(file.name)) continue
+    if (meta.schema === 1 && meta.run_id) Object.assign(run, metricHistory(meta))
     if (meta.schema === 1 && typeof meta.source === 'string' && meta.run_id)
       set('source', meta.source, file.path)
     if (Array.isArray(meta.checkpoints))

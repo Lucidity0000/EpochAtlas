@@ -2,6 +2,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { formats } from './importFormats.mjs'
+import { metricHistory, observationFields, protocolFields } from './observationFields.mjs'
 import { allFiles, digest, reconstruct } from './discoveryCatalog.mjs'
 import { makeOptions, mounts, nativePath, statusForError, unchanged, walk, within } from './scanWalker.mjs'
 
@@ -31,6 +32,15 @@ function summary(job) {
     processed: job.processed,
   }
 }
+function formulaConflicts(run, project) {
+  const keys = new Set(project.metrics.filter((m) => m.formula).map((m) => m.key))
+  if (!keys.size) return []
+  const found = new Set()
+  for (const point of run.points)
+    for (const key of Object.keys(point.values)) if (keys.has(key)) found.add(key)
+  return [...found]
+}
+
 function summarizeRun(run, project) {
   const existing = project.runs.find((r) => r.id === run.id)
   const reviewed = Object.assign({}, run, ...(existing?.corrections ?? []).map((c) => c.changes))
@@ -46,6 +56,7 @@ function summarizeRun(run, project) {
     status,
     parent,
     ambiguities,
+    formulaConflicts: formulaConflicts(run, project),
     files: files.length,
     checkpoints: run.checkpoints.length,
     checkpointIds: run.checkpoints.map((c) => c.id),
@@ -311,6 +322,16 @@ async function commit(ctx, job, args = {}) {
     for (const r of chosen) if (args.edits?.[r.id]) edits[r.id] = { ...edits[r.id], ...args.edits[r.id] }
     const selected = structuredClone(chosen)
     for (const run of selected) {
+      // Recheck inside the write transaction. Definitions can change since
+      // preview, and watched folders use the same import path.
+      const conflicts = formulaConflicts(run, p)
+      if (conflicts.length)
+        throw Error(
+          run.id +
+            ' has raw columns that conflict with calculated metrics. Remap ' +
+            conflicts.join(', ') +
+            ' in Column mapping and scan again.',
+        )
       const edit = edits[run.id]
       if (edit?.mergeInto && p.runs.some((r) => r.id === run.id))
         throw Error('Merge runs during initial import to preserve referenced histories')
@@ -526,19 +547,17 @@ export async function handle(ctx, action, args = {}) {
       name: run.name,
       status: run.status,
       experiment: run.experiment,
-      dataset: run.dataset,
-      split: run.split,
+      ...protocolFields(run),
+      ...metricHistory(run),
       preprocessing: run.preprocessing,
-      evaluation: run.evaluation,
-      points: run.points.map(({ id, step, epoch, time, elapsed, checkpoint, values, stale }) => ({
-        id,
-        step,
-        epoch,
-        time,
-        elapsed,
-        checkpoint,
-        values,
-        stale,
+      points: run.points.map((pt) => ({
+        ...observationFields(pt),
+        step: pt.step,
+        epoch: pt.epoch,
+        time: pt.time,
+        elapsed: pt.elapsed,
+        checkpoint: pt.checkpoint,
+        values: pt.values,
       })),
       checkpoints: run.checkpoints.map((c) => ({
         id: c.id,

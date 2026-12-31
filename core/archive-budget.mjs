@@ -30,7 +30,7 @@ function managerMade(p, f) {
   )
 }
 
-function additionalProtections(p, r, c, other, rule, volume) {
+function additionalProtections(p, r, c, rule, volume) {
   const reasons = []
   const stamp = Date.parse(r.ended || r.created)
   if (rule.days && (!Number.isFinite(stamp) || Date.now() - stamp < rule.days * 86400000))
@@ -40,7 +40,6 @@ function additionalProtections(p, r, c, other, rule, volume) {
   if (p.jobs.some((j) => j.status === 'approved') || p.reservations?.some((lock) => !lock.released))
     reasons.push('Reserved or approved work')
   if (!c.files.every((f) => managerMade(p, f))) reasons.push('Original or unmanaged file')
-  if (c.files.some((f) => other.has(f.path) || other.has(f.identity))) reasons.push('Used by another project')
   if (
     c.files.some(
       (f) =>
@@ -99,27 +98,17 @@ function additionalProtections(p, r, c, other, rule, volume) {
   if (p.plots?.some((fig) => fig.pinned && fig.checkpoints?.includes(c.id))) reasons.push('Pinned figure')
   return reasons
 }
-function references(ctx, p) {
-  const other = new Set()
-  for (const project of ctx.workloads?.() || [])
-    if (project.id !== p.id) {
-      for (const f of allFiles(project))
-        for (const address of [f.identity, f.path, ...(f.aliases || [])]) if (address) other.add(address)
-    }
-  return other
-}
 async function volumeFor(p) {
   if (p.drive?.provider !== 'local') return
   const s = await io.stat(p.drive.destination, { bigint: true })
   return String(s.dev)
 }
 function inspect(ctx, p, settings, volume, ops) {
-  const plan = ops.storagePlan(p, { budget: settings.budget, protect: settings.protect })
-  const others = references(ctx, p)
+  const plan = ops.storagePlan(ctx, p, { budget: settings.budget, protect: settings.protect })
   const candidates = listCP(p)
   const items = plan.items.map((item) => {
     const { r, c } = candidates.find((x) => x.c.id === item.checkpoint)
-    const protections = [...item.protections, ...additionalProtections(p, r, c, others, settings, volume)]
+    const protections = [...item.protections, ...additionalProtections(p, r, c, settings, volume)]
     const key = digest(c.files.map(generation))
     if (settings.approved && !settings.approved.some((m) => m.id === c.id && m.key === key))
       protections.push('Outside reviewed selection')
@@ -207,7 +196,7 @@ async function run(ctx, ops) {
     const files = listCP(p)
       .filter((x) => plan.selected.includes(x.c.id))
       .flatMap((x) => x.c.files)
-    const review = ops.storagePlan(p, selection)
+    const review = ops.storagePlan(ctx, p, selection)
     const ensureActive = () => {
       const current = ctx.read()
       eligibleRule(current.offloadRule, rule)

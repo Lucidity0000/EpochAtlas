@@ -12,6 +12,8 @@ Moving from the Python ML Experiment Manager 0.1 build? [Compare the builds](STA
 
 ## What changed in RC3
 
+- Quarantine rechecks other projects before each move. Selective restores include shared configs and tokenizers. Cleanup protects tied winners using the same checkpoint scores as Compare.
+- Scan previews flag raw columns that would overwrite a formula. Remap the column to keep both values. JSON round trips preserve stale flags and measurement protocol warnings.
 - Full backups include the state of every selected resumable checkpoint, even when a child also depends on it. Restoring a synced checkpoint refreshes its availability.
 - Overlapping receipts merge measurements. Sync preserves metric names such as `val/loss` and carries comparison warnings without copying private observation labels.
 - Quick Plot and Compare use the same checkpoint aggregation. Repeated-seed estimates exclude conflicting runtime seeds. New frozen reports retain the evidence needed for comparisons.

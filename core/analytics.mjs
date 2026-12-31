@@ -145,6 +145,16 @@ export function exact(r, c, metricOrKey) {
   if (!values || values.length === 1) return values?.[0]
   return aggregate(values.filter(finite), m) ?? values.at(-1)
 }
+// Storage rules use the same aggregated values as Best and Compare. Missing
+// or non-finite scores do not participate in threshold or tie decisions.
+export function checkpointScores(r, m) {
+  const scores = new Map()
+  for (const cp of r.checkpoints) {
+    const value = exact(r, cp, m)
+    if (finite(value)) scores.set(cp.id, value)
+  }
+  return scores
+}
 export const latest = (r) =>
   r.checkpoints
     .toSorted((a, b) =>
@@ -459,9 +469,10 @@ export function matchedSeeds(runs, m) {
         bySeed.set(key, null)
       } else bySeed.set(key, r)
     }
-    const summary = statistics([...bySeed.values()].filter(Boolean), m)
+    const included = [...bySeed.values()].filter(Boolean)
+    const summary = statistics(included, m)
     if (summary.sd > 0 && summary.sd > Math.abs(summary.mean) * 0.1) warnings.add('SD > 10% of mean')
-    return { group, summary, warnings: [...warnings] }
+    return { group, included, summary, warnings: [...warnings] }
   })
 }
 // Student t quantiles at 0.975. Conservative lower-bound degrees of freedom

@@ -139,6 +139,8 @@ Agents can send `run.suggest` drafts with `kind`, `text`, optional `definition` 
 
 Connect from the desktop to a trusted HTTPS scheduler in **Queue**. With a usable OS keyring, the desktop encrypts the credential for reuse. A session-only connection must be reconfigured after restarting. Keep credentials out of commands and submissions. Each submission has a destination and payload review. Attaching an existing scheduler ID starts monitoring without submitting a new job. Submission sends the reviewed JSON only. Transfer code, datasets, checkpoints and other files through an approved channel separately.
 
+If an earlier version linked multiple schedulers to one run, EpochAtlas blocks polling the ambiguous link. Check the scheduler records before using those measurements. The original data remains available for review.
+
 * For Slurm, provide a versioned slurmrestd base such as `https://cluster.example/slurm/v0.0.42`, a username and a token. Supply the site's JSON job specification with `job.name` and a shebang-prefixed `script`. The adapter posts to `/job/submit`, polls `/job/{id}` and requests cancellation through DELETE on the same job route. It records the returned state, nodes and available result metadata. Jobs purged from the controller require checking the site's accounting service.
 * A compatible JSON gateway accepts `POST /jobs` with `{"experiment":"trial","spec":{}}` and returns `{"id":"job-42"}`. It receives an Idempotency-Key and an optional bearer credential. Use `GET /jobs/{id}?cursor=...` for status pages of up to 4 MiB and 10,000 events. DELETE on `/jobs/{id}` requests cancellation. An example page follows.
 

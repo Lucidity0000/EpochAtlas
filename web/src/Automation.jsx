@@ -1378,6 +1378,7 @@ function RemoteCompute() {
       'Preview request',
     )
   const jobs = p.remoteJobs || []
+  const byRun = Map.groupBy(jobs, (j) => j.run)
   return (
     <Card
       title="Remote compute"
@@ -1416,7 +1417,11 @@ function RemoteCompute() {
                 {row.name} · {row.error || 'Request awaiting confirmation'}. Check whether the scheduler
                 accepted this submission before retrying.
               </p>
-              {s && row.host === s.host && <Btn onClick={() => attach(row)}>Reconcile job ID</Btn>}
+              {s && row.host === s.host && (!row.namespace || row.namespace === s.namespace) ? (
+                <Btn onClick={() => attach(row)}>Reconcile job ID</Btn>
+              ) : (
+                <p>Reconnect the original scheduler at {row.host} to link this job.</p>
+              )}
               {row.status === 'unconfirmed' && (
                 <Btn
                   onClick={() =>
@@ -1433,18 +1438,26 @@ function RemoteCompute() {
               )}
             </div>
           ))}
+        {byRun.size < jobs.length && (
+          <p className="warn" role="alert">
+            Jobs marked “Shared run” may have mixed results from different schedulers. EpochAtlas has stopped
+            importing results for these jobs. Check the original results on each scheduler and link the jobs
+            again in a new project.
+          </p>
+        )}
         {!!jobs.length && (
           <Table
             headers={['Run', 'Remote ID', 'Host', 'State', 'Last poll', 'Actions']}
             rows={jobs.map((j) => {
               const linked = s && s.namespace === j.namespace
               const active = !['completed', 'failed', 'canceled', 'interrupted'].includes(j.status)
-              const r = p.runs.find((r) => r.id === j.run)
+              const shared = byRun.get(j.run).length > 1
+              const r = shared ? undefined : p.runs.find((r) => r.id === j.run)
               return [
                 <RunLink id={j.run} />,
                 j.remoteId,
                 r?.executionHost || j.host,
-                <Status value={j.error ? 'offline' : j.status} />,
+                <Status value={shared ? 'Shared run' : j.error ? 'offline' : j.status} />,
                 ago(j.lastPoll),
                 <div className="row">
                   <button
@@ -1466,9 +1479,11 @@ function RemoteCompute() {
                   </button>
                   {active && linked && (
                     <>
-                      <Btn className="small" onClick={() => act('queue.remote.poll', { id: j.id })}>
-                        Poll
-                      </Btn>
+                      {!shared && (
+                        <Btn className="small" onClick={() => act('queue.remote.poll', { id: j.id })}>
+                          Poll
+                        </Btn>
+                      )}
                       <button
                         className="link"
                         onClick={() =>
@@ -1478,8 +1493,10 @@ function RemoteCompute() {
                             () => act('queue.remote.cancel', { id: j.id, confirm: true }),
                             'Request cancellation',
                             <p>
-                              Ask {j.host} to stop job {j.remoteId}. The recorded result will follow scheduler
-                              status.
+                              Ask {j.host} to stop job {j.remoteId}.{' '}
+                              {shared
+                                ? 'Check the outcome directly on the scheduler. Imports have stopped for this shared run.'
+                                : 'The recorded result will follow scheduler status.'}
                             </p>,
                           )
                         }

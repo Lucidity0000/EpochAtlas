@@ -1,4 +1,5 @@
 import { crc32cMasked } from './interchange.mjs'
+import { observationFields } from './observationFields.mjs'
 // The importer runs only these built-in adapters. A project's code and binary
 // model objects are never loaded. Text passed here is size limited by the walker.
 import path from 'node:path'
@@ -27,10 +28,7 @@ export const formats = [
     'CSV / JSON / JSONL / YAML',
     'Numeric observations and metadata. Map source columns to metric keys or epoch, step and time.',
   ],
-  [
-    'EpochAtlas',
-    'Run sidecars, checkpoint members and evidence IDs. Exports do not contain weights.',
-  ],
+  ['EpochAtlas', 'Run sidecars, checkpoint members and evidence IDs. Exports do not contain weights.'],
 ].map(([name, reads]) => ({ name, reads }))
 
 export function roleFor(file) {
@@ -138,10 +136,19 @@ export function observations(rows, mapping = {}) {
   for (const row of rows) {
     if (!isRecord(row)) continue
     const point = { values: {} }
+    // A structured run.json row keeps identity and eligibility separately
+    // from its scalar values, including when read by the streaming adapter.
+    if (isRecord(row.values)) Object.assign(point, observationFields(row))
     const values = { ...row, ...(isRecord(row.values) ? row.values : row.metrics) }
     for (const [name, value] of Object.entries(values)) {
       const key = Object.hasOwn(mapping, name) ? mapping[name] : name
       if (typeof key !== 'string' || !key || key.length > 160 || dangerous.test(key) || sensitive.test(key))
+        continue
+      if (
+        isRecord(row.values) &&
+        !Object.hasOwn(row.values, name) &&
+        ['stale', 'versions', 'dataset', 'split', 'evaluation'].includes(name)
+      )
         continue
       if (/^(step|global_step|_step|epoch)$/i.test(key)) {
         const num = observation(value)
