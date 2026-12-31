@@ -25,6 +25,7 @@ import {
   files,
   trials,
   observationEvidence,
+  projectBrief,
   evidenceCheckpoint,
 } from '../../core/analytics.mjs'
 import { Roots } from './Scan.jsx'
@@ -354,6 +355,7 @@ export function Journal() {
           p.notes.some((t) => t.kind === 'question' && t.id === n.subject)),
     )
     .toReversed()
+  const brief = projectBrief(p)
   return (
     <>
       <Title
@@ -412,9 +414,7 @@ export function Journal() {
                   <Btn
                     icon={Pencil}
                     className="small"
-                    onClick={() =>
-                      show({ type: 'note', prior: n, featured: p.featured === n.id || n.text === p.brief })
-                    }
+                    onClick={() => show({ type: 'note', prior: n, featured: brief === n })}
                   >
                     Revise
                   </Btn>

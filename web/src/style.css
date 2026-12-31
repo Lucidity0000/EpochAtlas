@@ -97,6 +97,7 @@ strong {
   color: var(--ink);
 }
 h1 {
+  overflow-wrap: anywhere;
   font-size: clamp(24px, 2vw, 30px);
   font-weight: 690;
   letter-spacing: -0.9px;
@@ -499,6 +500,9 @@ header .sep {
 }
 header b {
   font-weight: 550;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .crumb {
   font-weight: 470;
@@ -597,6 +601,7 @@ header b {
 }
 .kpi {
   padding: 18px 20px;
+  overflow-wrap: anywhere;
   text-align: left;
   display: flex;
   flex-direction: column;
@@ -934,6 +939,7 @@ dialog::backdrop {
   backdrop-filter: blur(2px);
 }
 .modalHead {
+  overflow-wrap: anywhere;
   position: sticky;
   top: 0;
   padding: 15px 22px;
@@ -946,7 +952,8 @@ dialog::backdrop {
 }
 .toast {
   inset: auto 22px 22px auto;
-  max-width: 520px;
+  max-width: min(520px, 100vw - 44px);
+  overflow-wrap: anywhere;
   padding: 13px 20px;
   background: #17253c;
   color: white;

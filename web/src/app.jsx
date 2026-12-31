@@ -56,6 +56,7 @@ import {
 } from './ui.jsx'
 import {
   resultCheckpoint,
+  projectBrief,
   metric,
   rank,
   format,
@@ -145,7 +146,7 @@ function App({ prefs, location }) {
   const timeout = useRef(),
     recent = useRef(new Map(Object.entries(prefs.recent || {}))),
     lastRevision = useRef(),
-    sequence = useRef(0),
+    refreshing = useRef(),
     currentRef = useRef(current)
   function message(text) {
     toast(text)
@@ -153,27 +154,43 @@ function App({ prefs, location }) {
     timeout.current = setTimeout(() => toast(''), 4500)
   }
   const call = (action, args) => api(current, action, args)
-  async function refresh() {
-    if (currentRef.current !== current) return
-    const request = ++sequence.current,
-      items = await call('list', { volumes: true })
-    if (currentRef.current !== current || request !== sequence.current) return
+  async function loadProject(request) {
+    const items = await call('list', { volumes: true })
+    if (currentRef.current !== current || request !== refreshing.current) return
     all(items)
     const revision = items.find((t) => t.id === current)?.revision
     if (revision && lastRevision.current === current + '@' + revision) return
     const data = await call('get')
-    if (currentRef.current !== current || request !== sequence.current) return
-    lastRevision.current = current + '@' + revision
-    const discovered = new Set(data.runs.flatMap((r) => r.points.flatMap((pt) => Object.keys(pt.values))))
+    if (currentRef.current !== current || request !== refreshing.current) return
+    const discovered = new Set()
+    for (const run of data.runs)
+      for (const point of run.points) for (const key of Object.keys(point.values)) discovered.add(key)
     for (const key of discovered)
       if (!data.metrics.some((m) => m.key === key))
         data.metrics.push({ ...metric(data, key), name: label(key), source: 'observed' })
+    lastRevision.current = current + '@' + revision
     update(data)
+  }
+  async function refresh() {
+    if (currentRef.current !== current) return
+    const request = Symbol()
+    refreshing.current = request
+    try {
+      await loadProject(request)
+    } finally {
+      if (refreshing.current === request) refreshing.current = null
+    }
   }
   async function act(action, args, text) {
     const result = await call(action, args)
-    await refresh()
-    if (text) message(text)
+    // A committed action must not look like a failed save if the following
+    // read fails. Let the regular poll retry the read, never the write.
+    try {
+      await refresh()
+      if (text) message(text)
+    } catch {
+      message('Action completed. Retrying the catalog refresh…')
+    }
     return result
   }
   const go = (v, arg) => {
@@ -192,11 +209,13 @@ function App({ prefs, location }) {
   useEffect(() => {
     refresh().catch(async (e) => {
       const list = await call('list')
+      if (currentRef.current !== current) return
       if (list.length && !list.some((t) => t.id === current)) select(list[0].id)
       else message(e.message)
     })
     let interval = setInterval(() => {
-      if (!document.hidden) refresh().catch((e) => message(e.message))
+      // Don't supersede a large project load on every polling tick.
+      if (!document.hidden && !refreshing.current) refresh().catch((e) => message(e.message))
     }, 4000)
     return () => clearInterval(interval)
   }, [current])
@@ -208,6 +227,7 @@ function App({ prefs, location }) {
     const key = (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
         e.preventDefault()
+        if (document.querySelector('dialog[open]')) return
         show({ type: 'search' })
       }
     }
@@ -259,7 +279,7 @@ function App({ prefs, location }) {
   }
   const counts = {
     Runs: p.runs.length,
-    Queue: p.jobs.filter((j) => ['running', 'queued'].includes(j.status)).length,
+    Queue: p.jobs.filter((j) => ['queued', 'starting', 'running'].includes(j.status)).length,
   }
   return (
     <AppContext.Provider value={ctx}>
@@ -288,6 +308,7 @@ function App({ prefs, location }) {
                     key={name}
                     title={name}
                     onClick={() => go(name)}
+                    aria-current={view === name || (view === 'Run' && name === 'Runs') ? 'page' : undefined}
                     className={view === name || (view === 'Run' && name === 'Runs') ? 'active' : ''}
                   >
                     <Icon size={18} />
@@ -541,7 +562,7 @@ function Overview() {
   const gpu = p.runs.map((r) => r.gpuHours).filter(finite),
     fail = p.runs.filter((r) => r.status === 'failed').length,
     complete = p.runs.filter((r) => r.status === 'completed').length
-  const brief = p.notes.find((n) => n.id === p.featured) || p.notes.find((n) => n.text === p.brief)
+  const brief = projectBrief(p)
   const locations = [...new Set(p.runs.map((r) => r.location).filter(Boolean))]
   const [plan, setPlan] = useState()
   useEffect(() => {
@@ -565,7 +586,8 @@ function Overview() {
             {p.name}
             <button
               className={'star ' + (p.starred ? 'on' : '')}
-              title="Star project"
+              title={p.starred ? 'Unstar project' : 'Star project'}
+              aria-pressed={!!p.starred}
               onClick={() => act('project.update', { starred: !p.starred })}
             >
               <Star size={19} fill={p.starred ? 'currentColor' : 'none'} />

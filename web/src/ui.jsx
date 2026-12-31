@@ -1,4 +1,4 @@
-import React, { useState, useContext, useEffect, useRef } from 'react'
+import React, { useState, useContext, useId, useLayoutEffect, useRef } from 'react'
 import { X, ChevronDown, FolderOpen, Check, Copy, LoaderCircle } from 'lucide-react'
 export const AppContext = React.createContext()
 export const useApp = () => useContext(AppContext)
@@ -148,7 +148,13 @@ export function Tabs({ values, value, set }) {
   return (
     <div className="tabs">
       {values.map((v) => (
-        <button key={v} className={v === value ? 'current' : ''} onClick={() => set(v)}>
+        <button
+          key={v}
+          type="button"
+          aria-pressed={v === value}
+          className={v === value ? 'current' : ''}
+          onClick={() => set(v)}
+        >
           {v}
         </button>
       ))}
@@ -156,16 +162,30 @@ export function Tabs({ values, value, set }) {
   )
 }
 export function Modal({ title, close, children, wide = false, className = '' }) {
-  const ref = useRef()
-  useEffect(() => {
-    let el = ref.current
+  const ref = useRef(),
+    titleId = useId()
+  // Close before React detaches the dialog so the browser can restore focus.
+  useLayoutEffect(() => {
+    const el = ref.current
     el.showModal()
+    el.querySelector('[data-autofocus]')?.focus()
     return () => el.close()
   }, [])
   return (
-    <dialog className={wide ? 'wide' : className} ref={ref} onCancel={close}>
+    <dialog
+      className={wide ? 'wide' : className}
+      ref={ref}
+      aria-labelledby={titleId}
+      onCancel={(e) => {
+        // Keep the native dialog in sync when the owner declines dismissal during a save.
+        e.preventDefault()
+        close()
+      }}
+    >
       <div className="row modalHead">
-        <h2 className="grow">{title}</h2>
+        <h2 className="grow" id={titleId}>
+          {title}
+        </h2>
         <IconBtn title="Close" icon={X} onClick={close} />
       </div>
       <div className="body stack">{children}</div>
@@ -195,7 +215,7 @@ export function PathField({
   file = false,
   placeholder = 'Absolute folder path',
 }) {
-  const { call } = useApp(),
+  const { call, location } = useApp(),
     [v, set] = useState(initial)
   return (
     <label>
@@ -208,30 +228,35 @@ export function PathField({
           required={required}
           placeholder={placeholder}
         />
-        <Btn
-          icon={FolderOpen}
-          onClick={async () => {
-            const pick = await call('pick', { file })
-            if (pick) set(pick)
-          }}
-        >
-          Browse
-        </Btn>
+        {location.picker && (
+          <Btn
+            icon={FolderOpen}
+            onClick={async () => {
+              const pick = await call('pick', { file })
+              if (pick) set(pick)
+            }}
+          >
+            Browse
+          </Btn>
+        )}
       </div>
     </label>
   )
 }
-export function Form({ fields, submit = 'Save', save, children, footer }) {
+export function Form({ fields, submit = 'Save', save, children, footer, ref }) {
   const [busy, set] = useState(false),
     [err, error] = useState('')
   return (
     <form
+      ref={ref}
+      aria-busy={busy}
       className="stack"
       onInput={(e) =>
         fields.find(([key]) => key === e.target.name)?.[6]?.(new FormData(e.currentTarget), e.currentTarget)
       }
       onSubmit={async (e) => {
         e.preventDefault()
+        if (busy) return
         const data = Object.fromEntries(new FormData(e.currentTarget))
         error('')
         set(true)
@@ -278,7 +303,7 @@ export function Form({ fields, submit = 'Save', save, children, footer }) {
               </>
             ) : (
               <input
-                autoFocus={!i}
+                data-autofocus={!i && t !== 'fixed' ? '' : undefined}
                 readOnly={t === 'fixed'}
                 name={k}
                 defaultValue={v}
@@ -315,10 +340,10 @@ export function download(name, data, type = 'text/plain') {
   setTimeout(() => URL.revokeObjectURL(url), 5000)
 }
 export const opts = (runs) => runs.map((r) => [r.id, r.id + ' · ' + (r.name || r.experiment)])
-export function CheckBox({ checked, change, children }) {
+export function CheckBox({ checked, change, children, ...props }) {
   return (
     <label className="check">
-      <input type="checkbox" checked={checked} onChange={change} />
+      <input type="checkbox" checked={checked} onChange={change} {...props} />
       {children}
     </label>
   )
