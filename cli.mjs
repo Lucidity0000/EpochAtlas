@@ -14,6 +14,7 @@ const help = [
   '  mlm context --project transformer --format markdown',
   '  mlm search "dropout" --project transformer',
   '  mlm compare R005 R006 --baseline R005 --format json',
+  '  mlm compare --checkpoints R006-E75,R006-E100 --baseline R006-E75',
   '  mlm plot --runs R005,R006 --metrics val_accuracy,val_loss --x epoch --format csv',
   '  mlm drive preview --run R006 --epochs 75,100 --include weights',
   '  mlm storage plan --free 100GB --protect published,active,starred',

@@ -10,6 +10,10 @@ Select runs, checkpoints or comparison results, then choose **Quick Plot**. Use 
 4. Set per-panel vertical bounds or change display units. Conversion is explicit. For example, choosing percent for a fraction multiplies the display by 100. The source values and catalog definitions stay unchanged.
 5. Hover over a point for its source value, or select a checkpoint marker for its files, evidence and actions. The source table also offers keyboard-accessible observation links and pagination. Offline checkpoints retain their recorded values.
 
+**Compare checkpoints** opens a comparison over the selected states. Change the baseline checkpoint or metric, add another state, inspect configuration and resource differences or export the comparison as CSV. Only measurements linked by ID or an unambiguous exact position are eligible. Repeated exact measurements use the metric's aggregation. With a single state, EpochAtlas offers the project's best baseline checkpoint or another state from the same run for comparison.
+
+**Backup preview** keeps the current Quick Plot open. Review the included checkpoints, switch between weights, full state and report modes, then close the preview to return to your selection. **Continue to Drive backups** carries the selection forward for a separate transfer review. Open the live version of a frozen figure to work with current files.
+
 Nonpositive values are omitted on logarithmic axes and reported in the panel. Missing observations retain gaps. Rolling means use the selected number of contiguous observations, restart after gaps and retain exact checkpoint values. Large line charts reduce rendered points while preserving local extrema, boundaries, gaps and checkpoint markers. The source table and CSV use the selected source records before display reduction.
 
 ## Repeat uncertainty

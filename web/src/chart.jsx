@@ -3,7 +3,7 @@ import { Report } from './Report.jsx'
 import { plotRows, downsample, bound, displayDefinition, conversions } from '../../core/plotData.mjs'
 import './chart.css'
 import { Advanced } from './Advanced.jsx'
-import { Maximize2, Download, Pin, CloudUpload, Save, Check, Copy } from 'lucide-react'
+import { Maximize2, Download, Pin, CloudUpload, Save, Copy, GitCompare } from 'lucide-react'
 import {
   useApp,
   Tabs,
@@ -19,7 +19,6 @@ import {
   download,
   label,
   RunLink,
-  Modal,
 } from './ui.jsx'
 import { rowsFor, metric, format, finite, best, latest, csv } from '../../core/analytics.mjs'
 export const colors = ['#8562db', '#159d92', '#3374f4', '#ee8a3b', '#d3497c', '#307fac']
@@ -547,7 +546,7 @@ export function OverviewPlot() {
         rows={rowsFor(p, q)}
         query={q}
         compact
-        onPoint={(d) => (d.checkpoint ? openCP(d.run, d.checkpoint) : plot(q))}
+        onPoint={(d) => (d.checkpoint ? openCP(d.run, d.checkpoint, d.metric) : plot(q))}
       />
     </Card>
   )
@@ -912,7 +911,7 @@ export function QuickPlot() {
           data: { recorded: q.created, observation: d, definition: fields.find((f) => f.key === d.metric) },
         })
       : d.checkpoint
-        ? openCP(d.run, d.checkpoint)
+        ? openCP(d.run, d.checkpoint, d.metric)
         : form(
             'Annotate observation',
             [['text', 'Note', 'text']],
@@ -946,9 +945,28 @@ export function QuickPlot() {
               Pin
             </Btn>
             <Btn
+              icon={GitCompare}
+              disabled={
+                !!q.frozen ||
+                (backupTargets ? !backupTargets.length : !runs.some((r) => r.checkpoints.length))
+              }
+              onClick={() =>
+                show({
+                  type: 'compareCheckpoints',
+                  checkpoints: backupTargets,
+                  metric: q.metrics[0],
+                  runs: q.runs,
+                })
+              }
+            >
+              Compare checkpoints
+            </Btn>
+            <Btn
               tone="primary"
               icon={CloudUpload}
-              disabled={!q.runs.length || !rows.length || (withinRange && !backupTargets.length)}
+              disabled={
+                !q.runs.length || !rows.length || (withinRange && !backupTargets.length) || !!q.frozen
+              }
               onClick={() => backup(backupTargets, q.runs)}
             >
               Backup preview

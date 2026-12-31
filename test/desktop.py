@@ -63,6 +63,27 @@ def check(page, tmp):
     wait("Plot saved")
     button("Backup preview")
     wait("4.8 GB")
+    page.get_by_label("Archive content").select_option("full")
+    wait("19.2 GB")
+    assert page.get_by_role("button",name="Start backup").count()==0
+    button("Close preview")
+    wait("Source data · 6")
+    button("Compare checkpoints")
+    comparison=page.get_by_role("dialog")
+    comparison.get_by_text("-0.3 percentage points",exact=True).wait_for()
+    comparison.get_by_label("Checkpoint comparison metric").select_option("val_macro_f1")
+    comparison.get_by_text("+0.4 percentage points",exact=True).wait_for()
+    comparison.get_by_label("Baseline checkpoint").select_option("R006-E100")
+    comparison.get_by_text("-0.4 percentage points",exact=True).wait_for()
+    with page.expect_download() as captured:
+        comparison.get_by_role("button",name="CSV",exact=True).click()
+    path=tmp/"comparison.csv"
+    captured.value.save_as(path)
+    records=list(csv.DictReader(path.open()))
+    assert {row["checkpoint"] for row in records}=={"R006-E75","R006-E100"}
+    assert {row["metric"] for row in records}=={"val_macro_f1"}
+    page.keyboard.press("Escape")
+    wait("Source data · 6")
     nav("Settings")
     page.locator("label").filter(has_text="Preferred metric").locator("select").select_option("val_macro_f1")
     page.wait_for_timeout(300)

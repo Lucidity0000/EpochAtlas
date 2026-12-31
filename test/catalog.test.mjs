@@ -8,6 +8,7 @@ import {
   best,
   calculate,
   compare,
+  compareCheckpoints,
   exact,
   latest,
   metric,
@@ -71,6 +72,50 @@ test('A04 · comparison, zero baseline, unknowns and incompatible evaluation pro
   assert.equal(check().comparable, false)
   for (const pt of p.runs[1].points) pt.values.val_accuracy = 0
   assert.equal(check().relative, null)
+})
+test('MET-03 · compare the selected checkpoints, including two states of one run', async (t) => {
+  const { ctx } = fixture(t),
+    checkpoints = ['R006-E75', 'R006-E100']
+  const rows = await ctx.dispatch('compare', { checkpoints })
+  assert.equal(rows[0].value, 94.8)
+  assert.equal(rows[1].value, 94.5)
+  assert.equal(rows[1].change, '-0.3 percentage points')
+  assert.equal(rows[1].checkpoint, 'R006-E100')
+  assert.equal(rows[1].run, 'R006')
+  const switched = await ctx.dispatch('compare', {
+    checkpoints,
+    baseline: 'R006-E100',
+    metric: 'val_macro_f1',
+  })
+  assert.equal(switched[0].delta, -0.4)
+  assert.equal(switched[0].unit, '%')
+  await assert.rejects(ctx.dispatch('compare', { checkpoints, runs: ['R006'] }), /either run IDs/)
+  await assert.rejects(ctx.dispatch('compare', { checkpoints, baseline: 'R006' }), /Unknown checkpoint/)
+})
+test('MET-02, MET-03 · disambiguate exact points and preserve missing, stale and non-finite states', () => {
+  const p = example(),
+    r = p.runs[2],
+    cp = r.checkpoints[2]
+  r.checkpoints.push({ ...cp, id: 'other' })
+  const compare = (id) => compareCheckpoints(p, [id], 'R006-E75')[0]
+  r.points.push({ step: cp.step, epoch: 75, values: { val_accuracy: 100 } })
+  assert.equal(compare('other').state, 'missing')
+  r.points.push({ checkpoint: 'other', values: { val_accuracy: 11 }, stale: true })
+  assert.equal(compare('other').state, 'stale')
+  r.points.push({ checkpoint: 'other', values: { val_accuracy: 'NaN' } })
+  assert.equal(compare('other').state, 'non-finite')
+  const obs = (value) => ({ checkpoint: 'other', values: { val_accuracy: value } })
+  r.points.push(obs(90), obs(96))
+  p.metrics[0].aggregation = 'mean'
+  const result = compare('other')
+  assert.equal(result.value, 93)
+  assert.equal(result.observations, 2)
+  assert.equal(result.comparable, true)
+  r.points.push({ ...obs(80), split: 'test' })
+  assert.equal(compare('other').comparable, false)
+  assert.ok(compare('other').warnings.includes('observation split mismatch'))
+  p.runs[0].checkpoints.push({ ...cp, id: 'other' })
+  assert.throws(() => compare('other'), /Ambiguous/)
 })
 test('A05, A10 · offline chart selection uses exact checkpoint IDs, immutable figures and safe CSV', async (t) => {
   const { ctx } = fixture(t),

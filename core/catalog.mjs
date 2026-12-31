@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
 import { example, project, now, id } from './example.mjs'
-import { best, compare, metric, rank, rowsFor, score, canonical, files, totals } from './analytics.mjs'
+import { best, compare, compareCheckpoints, metric, rank, canonical, files, totals } from './analytics.mjs'
 
 const defaults = { read: true, annotate: false, launch: false, transfer: false, share: false, remove: false }
 const readable = [
@@ -388,6 +388,10 @@ export function open(home = defaultHome(), desktop) {
     }
     if (action === 'compare') {
       const p = read()
+      if (a.checkpoints) {
+        if (a.runs?.length) throw Error('Choose either run IDs or checkpoint IDs for a comparison')
+        return compareCheckpoints(p, a.checkpoints, a.baseline, a.metric, a.window)
+      }
       return compare(p, a.runs || p.runs.map((r) => r.id), a.baseline, a.metric, a.window)
     }
     if (action === 'context' || action === 'search') {

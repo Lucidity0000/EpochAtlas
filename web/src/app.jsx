@@ -76,8 +76,9 @@ import { Agents, Queue, ActivityView } from './Automation.jsx'
 import { Lineage } from './Lineage.jsx'
 import { Scan } from './Scan.jsx'
 import { SearchView } from './Search.jsx'
+import { CheckpointComparison } from './Comparison.jsx'
 import { ManagerImport } from './ManagerImport.jsx'
-import { Backups, Storage } from './Backups.jsx'
+import { Backups, Storage, ArchiveEstimate } from './Backups.jsx'
 import './style.css'
 const nav = [
   ['Workspace', ['Overview', LayoutDashboard], ['Research journal', NotebookText]],
@@ -230,9 +231,12 @@ function App({ prefs, location }) {
   const close = () => show(null)
   const form = (title, fields, save, submit, children) =>
     show({ type: 'form', title, fields, save, submit, children })
-  const openCP = (run, id) => show({ type: 'checkpoint', run, id })
+  const openCP = (run, id, metric) => show({ type: 'checkpoint', run, id, metric })
   const plot = (q = {}) => go('Quick Plot', { ...basePlot(p), ...q })
-  const backup = (checkpoints, runs) => go('Drive backups', { checkpoints, runs })
+  const backup = (checkpoints, runs) =>
+    view === 'Quick Plot' || ['checkpoint', 'compareCheckpoints'].includes(modal?.type)
+      ? show({ type: 'archiveEstimate', checkpoints, runs })
+      : go('Drive backups', { checkpoints, runs })
   const ctx = {
     p,
     location,
@@ -379,6 +383,8 @@ function App({ prefs, location }) {
       {modal?.type === 'managerImport' && <ManagerImport />}
       {modal?.type === 'note' && <NoteForm />}
       {modal?.type === 'checkpoint' && <CheckpointView />}
+      {modal?.type === 'compareCheckpoints' && <CheckpointComparison />}
+      {modal?.type === 'archiveEstimate' && <ArchiveEstimate />}
       {modal?.type === 'newrun' && <RunForm />}
       {modal?.type === 'scan' && <Scan />}
       {modal?.type === 'activity' && <ActivityView />}
