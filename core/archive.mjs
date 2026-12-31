@@ -2,10 +2,12 @@
 // No training data is deserialized and no command from metadata is executed.
 import { promises as io, constants as fs } from 'node:fs'
 import path from 'node:path'
+import { observationMismatches } from './analytics.mjs'
+import { validMetricKey, validMetricValue } from './measurements.mjs'
 import { budgetCommand } from './archive-budget.mjs'
 import { syncCommand, syncNow } from './archive-sync.mjs'
 import { cancelSignIn } from './drive-auth.mjs'
-import { recover, resolve } from './portable.mjs'
+import { recover, resolve, refreshPortableCheckpoint } from './portable.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   connect,
@@ -73,7 +75,8 @@ function sanitize(value, parent = '') {
           !blockedKey.test(k) ||
           (parent === 'metrics' && k === 'key') ||
           (parent === 'notes' && k === 'author') ||
-          (parent === 'values' && (value[k] === null || typeof value[k] === 'number')),
+          (parent === 'values' && validMetricValue(value[k])) ||
+          (['metricVersions', 'versions'].includes(parent) && Number.isSafeInteger(value[k])),
       )
       .map(([k, v]) => [k, sanitize(v, k)]),
   )
@@ -114,6 +117,11 @@ function portableRun(r, metadata) {
     'id name experiment brief status parent relation seed duration gpuHours vram revision created ended',
   )
   if (Array.isArray(r.dependencies)) row.dependencies = r.dependencies.filter((v) => typeof v === 'string')
+  // Version the evidence on the run to avoid writing an empty list on every
+  // point. Older exports omitted mismatches, so absence was inconclusive.
+  row.observationProtocol = 1
+  if (r.metricVersions) row.metricVersions = portableVersions(r.metricVersions)
+  if (r.mixedMetrics) row.mixedMetrics = r.mixedMetrics.filter(validMetricKey)
   for (const key of [
     'dataset',
     'split',
@@ -138,6 +146,12 @@ function portableRun(r, metadata) {
     row.tags = Array.isArray(r.tags) ? r.tags.filter((s) => typeof s === 'string') : []
   }
   return row
+}
+
+function portableVersions(versions) {
+  return Object.fromEntries(
+    Object.entries(versions).filter(([k, v]) => validMetricKey(k) && Number.isSafeInteger(v) && v > 0),
+  )
 }
 
 // References only. In particular log excerpts and configuration values may contain private inputs.
@@ -180,22 +194,25 @@ function makeReport(p, runs, cps, mode, filter) {
       checkpoints: r.checkpoints
         .filter((c) => allowed.has(c.id))
         .map((c) => ({
-          ...pick(c, 'id epoch step brief complete resumable inference dependencies'),
+          ...pick(c, 'id epoch step brief dependencies'),
+          ...pick(c.declared || c, 'complete resumable inference'),
           ...(metadata ? { files: c.files.map((f) => pick(f, 'id role size name sha256')) } : {}),
         })),
       points: r.points.flatMap((q) => {
         const c = matchedCheckpoint(r, q)
         if (filter && !allowed.has(c?.id)) return []
+        // Only the names of mismatched fields leave the machine. Actual
+        // observation labels can contain private paths or evaluation inputs.
+        const mismatches = observationMismatches(r, q)
         return [
           {
             ...pick(q, 'id epoch step time'),
+            ...(Number.isFinite(q.elapsed) ? { elapsed: q.elapsed } : {}),
+            ...(q.stale ? { stale: true } : {}),
+            ...(q.versions ? { versions: portableVersions(q.versions) } : {}),
+            ...(mismatches.length ? { protocolMismatches: mismatches } : {}),
             checkpoint: metadata ? q.checkpoint : c?.id,
-            values: Object.fromEntries(
-              Object.entries(q.values || {}).filter(
-                ([, v]) =>
-                  v === null || typeof v === 'number' || ['NaN', 'Infinity', '-Infinity'].includes(v),
-              ),
-            ),
+            values: Object.fromEntries(Object.entries(q.values || {}).filter(([, v]) => validMetricValue(v))),
           },
         ]
       }),
@@ -336,7 +353,7 @@ async function preview(ctx, a) {
   const warnings = []
   const capabilities = ['History and plotted observations']
   const included = new Set()
-  const visited = new Set()
+  const expanded = new Set()
   const dependencies = []
   const add = (run, cp, f) => {
     if (included.has(f.id)) return
@@ -353,8 +370,6 @@ async function preview(ctx, a) {
     if (!existing && active(run)) missing.push('Active run ' + run.id + ' may still be writing')
   }
   const addGroup = (r, c, dependency = false) => {
-    if (visited.has(c.id)) return
-    visited.add(c.id)
     const selected = (role) =>
       dependency || mode === 'weights'
         ? weightsRole(role)
@@ -367,6 +382,12 @@ async function preview(ctx, a) {
       missing.push(c.id + ' · no weights recorded')
     for (const f of [...c.files, ...r.files.filter((f) => ['tokenizer', 'config'].includes(f.role))])
       if (selected(f.role)) add(r, c, f)
+    if (!dependency && mode === 'full' && c.resumable === true && !c.files.some((f) => f.role === 'state'))
+      missing.push(c.id + ' · training state required for continuation')
+    // A selected checkpoint may also be a dependency. Collect both sets of
+    // roles, but expand its outgoing dependencies only once.
+    if (expanded.has(c.id)) return
+    expanded.add(c.id)
     for (const d of unique([...(r.dependencies || []), ...(c.dependencies || [])])) {
       dependencies.push({ checkpoint: c.id, requires: d })
       const dep = allCheckpoints(p).find((x) => x.cp.id === d)
@@ -896,6 +917,8 @@ async function runRestore(ctx, t, store) {
         delete f.eviction
       }
     }
+    const affected = new Set(restored.map((f) => f.checkpoint))
+    for (const { cp } of allCheckpoints(p)) if (affected.has(cp.id)) refreshPortableCheckpoint(cp)
   })
 }
 
@@ -2067,17 +2090,7 @@ async function mapLocalRoot(ctx, a, apply) {
         )
         switchLocation(file, copies[i])
       }
-      if (
-        cp.declared &&
-        cp.files.length &&
-        cp.files.every((f) => isFileLocal(f)) &&
-        cp.files.some((f) => f.role === 'weights')
-      ) {
-        cp.complete = cp.declared.complete
-        cp.inference = cp.complete && cp.declared.inference
-        cp.resumable = cp.complete && cp.declared.resumable && cp.files.some((f) => f.role === 'state')
-        cp.missing = []
-      }
+      refreshPortableCheckpoint(cp)
     }
     ;(q.rootMappings ||= []).push({ id: id(), run: r.id, root, count: copies.length, created: now() })
   })

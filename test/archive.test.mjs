@@ -109,6 +109,41 @@ test('A07: dependent adapters, protected records and unavailable archives stay o
   assert.equal(plan.shortfall, 100e9)
   assert.ok(plan.items[0].losses.some((l) => l.includes('A, B')))
 })
+test('A dependency contributes weights alongside explicitly selected roles in either traversal order', async (t) => {
+  const { p, call, files } = await fixture(t)
+  const checkpoints = p.runs[0].checkpoints
+  checkpoints[1].dependencies = ['C1']
+  checkpoints[1].files = files.map((f) => ({ ...f, id: 'child-' + f.id }))
+  for (let i = 0; i < 2; i++) {
+    const custom = await call('drive.preview', { include: 'custom', roles: ['state'] })
+    assert.deepEqual(custom.files.map((f) => f.id).sort(), [
+      '01.bin',
+      '02.bin',
+      'child-optimizer.bin',
+      'optimizer.bin',
+    ])
+    const child = await call('drive.preview', { include: 'full', checkpoints: ['C2'] })
+    assert.deepEqual(
+      child.files.filter((f) => f.role === 'state').map((f) => f.checkpoint),
+      ['C2'],
+    )
+    checkpoints.reverse()
+  }
+})
+test('Full backup refuses a claimed resumable checkpoint whose state is absent', async (t) => {
+  const { p, call } = await fixture(t)
+  const cp = p.runs[0].checkpoints[0]
+  cp.resumable = true
+  cp.files = cp.files.filter((f) => f.role !== 'state')
+  const req = { include: 'full', checkpoints: [cp.id] }
+  const preview = await call('drive.preview', req)
+  assert.match(preview.missing.join(), /training state/)
+  assert.ok(!preview.capabilities.includes('Continuation prerequisites'))
+  await assert.rejects(call('drive.backup', { ...req, confirm: true, fingerprint: preview.fingerprint }))
+  assert.equal(p.transfers.length, 0)
+  assert.deepEqual((await call('drive.preview', { ...req, include: 'weights' })).missing, [])
+})
+
 test('A09: pause and retry after corruption of an already uploaded shard, verify then restore cleanly', async (t) => {
   const { p, call, backup, wait, home, destination, files } = await fixture(t, PART + 3)
   const req = { checkpoints: ['C1'], include: 'full' }
@@ -225,6 +260,33 @@ test('Report selection redacts secrets, backup requires a fresh preview, no writ
     /Preview changed/,
   )
   assert.deepEqual(await readdir(destination), [])
+})
+test('A partial receipt leaves missing state blocked until the full archive arrives', async (t) => {
+  const { p, ctx, backup } = await fixture(t)
+  Object.assign(p.runs[0].checkpoints[0], { resumable: true, inference: true })
+  const second = project('Recovered')
+  second.drive = p.drive
+  const other = { ...ctx, read: () => structuredClone(second), edit: (fn) => fn(second) }
+  const importReceipt = async (include) => {
+    const transfer = await backup({ include })
+    assert.equal(transfer.status, 'completed', transfer.error)
+    const manifest = p.archives.find((a) => a.id === transfer.archive)
+    const { fingerprint } = await handle(other, 'drive.recover.preview', { manifest })
+    await handle(other, 'drive.recover', { manifest, fingerprint, confirm: true })
+    return second.runs[0].checkpoints[0]
+  }
+  const initial = await importReceipt('metadata')
+  assert.equal(initial.missing.length, 3)
+  const partial = await importReceipt('weights')
+  assert.deepEqual(partial.missing, ['optimizer.bin'])
+  assert.equal(partial.complete, false)
+  assert.equal(partial.resumable, false)
+  const full = await importReceipt('full')
+  assert.deepEqual(full.missing, [])
+  assert.equal(full.complete, true)
+  assert.equal(full.resumable, true)
+  assert.equal(full.inference, true)
+  assert.ok(full.files.every((f) => f.status === 'drive'))
 })
 test('C02: portable catalog reads manifests only, resolves concurrent revisions and fetches weights on demand', async (t) => {
   const { p, ctx, home, backup } = await fixture(t)

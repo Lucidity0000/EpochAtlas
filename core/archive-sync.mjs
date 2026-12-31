@@ -103,35 +103,6 @@ async function readRevision(store, ref, origin) {
   )
   return revision
 }
-const pointKey = (q) => q.id || fingerprint([q.step, q.epoch, q.time, q.checkpoint, q.values])
-function mergeObservations(local, incoming) {
-  const before = new Map()
-  // Multiplicity matters. Independent evaluations may have identical values.
-  for (const q of local.points) {
-    const k = pointKey(q)
-    before.set(k, (before.get(k) || 0) + 1)
-  }
-  for (const q of incoming.points) {
-    const key = pointKey(q)
-    if (before.get(key) > 0) {
-      before.set(key, before.get(key) - 1)
-      continue
-    }
-    local.points.push({
-      id: validID(q.id) ? q.id : undefined,
-      step: q.step,
-      epoch: q.epoch,
-      time: q.time,
-      checkpoint: q.checkpoint,
-      values: Object.fromEntries(
-        Object.entries(q.values || {}).filter(
-          ([k, v]) =>
-            validID(k) && (v === null || Number.isFinite(v) || ['NaN', 'Infinity', '-Infinity'].includes(v)),
-        ),
-      ),
-    })
-  }
-}
 function applyRevision(p, revision, archives) {
   const { report } = revision
   if (p.portable?.revisions.includes(revision.id)) return
@@ -157,7 +128,6 @@ function applyRevision(p, revision, archives) {
   for (const r of report.runs) {
     const local = p.runs.find((x) => x.id === r.id)
     if (!local) continue
-    mergeObservations(local, r)
     if (typeof r.brief === 'string' && revision.briefs?.[r.id] === fingerprint(local.brief ?? null))
       local.brief = r.brief
     if (revision.briefs?.[r.id] === fingerprint(r.brief ?? null)) r.brief = local.brief
