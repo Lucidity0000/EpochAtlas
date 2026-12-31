@@ -86,6 +86,94 @@ test('Manual quarantine protects a checkpoint newly used by a running project', 
   assert.ok(firstFiles.every((f) => existsSync(f.path)))
 })
 
+test('Cleanup protects a parent needed by a later checkpoint in the same run', async (t) => {
+  const { source, record, backup } = await fixture(t)
+  await source('run.register', { run: 'R2' })
+  const parent = await record('R2', 'Parent', 1)
+  await record('R2', 'Child', 2, ['Parent'])
+  await source('run.finalize', { run: 'R2' })
+  await backup(['Parent'])
+  const selection = { checkpoints: ['Parent'] }
+  const plan = await source('storage.plan', selection)
+  assert.equal(plan.items[0].eligible, false)
+  assert.deepEqual(plan.items[0].consumers, ['R2'])
+  assert.equal(plan.reclaimable, 0)
+  await assert.rejects(
+    source('storage.offload', { ...selection, fingerprint: plan.fingerprint, confirm: true }),
+    /Protected/,
+  )
+  assert.ok(parent.every((f) => existsSync(f.path)))
+})
+
+test('Automatic backups cannot reintroduce excluded checkpoints through dependencies', async (t) => {
+  const { source, record, temp } = await fixture(t)
+  const run = 'PrivateTraining'
+  const checkpoint = 'PrivateBase'
+  const path = join(temp, 'base.bin')
+  writeFileSync(path, 'base')
+  await source('run.register', { run })
+  await source('run.checkpoint', { run, path, checkpoint, epoch: 1 })
+  await source('run.finalize', { run })
+  await source('run.register', { run: 'Adapter', dependencies: [checkpoint] })
+  await record('Adapter', 'Child', 2)
+  await source('run.finalize', { run: 'Adapter' })
+  for (const settings of [
+    { include: 'full', select: 'latest', exclusions: [run] },
+    { include: 'weights', select: 'latest', exclusions: [checkpoint] },
+    { include: 'metadata', exclusions: [checkpoint] },
+  ]) {
+    const plan = await source('drive.policy.preview', { settings })
+    assert.match(plan.missing.join(), /exclu/i)
+    await assert.rejects(
+      source('drive.policy.enable', { settings, ruleFingerprint: plan.ruleFingerprint, confirm: true }),
+      /exclu/i,
+    )
+  }
+  assert.equal((await source('get')).backupRule, undefined)
+})
+
+test('Undo after a branch points back to the original file identities and keeps the branch copy', async (t) => {
+  const { source, backup, temp } = await fixture(t)
+  await backup(['C1'])
+  const files = async () => (await source('get')).runs[0].checkpoints[0].files
+  const originals = await files()
+  const selection = { checkpoints: ['C1'] }
+  const { fingerprint } = await source('storage.plan', selection)
+  const op = await source('storage.offload', { ...selection, fingerprint, confirm: true })
+  const branch = await source('drive.branch', {
+    checkpoint: 'C1',
+    destination: join(temp, 'branch'),
+    confirm: true,
+  })
+  assert.notEqual((await files())[0].identity, originals[0].identity)
+  assert.equal((await source('storage.plan', selection)).items[0].eligible, false)
+  await source('storage.undo', { id: op.id, confirm: true })
+  const restored = await files()
+  for (const [i, f] of restored.entries()) {
+    assert.equal(f.path, originals[i].path)
+    assert.equal(f.identity, originals[i].identity)
+    assert.equal(f.restoredBy, undefined)
+  }
+  assert.ok(branch.files.every((f) => existsSync(f.path)))
+  await source('storage.migrate.preview', { ...selection, destination: join(temp, 'moved') })
+})
+
+test('Branch uses a matching backup on the connected drive after switching destinations', async (t) => {
+  const { source, backup, temp } = await fixture(t)
+  await backup(['C1'])
+  const destination = join(temp, 'other-archive')
+  mkdirSync(destination)
+  await source('drive.connect', { destination })
+  const connected = await backup(['C1'])
+  const branch = await source('drive.branch', {
+    checkpoint: 'C1',
+    destination: join(temp, 'branch'),
+    confirm: true,
+  })
+  assert.ok(existsSync(branch.path))
+  assert.equal((await source('get')).transfers.at(-1).archive, connected.id)
+})
+
 test('Quarantine rechecks other projects before each move and can undo partial progress', async (t) => {
   const { source, sourceCtx, secondCtx, firstFiles, backup } = await fixture(t)
   await backup(['C1'])

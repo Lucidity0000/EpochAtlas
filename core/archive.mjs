@@ -1209,14 +1209,14 @@ function storagePlan(ctx, p, a) {
       p.runs
         .filter(
           (r) =>
-            r.id !== run.id &&
-            (r.dependencies?.includes(cp.id) ||
-              r.parentCheckpoint === cp.id ||
-              (r.parent === run.id && !r.parentCheckpoint && !['recipe', 'code'].includes(r.relation)) ||
-              r.checkpoints.some((c) => c.dependencies?.includes(cp.id)) ||
-              [...r.files, ...r.checkpoints.flatMap((c) => c.files)].some(
-                (f) => f.identity && local.some((x) => x.identity === f.identity),
-              )),
+            r.checkpoints.some((c) => c.dependencies?.includes(cp.id)) ||
+            (r.id !== run.id &&
+              (r.dependencies?.includes(cp.id) ||
+                r.parentCheckpoint === cp.id ||
+                (r.parent === run.id && !r.parentCheckpoint && !['recipe', 'code'].includes(r.relation)) ||
+                [...r.files, ...r.checkpoints.flatMap((c) => c.files)].some(
+                  (f) => f.identity && local.some((x) => x.identity === f.identity),
+                ))),
         )
         .map((r) => r.id),
     )
@@ -1241,6 +1241,7 @@ function storagePlan(ctx, p, a) {
     if (!cp.complete || cp.missing?.length || cp.missingDependencies?.length)
       reasons.push('Incomplete checkpoint')
     if (!local.length || local.length !== cp.files.length) reasons.push('Local group unavailable')
+    if (local.some((f) => f.quarantine)) reasons.push('An earlier copy is still in quarantine')
     if (local.some((f) => !f.identity || f.mtime == null || f.demo))
       reasons.push('Unconfirmed physical identity')
     if (local.some((f) => f.links > 1 || f.aliases?.length || known.get(f.identity)?.length > 1))
@@ -1372,7 +1373,7 @@ async function offload(ctx, a, checkRule) {
     for (const f of files) {
       const dir = await io.mkdtemp(path.join(path.dirname(f.path), '.mlm-quarantine-'))
       const quarantine = path.join(dir, path.basename(f.path))
-      const entry = { id: f.id, path: f.path, quarantine, sha256: f.sha256, size: f.size, status: 'moving' }
+      const entry = { ...pick(f, 'id path sha256 size restoredBy'), quarantine, status: 'moving' }
       op.files.push(entry)
       record('in progress')
       // Serialize the last cross-project check and rename with catalog writers.
@@ -1429,7 +1430,9 @@ async function undo(ctx, a) {
     'This operation requires verified archive restore or is still active',
   )
   for (const file of op.files.filter((f) => ['quarantined', 'moving'].includes(f.status))) {
-    check((await hashSource({ ...file, path: file.quarantine })) === file.sha256, 'Quarantined file changed')
+    // A branch or map may have attached another verified copy since the move.
+    // Recover the original identity along with the path when switching back.
+    const original = await locationForCopy(file, file.quarantine)
     // Native exclusive hard link avoids replacing a file from a subsequent run.
     await io.link(file.quarantine, file.path)
     await io.unlink(file.quarantine)
@@ -1437,8 +1440,11 @@ async function undo(ctx, a) {
     file.status = 'restored'
     ctx.edit((p) => {
       const f = allFiles(p).find((z) => z.id === file.id)
-      if (f) {
-        Object.assign(f, { path: file.path, status: 'local' })
+      if (f && f.quarantine === file.quarantine && f.sha256 === file.sha256) {
+        if (f.identity !== original.identity || f.path !== file.path)
+          Object.assign(f, original, { path: file.path, restoredBy: file.restoredBy })
+        f.status = 'local'
+        delete f.changedNs // Linking and unlinking changed the inode's ctime.
         delete f.quarantine
       }
       Object.assign(
@@ -1464,10 +1470,11 @@ async function branch(ctx, a) {
   const required = cp.files.filter((f) => a.requireState || f.role !== 'state')
   const archive = p.archives.find(
     (z) =>
+      sameDrive(z.drive, p.drive) &&
       (z.verified || z.catalogOnly) &&
       required.every((f) => z.files.some((x) => x.id === f.id && x.sha256 === f.sha256)),
   )
-  check(archive, 'No single verified archive has all required files')
+  check(archive, 'Connect a destination with a verified archive containing all required files')
   const t = await launch(ctx, { ...a, archive: archive.id, checkpoints: [cp.id] }, 'restore', true)
   check(t.status === 'completed', t.error || 'The restore did not complete')
   const files = t.restored.sort((a, b) => Number(b.checkpoint === cp.id) - Number(a.checkpoint === cp.id))
@@ -1626,11 +1633,23 @@ async function policyPlan(ctx, settings) {
     if (plan.bytes + plan.overhead + total > parseBytes(settings.budget))
       plan.missing.push('Archive budget would be exceeded')
   }
+  // Expanding a selected child's dependencies can pull an excluded parent
+  // back into the plan, even when its path contains neither record ID.
+  const excluded = list(settings.exclusions)
   if (
-    settings.exclusions &&
-    plan.files.some((f) => list(settings.exclusions).some((s) => f.path?.includes(s)))
+    plan.files.some(
+      (f) =>
+        excluded.includes(f.run) ||
+        excluded.includes(f.checkpoint) ||
+        excluded.some((s) => f.path?.includes(s)),
+    )
   )
     plan.missing.push('A required dependency matches an exclusion')
+  if (
+    request.include === 'metadata' &&
+    plan.report.runs.some((r) => r.checkpoints.some((cp) => excluded.includes(cp.id)))
+  )
+    plan.missing.push('Metadata includes an excluded checkpoint. Exclude its run to omit it.')
   return { ...plan, request, ruleFingerprint: digest([settings, plan.fingerprint]) }
 }
 async function setPolicy(ctx, a) {
@@ -1643,7 +1662,7 @@ async function setPolicy(ctx, a) {
     plan.ruleFingerprint === a.ruleFingerprint && a.confirm === true,
     'Review the rule preview and confirm',
   )
-  check(plan.connected && !plan.missing.length, 'A connected destination and valid selection are required')
+  check(plan.connected && !plan.missing.length, plan.missing.join(', ') || 'Connect a backup destination')
   return ctx.edit(
     (p) =>
       (p.backupRule = {
@@ -1677,7 +1696,11 @@ async function applyPolicy(ctx) {
     if (quiet || (s.pauseDuringTraining && p.runs.some(active))) return
     const plan = await policyPlan(ctx, s)
     check(plan.connected && !plan.missing.length, plan.missing.join(', ') || 'Destination unavailable')
-    check(!plan.report.runs.some((r) => !rule.approved.includes(r.id)), 'New runs require a new review')
+    check(
+      plan.report.runs.every((r) => rule.approved.includes(r.id)) &&
+        plan.files.every((f) => rule.approved.includes(f.run)),
+      'New runs require a new review',
+    )
     check(
       plan.files.every(
         (f) =>

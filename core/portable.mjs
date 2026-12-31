@@ -2,6 +2,8 @@
 // paths, permissions, local jobs, launch commands, settings or authentication.
 import { randomUUID } from 'node:crypto'
 import { readVerified, getStore, hash, PART, requireThat as check } from './archive-store.mjs'
+import { derive, plan } from './formulas.mjs'
+import { projectBrief } from './analytics.mjs'
 import { validMetricKey, validMetricValue } from './measurements.mjs'
 
 const digest = (x) => hash(JSON.stringify(x))
@@ -276,7 +278,24 @@ function restoreSourceOrder(run, notes) {
   run.points = sorted
 }
 
-function mergeObservations(local, incoming, notes) {
+// The store recomputes local formulas on write. Check newly imported values
+// first, allowing unchanged results to round-trip between linked machines.
+function checkFormulas(run, point, formulas) {
+  if (!formulas.some(({ key }) => Object.hasOwn(point.values, key))) return
+  const copy = { values: { ...point.values } }
+  derive({ experiment: run.experiment }, formulas, [copy])
+  for (const { key } of formulas)
+    check(
+      !Object.hasOwn(point.values, key) || copy.values[key] === point.values[key],
+      'Incoming ' +
+        key +
+        ' in ' +
+        run.id +
+        ' conflicts with a local formula. Review the metric before merging.',
+    )
+}
+
+function mergeObservations(local, incoming, notes, formulas) {
   const portable = local.source === 'Portable catalog'
   // Each observation was checked against its own source run. A later
   // receipt can have different headers while the retained run stays local.
@@ -287,6 +306,7 @@ function mergeObservations(local, incoming, notes) {
   for (const q of incoming.points) {
     const match = takePrior(prior, q, portable)
     if (!match) {
+      checkFormulas(local, q, formulas)
       if (changed.length) q.protocolMismatches = [...new Set([...q.protocolMismatches, ...changed])]
       local.points.push(q)
       continue
@@ -294,8 +314,13 @@ function mergeObservations(local, incoming, notes) {
     if (!portable) continue
     // A newer export may supply evidence or SDK keys omitted by an older
     // reader. Preserve all existing observations and never rewrite scores.
-    for (const [key, value] of Object.entries(q.values))
-      if (!Object.hasOwn(match.values, key)) match.values[key] = value
+    let added = false
+    for (const [key, value] of Object.entries(q.values)) {
+      if (Object.hasOwn(match.values, key)) continue
+      match.values[key] = value
+      added = true
+    }
+    if (added) checkFormulas(local, match, formulas)
     if (q.stale) match.stale = true
     if (q.versions) match.versions = { ...q.versions, ...match.versions }
     if (Number.isFinite(q.elapsed)) match.elapsed ??= q.elapsed
@@ -347,14 +372,16 @@ function merge(p, snapshot) {
     }
     const i = p.metrics.findIndex((m) => m.key === metric.key)
     if (i < 0) p.metrics.push(safe)
-    else if (fresh && !replay) p.metrics[i] = safe
+    else if (fresh && !replay && !p.metrics[i].formula) p.metrics[i] = safe
   }
+  const formulas = plan(p.metrics)
   for (const raw of report.runs) {
     const run = runRecord(raw, archives)
     const local = p.runs.find((r) => r.id === run.id)
-    if (local) mergeObservations(local, run, p.notes)
+    if (local) mergeObservations(local, run, p.notes, formulas)
     if (!local) {
       if (replay) continue
+      if (formulas.length) for (const point of run.points) checkFormulas(run, point, formulas)
       check(
         !p.runs.some((r) => r.checkpoints.some((c) => run.checkpoints.some((d) => c.id === d.id))),
         'Duplicate checkpoint ID in another run',
@@ -464,7 +491,7 @@ export function resolve(ctx, a) {
           author: ctx.actor,
         }
         p.notes.push(proposal)
-        if (p.featured === c.local.id || p.brief === c.local.text) {
+        if (projectBrief(p)?.id === c.local.id) {
           p.featured = proposal.id
           p.brief = proposal.text
         }
