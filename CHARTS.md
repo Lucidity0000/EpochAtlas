@@ -10,7 +10,7 @@ Select runs, checkpoints or comparison results, then choose **Quick Plot**. Use 
 4. Set per-panel vertical bounds or change display units. Conversion is explicit. For example, choosing percent for a fraction multiplies the display by 100. The source values and catalog definitions stay unchanged.
 5. Hover over a point for its source value, or select a checkpoint marker for its files, evidence and actions. The source table also offers keyboard-accessible observation links and pagination. Offline checkpoints retain their recorded values.
 
-**Compare checkpoints** opens a comparison over the selected states. Change the baseline checkpoint or metric, add another state, inspect configuration and resource differences or export the comparison as CSV. Only measurements linked by ID or an unambiguous exact position are eligible. Repeated exact measurements use the metric's aggregation. With a single state, EpochAtlas offers the project's best baseline checkpoint or another state from the same run for comparison.
+**Compare checkpoints** opens a comparison over the selected states. Change the baseline checkpoint or metric, add another state, inspect configuration and resource differences or export the comparison as CSV. Only measurements linked by ID or an unambiguous exact position are eligible. Repeated exact measurements use the metric's aggregation in both Compare and Quick Plot’s **Best** selection. With a single state, EpochAtlas offers the project's best baseline checkpoint or another state from the same run for comparison.
 
 **Backup preview** keeps the current Quick Plot open. Review the included checkpoints, switch between weights, full state and report modes, then close the preview to return to your selection. **Continue to Drive backups** carries the selection forward for a separate transfer review. Open the live version of a frozen figure to work with current files.
 
@@ -20,7 +20,7 @@ Nonpositive values are omitted on logarithmic axes and reported in the panel. Mi
 
 ## Repeat uncertainty
 
-Choose **95% CI across seeds** or **±1 SD across seeds** for line plots. The calculation requires completed runs, distinct recorded seeds, matching source revisions, resolved settings and evaluation conditions. Performance measurements also require matching hardware, precision and protocol. Matching uses the exact horizontal coordinate. Missing measurements are never interpolated. Multiple measurements from the same seed at one coordinate are excluded from that estimate to avoid treating them as independent trials.
+Choose **95% CI across seeds** or **±1 SD across seeds** for line plots. The calculation requires completed runs, distinct recorded seeds, matching source revisions, resolved settings and evaluation conditions. Performance measurements also require matching hardware, precision and protocol. An observed seed that conflicts with the recorded seed excludes that run. A dataset, split or evaluation mismatch on a measurement also excludes the series for that metric. Matching uses the exact horizontal coordinate. Missing measurements are never interpolated. Multiple measurements from the same seed at one coordinate are excluded from that estimate to avoid treating them as independent trials.
 
 At least two independent seeds must contribute. The center is their arithmetic mean. The standard deviation uses the sample divisor n − 1. Confidence intervals use the two-sided Student t critical value times the standard error. Above 30 degrees of freedom, conservative critical-value buckets are used. When smoothing is enabled the calculation uses the displayed values. Disable smoothing for estimates from raw observations. These intervals describe repeated measurements at a position and do not establish causal effects.
 
@@ -46,5 +46,7 @@ Training charts and the advanced gallery export SVG, PNG, PDF and CSV. **Copy** 
 ## Review an offline report
 
 Choose **HTML report** from a training chart. The review panel starts with the figure, metric definitions, checkpoint references and source observations. Select the comparison baseline if needed. For a live chart you can explicitly include approved configuration fields, linked conclusions and reproduction instructions. Device paths, raw prompts, logs and private examples are excluded from automatic configuration selection. Check any free text and inserted commands for secrets.
+
+Frozen training charts saved in RC3 retain the comparison checks from the selected observations, even if the live run changes. Older frozen figures still show their data. If their comparison evidence is unavailable, open the live version and review the current records before freezing another copy.
 
 The preview and the downloaded file use the same HTML string. The report works offline with native series toggles and a collapsible observation table. It uses no scripts or external resources. Approved Google Drive links are optional and open only when selected. Saving an HTML report does not upload data, create a Drive permission or share the linked checkpoints.

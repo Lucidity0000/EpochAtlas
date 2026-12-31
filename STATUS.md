@@ -1,14 +1,14 @@
 # Verification and release status
 
-**EpochAtlas 1.0.0-rc.2** targets Windows x64 and Linux x64, including Ubuntu amd64. Builds are unsigned. The [specification](SPEC.md) defines the acceptance scenarios. The table below distinguishes automated exercises from the remaining platform and service checks.
+**EpochAtlas 1.0.0-rc.3** targets Windows x64 and Linux x64, including Ubuntu amd64. Builds are unsigned. The [specification](SPEC.md) defines the acceptance scenarios. The table below distinguishes automated exercises from the remaining platform and service checks.
 
 ## Comparing the two builds
 
-Both builds target the same specification. RC2 extends the EpochAtlas repository and keeps its existing file formats, release tools and public command names.
+Both builds target the same specification. RC3 extends the EpochAtlas repository and keeps its existing file formats, release tools and public command names.
 
-| Workflow | Python ML Experiment Manager 0.1 | EpochAtlas RC1 | EpochAtlas RC2 |
+| Workflow | Python ML Experiment Manager 0.1 | EpochAtlas RC1 | EpochAtlas RC3 |
 | --- | --- | --- | --- |
-| Desktop | Python package, optional native WebView | Electron, React, Windows and Ubuntu installers | Same installers, with upgrade tests against the published RC1 packages |
+| Desktop | Python package, optional native WebView | Electron, React, Windows and Ubuntu installers | Same installers, with upgrade tests against the published RC1 and RC2 packages |
 | Catalog | SQLite with a different schema at the same default path | SQLite with compressed observation and figure data | Detects the Python catalog before writing, then offers a preview and a separate import |
 | Recording | Independent recorder | Local recording tied to the originating process | Separate recorder, process identity checks and explicit cancellation from another client |
 | Finding results | Search and short descriptions in the workspace | Run filters, project switcher and journal | Cross-project search, direct evidence links and a remembered view for each project |
@@ -18,11 +18,13 @@ Both builds target the same specification. RC2 extends the EpochAtlas repository
 
 ## Verification
 
+RC3 adds regression coverage for dependency ordering during backup, previously synced checkpoints, overlapping archive receipts, metric names, comparison evidence, seed conflicts, repeated measurements, paused starts and scheduler reconnection. See the [upgrade checks for existing archives](STORAGE.md#check-existing-archives-after-upgrading).
+
 - EpochAtlas keeps its Electron desktop, SQLite schema 2, native installers, SDK, CLI, agent protocol and archive format. The Python ML Experiment Manager 0.1 project uses a different schema. Its [reviewed import](STORAGE.md#bring-over-an-ml-experiment-manager-01-project) copies supported records into a separate project and leaves the source intact. Imported file references start offline.
-- On Debian 13 x64, all 123 Node 24 regression tests passed with loopback fixtures enabled. Run `MLM_LOOPBACK_TESTS=1 npm test` to include transfer, agent and scheduling exercises without external accounts. The locked dependency audit reported zero known vulnerabilities during RC2 development.
+- On Debian 13 x64, all 144 Node 24 regression tests passed with loopback fixtures enabled. Run `MLM_LOOPBACK_TESTS=1 npm test` to include transfer, agent and scheduling exercises without external accounts. The locked dependency audit reported zero known vulnerabilities during RC3 development.
 - After `npm run build`, the three headless Chromium workflows cover navigation, exact checkpoint comparisons, the archive preview, chart exports, frozen gallery figures, report privacy, journal evidence and a real CPU evaluation.
 - The package verifier compares both native installer payloads with their portable counterparts and checks the application sources, guides and screenshot. Electron 42.11.18 and the installer tool archives are checked against pinned checksums.
-- [Native installer checks](https://github.com/Lucidity0000/EpochAtlas/actions/workflows/native-install.yml) run on GitHub-hosted Windows and Ubuntu. The RC2 upgrade test verifies the published RC1 installer checksum, records a CPU run and frozen plot with RC1, upgrades in place and reopens the same data. A separate clean installation checks both attached and detached CPU runs. Each uninstall must retain the catalog and checkpoints. Ubuntu uses a virtual display. The [release workflow](https://github.com/Lucidity0000/EpochAtlas/releases) only publishes a tag after those checks pass.
+- [Native installer checks](https://github.com/Lucidity0000/EpochAtlas/actions/workflows/native-install.yml) run on GitHub-hosted Windows and Ubuntu. The upgrade checks verify both published RC1 and RC2 installer checksums. Each records a CPU run and frozen plot, upgrades in place and reopens the same data. A separate clean installation checks both attached and detached CPU runs. Each uninstall must retain the catalog and checkpoints. Ubuntu uses a virtual display. The [release workflow](https://github.com/Lucidity0000/EpochAtlas/releases) only publishes a tag after those checks pass.
 
 | Acceptance scenarios | Evidence | Remaining qualification |
 | --- | --- | --- |

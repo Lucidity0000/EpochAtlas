@@ -10,6 +10,12 @@
 
 EpochAtlas preserves run and checkpoint IDs, parent links, observations, selected scalar settings, questions, journal revisions, resolvable evidence and line, bar and scatter plots. Frozen plots retain their stored measurements. Original commands, logs, private records, approvals and backup credentials stay in the source. Open attempts are historical snapshots. Imported files are offline and cannot be used to resume a job. Scan the original data folders separately to verify files. Keep the source for separate evaluations, unsupported plots and other omitted records. Check free text, filenames and metric definitions before enabling agent access or sharing.
 
+## Check existing archives after upgrading
+
+1. If you backed up a parent checkpoint and a dependent child together in RC1 or RC2, check the archived state files for **each** checkpoint before removing any local copy. A verified older archive can lack the parent’s state. Create a new full backup from the original files if needed. Verification cannot recover bytes that were never uploaded.
+2. If an earlier receipt import omitted measurements, preview and import the original receipts again. RC3 merges their observations and preserves the values already present. After restoring an earlier synced checkpoint, use **Map local files** if the catalog still marks a verified local copy as missing.
+3. Upgrade linked devices together, then sync from the original catalog first. Earlier exports omitted observation-level comparison checks. A replica with unknown protocol evidence stays out of the ranking until the original supplies that evidence. Use the original data to review older results before sharing.
+
 ## Make a verified backup
 
 1. Open **Drive backups**. Select a run or individual checkpoints. A preview does not write files. The sample project uses fictional model files. Select **Report only** to try a real backup of its measurements.
