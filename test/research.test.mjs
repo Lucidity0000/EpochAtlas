@@ -26,7 +26,7 @@ function setup(t) {
   }
 }
 test('Schema migration preserves original catalog, large measurements and empty snapshots across clients', async (t) => {
-  const { home, file, track, connect } = setup(t),
+  const { file, track, connect } = setup(t),
     old = new DatabaseSync(file),
     p = example()
   old.exec('CREATE TABLE projects(id TEXT PRIMARY KEY,data TEXT NOT NULL);PRAGMA user_version=1;')

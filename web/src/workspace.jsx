@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react'
-import { Plus, Lightbulb, Pencil, Save, ArrowUpRight, History } from 'lucide-react'
+import { Plus, Lightbulb, Pencil, ArrowUpRight, History } from 'lucide-react'
 import {
   useApp,
   Btn,
