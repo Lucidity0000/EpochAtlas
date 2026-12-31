@@ -73,7 +73,7 @@ export function open(home = defaultHome(), desktop) {
   store.seed(example)
   function context(key, human = true, actor = human ? 'Researcher' : 'Agent', client = 'desktop') {
     const read = () => store.read(key)
-    const metadata = () => store.read(key, true)
+    const metadata = (options) => store.read(key, true, options)
     const summary = () => store.summary(key)
     const edit = (fn) => store.edit(key, fn)
     function event(action, target, details = {}) {
@@ -151,6 +151,7 @@ export function open(home = defaultHome(), desktop) {
       home,
       projectId: key,
       snapshot: (known, options) => store.snapshot(key, known, options),
+      sourceFiles: (digest) => store.sourceFiles(key, digest),
       frozenPlot: (id) => store.frozenPlot(key, id),
       figureEvidence: (run) => store.figureEvidence(key, run),
       // Reconstruct worker hints for catalogs written before they existed.

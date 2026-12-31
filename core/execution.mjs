@@ -988,7 +988,7 @@ async function launch(ctx, id, wait, { command, batchId } = {}) {
       if (error) return done(Error(error))
       try {
         if (rid !== j.run) throw Error('Unexpected recorder response')
-        if (!j.direct) return done(null, job(ctx.metadata(), j.id))
+        if (!j.direct) return done(null, job(ctx.metadata({ sources: true }), j.id))
         const result = ctx.readRun(rid)
         if (check) result.check = check
         done(null, result)
@@ -1267,7 +1267,7 @@ export async function handle(ctx, action, a = {}) {
   if (action === 'queue.template.save') return saveTemplate(ctx, a)
   if (action === 'queue.template.enqueue') {
     requireHuman(ctx)
-    const p = ctx.metadata()
+    const p = ctx.metadata({ sources: true })
     const template = p.templates?.find((row) => row.id === a.id)
     if (!template || template.hash !== jobFingerprint(job(p, template.job)))
       throw Error('The registered template changed. Register it again.')
@@ -1383,7 +1383,7 @@ export async function handle(ctx, action, a = {}) {
     case 'queue.cancel': {
       const j = job(ctx.metadata(), a.id)
       cancel(ctx, j.run)
-      return job(ctx.metadata(), j.id)
+      return job(ctx.metadata({ sources: true }), j.id)
     }
     default:
       throw Error('Unknown execution operation ' + action)
@@ -1445,7 +1445,7 @@ function saveTemplate(ctx, a) {
 }
 async function repeat(ctx, a, template) {
   requireHuman(ctx)
-  const p = ctx.metadata(),
+  const p = ctx.metadata({ sources: true }),
     sourceRun = run(p, a.run),
     source = job(p, sourceRun.job)
   if (

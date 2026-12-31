@@ -13,6 +13,10 @@ export function previewProject(previous, { metadataOnly, onlyRun }) {
     if (r.id === onlyRun) return r
     const { points, logs, telemetry, ...summary } = r
     if (logs || telemetry?.length) summary.diagnosticsDeferred = true
+    if (summary.manifest?.files) {
+      summary.manifest = { ...summary.manifest }
+      delete summary.manifest.files
+    }
     return summary
   })
   return { project: { ...previous.project, runs }, metadataOnly, onlyRun }
@@ -28,6 +32,25 @@ export function restoreProject(
   const cache = new Map()
   const series = new Map()
   const discovered = new Set()
+  function load(digest) {
+    let block = cache.get(digest) ?? previous?.cache.get(digest)
+    if (!block) {
+      const data = blocks?.[digest]
+      if (!Array.isArray(data)) throw Error('Missing catalog data block')
+      block = { data }
+    }
+    cache.set(digest, block)
+    return block
+  }
+  // Run detail can reuse the same source list across refreshes.
+  for (const { manifest } of project.runs) {
+    const digest = manifest?.files?.sourceBlock
+    if (!digest) continue
+    const [files] = load(digest).data
+    if (!Array.isArray(files) || files.length !== manifest.files.length)
+      throw Error('Missing catalog source list')
+    manifest.files = files
+  }
   if (metadataOnly) return { project, revision, metadataOnly, onlyRun: null, cache, series, discovered }
   function restore(owner, field) {
     const digests = owner[field]
@@ -36,13 +59,7 @@ export function restoreProject(
     const same = prior?.digests.length === digests.length && digests.every((d, i) => d === prior.digests[i])
     let rows = same ? prior.rows : []
     for (const digest of digests) {
-      let block = cache.get(digest) ?? previous?.cache.get(digest)
-      if (!block) {
-        const data = blocks[digest]
-        if (!Array.isArray(data)) throw Error('Missing catalog data block')
-        block = { data }
-      }
-      cache.set(digest, block)
+      const block = load(digest)
       if (field === 'points') {
         if (!block.metrics) {
           const metrics = new Set()

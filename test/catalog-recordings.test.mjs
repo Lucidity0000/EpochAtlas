@@ -7,7 +7,9 @@ import { test } from 'node:test'
 import { deflateRawSync } from 'node:zlib'
 import { open } from '../core/catalog.mjs'
 import { example } from '../core/example.mjs'
+import { connect as openStore } from '../core/store.mjs'
 import { digest, processStamp } from '../core/recorder.mjs'
+import { restoreProject } from '../web/src/project.mjs'
 
 // Reproduce the on-disk schema used by previous Windows installers without
 // requiring a checkout of an old build or writing to the operator's catalog.
@@ -120,6 +122,116 @@ test('An interrupted upgrade keeps the older schema and inline records usable', 
   assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2)
   assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='run_events'").get(), undefined)
   assert.deepEqual(data(), before)
+})
+
+test('Identical source lists share storage and desktop blocks without sharing edits or breaking history', async (t) => {
+  const files = Array.from({ length: 1500 }, (_, i) => ({
+    path: 'models/train Δ ' + i + '.py',
+    size: 250,
+    sha256: digest('content' + i),
+  }))
+  const { db, data, original, connect } = legacy(t, (p) => {
+    for (const r of p.runs) {
+      r.manifest = { files, seed: r.id }
+      p.jobs.push({ id: 'job-' + r.id, run: r.id, status: r.status, manifest: { files } })
+    }
+  })
+  const ctx = connect()
+  const count = () => db.prepare(`SELECT count(*) AS n FROM series WHERE stream LIKE '["source",%'`).get().n
+  assert.deepEqual(ctx.read(), original)
+  assert.equal(count(), 1)
+  assert.equal(data().jobs[0].manifest.files.sourceBlock, data().runs[1].manifest.files.sourceBlock)
+  const prior = ctx.metadata({ sources: true })
+  const options = { deferSources: true, deferFigures: true }
+  const ui = (scope, cache = []) =>
+    JSON.parse([...ctx.snapshot(cache, { ...options, ...scope }).json()].join(''))
+  const queue = ui({ metadataOnly: true })
+  assert.equal(queue.blocks, undefined)
+  assert.equal(queue.project.jobs[0].manifest.fileCount, files.length)
+  assert.equal(ctx.metadata().jobs[0].manifest.files, undefined)
+  assert.deepEqual(ctx.sourceFiles(queue.project.jobs[0].manifest.filesDeferred), files)
+  const scope = { onlyRun: 'R004' }
+  const initial = ui(scope)
+  assert.equal(Object.keys(initial.blocks).length, 2)
+  const first = restoreProject(initial)
+  assert.deepEqual(first.project.runs[0].manifest.files, files)
+  assert.equal(first.project.runs[1].manifest.files, undefined)
+  assert.equal(first.project.jobs[0].manifest.files, undefined)
+  await ctx.dispatch('run.metric', { run: 'R004', compact: true, values: { val_loss: 1 } })
+  const same = ui(scope, first.cache.keys())
+  assert.equal(Object.keys(same.blocks).length, 1)
+  const next = restoreProject(same, first)
+  assert.equal(next.project.runs[0].manifest.files, first.project.runs[0].manifest.files)
+  ctx.edit((p) => {
+    p.jobs[0].manifest.files[0].path = 'new.py'
+    assert.equal(p.runs[0].manifest.files[0].path, files[0].path)
+  })
+  assert.equal(count(), 2)
+  const changed = ui({ metadataOnly: true })
+  assert.equal(changed.blocks, undefined)
+  const third = restoreProject(changed, next)
+  assert.equal(third.cache.size, 0)
+  assert.equal(ctx.sourceFiles(third.project.jobs[0].manifest.filesDeferred)[0].path, 'new.py')
+  assert.deepEqual(ctx.sourceFiles(third.project.jobs[1].manifest.filesDeferred), files)
+  assert.deepEqual(ctx.readRun('R004').manifest.files, files)
+  ctx.edit((p) => {
+    for (const r of p.runs) delete r.manifest
+    p.jobs.length = 1
+  })
+  assert.equal(count(), 1)
+  assert.deepEqual(prior.jobs[0].manifest.files, files)
+  assert.equal((await ctx.dispatch('catalog.check')).result, 'ok')
+  const key = data().jobs[0].manifest.files.sourceBlock
+  db.prepare('UPDATE series SET digest=? WHERE digest=?').run('invalid', key)
+  assert.throws(() => ctx.read(), /Missing catalog source list/)
+  await assert.rejects(ctx.dispatch('catalog.check'), /integrity/)
+})
+
+test('Renaming a run in a full edit preserves unread measurements, diagnostics and retry IDs', async (t) => {
+  const { connect, original } = legacy(t)
+  const ctx = connect()
+  ctx.edit((p) => {
+    p.runs[0].id = 'renamed'
+  })
+  assert.deepEqual(ctx.readRun('renamed'), { ...original.runs[0], id: 'renamed' })
+  assert.equal(ctx.receipt('event-2049').id, 'renamed')
+  assert.equal((await ctx.dispatch('catalog.check')).result, 'ok')
+})
+
+test('A pinned run or project copy keeps its own revision of every deferred field', async (t) => {
+  const { connect, original, handles } = legacy(t, (p) => {
+    p.runs[0].manifest = { files: [{ path: 'train.py', sha256: digest('original') }] }
+  })
+  const ctx = connect()
+  const prior = ctx.read()
+  await ctx.dispatch('run.metric', {
+    run: 'R004',
+    eventId: 'later',
+    compact: true,
+    values: { val_loss: 0.5 },
+    logs: 'added',
+    telemetry: { cpu: 99 },
+  })
+  ctx.edit((p) => {
+    p.runs[0].manifest.files[0].path = 'edited.py'
+    p.plots[0].frozen.push({ value: 8 })
+  })
+  assert.ok(ctx.receipt('later'))
+  ctx.edit((p) => {
+    p.runs[0] = prior.runs[0]
+    p.plots[0] = prior.plots[0]
+  })
+  assert.equal(ctx.receipt('later'), undefined)
+  assert.deepEqual(ctx.readRun('R004'), original.runs[0])
+  assert.deepEqual(ctx.read().plots, original.plots)
+  const store = openStore(ctx.home, (p) => ({ id: p.id, updated: p.updated }))
+  handles.push(store.db)
+  const copy = store.read(original.id)
+  copy.id = 'copy'
+  store.insert(copy)
+  assert.deepEqual(store.read('copy').runs, original.runs)
+  assert.deepEqual(store.read('copy').plots, original.plots)
+  assert.equal(store.check().result, 'ok')
 })
 
 test(

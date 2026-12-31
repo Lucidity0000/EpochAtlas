@@ -63,8 +63,8 @@ export function eventStore(db) {
     pinned.set(run, { key, id: run.id, n, get, rows })
     Object.defineProperty(run, 'receipts', { enumerable: true, configurable: true, get, set })
   }
-  function save(key, run, info, existing) {
-    const prior = pinned.get(run)
+  function save(key, run, info, existing, original) {
+    const prior = original ? pinned.get(run) : undefined
     if (prior?.key === key && prior.id === run.id) {
       if (
         Object.getOwnPropertyDescriptor(run, 'receipts')?.get === prior.get ||

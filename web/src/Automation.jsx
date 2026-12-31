@@ -142,6 +142,55 @@ function Machine() {
   )
 }
 
+const fileCount = (manifest) => manifest?.fileCount ?? manifest?.files?.length ?? 0
+
+// A batch can contain thousands of files per job. Only read and format
+// the list for an expanded disclosure, using its exact captured digest.
+function SourceDetails({ manifest, title, children }) {
+  const { call } = useApp()
+  const [expanded, expand] = useState(false)
+  const [result, set] = useState()
+  const { filesDeferred: digest, fileCount: expected, ...source } = manifest
+  useEffect(() => {
+    if (!expanded || !digest) return
+    const controller = new AbortController()
+    call('queue.sourceFiles', { digest }, controller.signal).then(
+      (files) => {
+        if (!controller.signal.aborted)
+          set(
+            Array.isArray(files) && files.length === expected
+              ? { digest, files }
+              : { digest, error: 'Incomplete captured file list.' },
+          )
+      },
+      (error) => {
+        if (!controller.signal.aborted) set({ digest, error: error.message })
+      },
+    )
+    return () => controller.abort()
+  }, [call, expanded, digest, expected])
+  return (
+    <details
+      onToggle={(event) => {
+        expand(event.currentTarget.open)
+        if (!event.currentTarget.open) set(undefined)
+      }}
+    >
+      <summary>{title}</summary>
+      {expanded &&
+        (!digest ? (
+          children(manifest)
+        ) : result?.digest !== digest ? (
+          <Empty>Opening captured files…</Empty>
+        ) : result.error ? (
+          <div className="warn">{result.error} Close and reopen to retry.</div>
+        ) : (
+          children({ ...source, files: result.files })
+        ))}
+    </details>
+  )
+}
+
 function Review({ id, close }) {
   const { p, act } = useApp(),
     [error, failed] = useState(''),
@@ -186,23 +235,24 @@ function Review({ id, close }) {
         </div>
       </div>
       {j.manifest && (
-        <details>
-          <summary>
-            Snapshot · {j.manifest.files?.length || 0} files · {bytes(j.manifest.bytes)} ·{' '}
-            {j.inputs?.length || 0} inputs
-          </summary>
-          <Json
-            data={{
-              revision: j.revision,
-              changes: j.manifest.changes,
-              source: j.manifest.files,
-              inputs: j.inputs,
-              config: j.config,
-              seed: j.seed,
-              checkpoint: j.checkpoint,
-            }}
-          />
-        </details>
+        <SourceDetails
+          manifest={j.manifest}
+          title={`Snapshot · ${fileCount(j.manifest)} files · ${bytes(j.manifest.bytes)} · ${j.inputs?.length || 0} inputs`}
+        >
+          {(source) => (
+            <Json
+              data={{
+                revision: j.revision,
+                changes: source.changes,
+                source: source.files,
+                inputs: j.inputs,
+                config: j.config,
+                seed: j.seed,
+                checkpoint: j.checkpoint,
+              }}
+            />
+          )}
+        </SourceDetails>
       )}
       {!!j.manifest?.excludedCount && (
         <details className="warn">
@@ -256,7 +306,7 @@ function Jobs({ drafts = false }) {
     )
   const controls = (j) => (
     <div className="row">
-      {!!j.manifest?.files?.length && j.approvalHash && !active.includes(j.status) && (
+      {!!fileCount(j.manifest) && j.approvalHash && !active.includes(j.status) && (
         <Btn className="small" onClick={() => repeatDialog({ p, act, form }, j)}>
           Rerun
         </Btn>
@@ -1087,10 +1137,9 @@ function repeatDialog({ p, act, form }, j) {
     <div className="stack">
       <p>Run a verified copy of {j.run} in a fresh directory. The original measurements remain unchanged.</p>
       <Json data={j.command} />
-      <details>
-        <summary>Files and configuration</summary>
-        <Json data={{ files: j.manifest.files, inputs: j.inputs, config: j.config }} />
-      </details>
+      <SourceDetails manifest={j.manifest} title="Files and configuration">
+        {(source) => <Json data={{ files: source.files, inputs: j.inputs, config: j.config }} />}
+      </SourceDetails>
     </div>,
   )
 }
@@ -1122,12 +1171,14 @@ function BatchControls() {
           <div key={j.id}>
             <b>{j.name}</b>
             <Json data={j.command} />
-            <details>
-              <summary>Launch details · {j.manifest.excludedCount || 0} excluded</summary>
-              <Json
-                data={{ source: j.manifest, configuration: j.config, inputs: j.inputs, output: j.output }}
-              />
-            </details>
+            <SourceDetails
+              manifest={j.manifest}
+              title={`Launch details · ${j.manifest.excludedCount || 0} excluded`}
+            >
+              {(source) => (
+                <Json data={{ source, configuration: j.config, inputs: j.inputs, output: j.output }} />
+              )}
+            </SourceDetails>
           </div>
         ))}
       </div>,
@@ -1158,10 +1209,7 @@ function ExecutionTools() {
   const { p, act, form, call, show } = useApp()
   const sources = p.jobs.filter(
     (j) =>
-      j.approved &&
-      j.approvalHash &&
-      j.manifest?.files?.length &&
-      !j.argv.some((v) => v.includes('[redacted]')),
+      j.approved && j.approvalHash && fileCount(j.manifest) && !j.argv.some((v) => v.includes('[redacted]')),
   )
   const saveTemplate = () =>
     form(

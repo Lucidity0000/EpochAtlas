@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useEffectEvent, useRef } from 'react'
+import React, { useState, useEffect, useEffectEvent, useMemo, useRef } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   LayoutDashboard,
@@ -178,7 +178,7 @@ function App({ prefs, location }) {
     timeout.current = setTimeout(() => toast(''), 4500)
   }
   // Long-lived system samplers must not retain the project from their first render.
-  const call = api.bind(null, current)
+  const call = useMemo(() => api.bind(null, current), [current])
   async function loadProject(request) {
     const listing = await call(
       'list',
@@ -202,17 +202,18 @@ function App({ prefs, location }) {
       prior.revision === revision &&
       prior.metadataOnly === metadataOnly &&
       prior.onlyRun === onlyRun &&
-      !prior.project.runs.some((r) => r.id === detailRun && r.diagnosticsDeferred)
+      prior.detailRun === detailRun
     )
       return
     const knownBlocks = !metadataOnly && prior?.project.id === current ? [...prior.cache.keys()] : []
     const response = await call(
       'get',
-      { knownBlocks, deferFigures: true, detailRun, metadataOnly, onlyRun },
+      { knownBlocks, deferFigures: true, deferSources: true, detailRun, metadataOnly, onlyRun },
       request.signal,
     )
     if (currentRef.current !== current || request !== refreshing.current) return
     const snapshot = restoreProject(response, prior)
+    snapshot.detailRun = detailRun
     const { project: data, discovered } = snapshot
     for (const key of discovered)
       if (!data.metrics.some((m) => m.key === key))
@@ -309,7 +310,8 @@ function App({ prefs, location }) {
   const opening =
     (snapshot.metadataOnly && !metadataOnly) ||
     (snapshot.onlyRun && !metadataOnly && snapshot.onlyRun !== detailRun) ||
-    (detailRun && p.runs.some((r) => r.id === detailRun && r.diagnosticsDeferred))
+    (detailRun &&
+      p.runs.some((r) => r.id === detailRun && (r.diagnosticsDeferred || r.manifest?.filesDeferred)))
   const loadingEvidence = crossRun && snapshot.onlyRun
   const Page = pages[view] || Overview
   const close = () => show(null)

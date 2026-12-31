@@ -15,8 +15,11 @@ const blockSize = 1024
 const hash = (data) => createHash('sha256').update(data).digest('hex')
 const streamKey = (kind, owner) => JSON.stringify([kind, owner])
 const diagnostics = ['logs', 'telemetry']
-const lazy = new WeakSet()
-const unread = (owner, field) => lazy.has(Object.getOwnPropertyDescriptor(owner, field)?.get)
+const lazy = new WeakMap()
+const unread = (owner, field) => {
+  const original = lazy.get(Object.getOwnPropertyDescriptor(owner, field)?.get)
+  return original?.field === field && original.id === owner.id
+}
 // Both the Python ML Experiment Manager and early EpochAtlas releases used
 // ~/.mlm/catalog.sqlite with user_version=1. Identify the former by its own
 // schema before opening a writable handle or trying our v1 migration.
@@ -110,12 +113,13 @@ function hydrate(object, field, blocks) {
       if (b.block !== index) throw Error('Missing catalog data block')
       for (const row of decode(b)) loaded.push(row)
     }
-    const value = field === 'logs' ? loaded[0] : loaded
+    const value = field === 'logs' || field === 'files' ? loaded[0] : loaded
     set(value)
     return value
   }
-  lazy.add(get)
+  lazy.set(get, { id: object.id, field })
   Object.defineProperty(object, field, { configurable: true, enumerable: true, get, set })
+  return get
 }
 
 export function connect(home, summarize) {
@@ -193,6 +197,35 @@ export function connect(home, summarize) {
       throw Error('Missing ' + field + ' for ' + r.id)
     return blocks
   }
+  // A captured command and its run have the same source list. Reruns
+  // often have that list too. Pin one verified block per distinct list
+  // but decode separate mutable arrays for writers and full API callers.
+  const pinnedSources = new WeakMap()
+  function sourceBlocks(key, digest, blocks = new Map()) {
+    const stream = streamKey('source', digest)
+    if (!blocks.has(stream))
+      blocks.set(stream, db.prepare('SELECT * FROM series WHERE project=? AND stream=?').all(key, stream))
+    const rows = blocks.get(stream)
+    if (rows.length !== 1 || rows[0].digest !== digest || rows[0].block || rows[0].count !== 1)
+      throw Error('Missing catalog source list')
+    return rows
+  }
+  function restoreSources(key, owners, blocks = new Map()) {
+    for (const { manifest } of owners) {
+      const reference = manifest?.files
+      const digest = reference?.sourceBlock
+      if (!digest) continue
+      pinnedSources.set(hydrate(manifest, 'files', sourceBlocks(key, digest, blocks)), reference)
+    }
+  }
+  function deferSourceLists(owners) {
+    for (const { manifest } of owners) {
+      if (!manifest?.files?.sourceBlock) continue
+      manifest.filesDeferred = manifest.files.sourceBlock
+      manifest.fileCount = manifest.files.length
+      delete manifest.files
+    }
+  }
   // CLI status and the launch handshake don't need to pin every other
   // attempt's compressed blocks and receipt history.
   const readRun = (key, id) =>
@@ -205,9 +238,10 @@ export function connect(home, summarize) {
         delete r[field + 'Length']
       }
       events.restore(key, r)
+      restoreSources(key, [r])
       return r
     })
-  function read(key, metadataOnly = false) {
+  function read(key, metadataOnly = false, { sources = !metadataOnly } = {}) {
     return transact(() => {
       const { project: p } = record(key)
       const all = new Map()
@@ -240,13 +274,16 @@ export function connect(home, summarize) {
         if (metadataOnly) delete r.receiptsLength
         else events.restore(key, r)
       }
+      const owners = [...p.runs, ...p.jobs]
+      if (sources) restoreSources(key, owners, all)
+      else deferSourceLists(owners)
       return p
     })
   }
   // Pin metadata and compressed blocks in one read transaction. The caller
   // can then stream the JSON without holding a SQLite snapshot open or
   // expanding a second copy of the whole project in the server.
-  const snapshot = (key, known, { deferFigures, detailRun, metadataOnly, onlyRun } = {}) =>
+  const snapshot = (key, known, { deferFigures, detailRun, metadataOnly, onlyRun, deferSources } = {}) =>
     transact(() => {
       if (onlyRun != null && (typeof onlyRun !== 'string' || !onlyRun)) throw Error('Invalid run selection')
       if (metadataOnly || onlyRun) {
@@ -257,6 +294,12 @@ export function connect(home, summarize) {
       const streams = new Map()
       const missing = new Map()
       const cached = new Set(known)
+      if (deferSources) {
+        deferSourceLists(project.jobs)
+        deferSourceLists(project.runs.filter((r) => r.id !== detailRun))
+        const digest = project.runs.find((r) => r.id === detailRun)?.manifest?.files?.sourceBlock
+        if (digest && !cached.has(digest)) missing.set(digest, sourceBlocks(key, digest)[0].content)
+      } else restoreSources(key, [...project.runs, ...project.jobs])
       function add(kind, owner, field) {
         const digests = (owner[field] = [])
         streams.set(streamKey(kind, owner.id), { digests, remaining: owner[field + 'Length'] })
@@ -289,13 +332,7 @@ export function connect(home, summarize) {
       }
       // Projects and Queue don't render measurements. Do not even walk
       // the SQLite series index when monitoring jobs in those views.
-      if (metadataOnly)
-        return {
-          project,
-          *json() {
-            yield JSON.stringify({ project, revision, metadataOnly: true })
-          },
-        }
+      if (metadataOnly) return { project, json }
       const content = db.prepare('SELECT content FROM series WHERE project=? AND stream=? AND block=?')
       const where = onlyRun
         ? ' AND stream=?'
@@ -318,7 +355,14 @@ export function connect(home, summarize) {
       for (const stream of streams.values())
         if (stream.remaining !== 0) throw Error('Missing catalog measurements')
       function* json() {
-        yield JSON.stringify({ project, revision, onlyRun }).slice(0, -1) + ',"blocks":{'
+        const header = metadataOnly
+          ? { project, revision, metadataOnly: true }
+          : { project, revision, onlyRun }
+        if (metadataOnly && !missing.size) {
+          yield JSON.stringify(header)
+          return
+        }
+        yield JSON.stringify(header).slice(0, -1) + ',"blocks":{'
         let separator = ''
         for (const [digest, content] of missing) {
           yield separator + JSON.stringify(digest) + ':'
@@ -399,6 +443,42 @@ export function connect(home, summarize) {
   const insertBlock = () =>
     db.prepare('INSERT OR REPLACE INTO series(project,stream,block,count,digest,content) VALUES(?,?,?,?,?,?)')
   const pruneBlocks = () => db.prepare('DELETE FROM series WHERE project=? AND stream=? AND block>=?')
+  function saveWithSources(p, metadata = p, insert = false, cached = new Map()) {
+    const used = new Set()
+    const pending = []
+    function pack(owner) {
+      const source = owner.manifest
+      if (!source || !Object.hasOwn(source, 'files')) return owner
+      let reference = pinnedSources.get(Object.getOwnPropertyDescriptor(source, 'files').get)
+      let raw
+      if (!reference) {
+        if (!Array.isArray(source.files)) throw Error('Invalid source file list')
+        if (!source.files.length) return owner
+        // One list is one content-addressed row, independent of job IDs.
+        raw = Buffer.from(JSON.stringify([source.files]))
+        reference = { sourceBlock: hash(raw), length: source.files.length }
+      }
+      const digest = reference.sourceBlock
+      const stream = streamKey('source', digest)
+      if (!used.has(stream)) {
+        if (!cached.delete(stream)) {
+          // A caller can also be copying an earlier, pinned snapshot.
+          raw ??= Buffer.from(JSON.stringify([source.files]))
+          pending.push([p.id, stream, 0, 1, digest, deflateRawSync(raw, { level: 3 })])
+        }
+        used.add(stream)
+      }
+      const manifest = Object.create(null)
+      for (const key of Object.keys(source)) manifest[key] = key === 'files' ? reference : source[key]
+      return { ...owner, manifest }
+    }
+    const data = { ...metadata, runs: metadata.runs.map(pack), jobs: metadata.jobs.map(pack) }
+    saveProject(p, JSON.stringify(data), insert)
+    if (pending.length) {
+      const put = insertBlock()
+      for (const args of pending) put.run(...args)
+    }
+  }
   function saveBlocks(key, { stream, rows, before }, put, prune) {
     for (let start = 0; start < rows.length; start += blockSize) {
       const block = start / blockSize
@@ -488,7 +568,7 @@ export function connect(home, summarize) {
       return full ? readRun(key, runId) : result
     }, true)
 
-  function write(p, insert = false, eventRuns = new Set()) {
+  function write(p, insert = false, eventRuns = new Set(), original = new Set()) {
     const cached = new Map()
     const previous = db.prepare(
       'SELECT stream,block,count,digest FROM series WHERE project=? ORDER BY stream,block',
@@ -507,7 +587,7 @@ export function connect(home, summarize) {
       seen.add(stream)
       const before = cached.get(stream) || []
       cached.delete(stream)
-      if (unread(owner, field)) {
+      if (original.has(owner) && unread(owner, field)) {
         info[field + 'Length'] = before.reduce((n, b) => n + b.count, 0)
         if (kind === 'plot') info.frozenSnapshot = true
         return
@@ -527,16 +607,16 @@ export function connect(home, summarize) {
         for (const field of diagnostics)
           if (Object.hasOwn(owner, field) && (unread(owner, field) || owner[field] != null))
             split(field, field, owner, info)
-        events.save(p.id, owner, info, eventRuns.delete(owner.id))
+        events.save(p.id, owner, info, eventRuns.delete(owner.id), original.has(owner))
       } else split('plot', 'frozen', owner, info)
       return info
     }
-    const data = JSON.stringify({
+    const metadata = {
       ...p,
       runs: p.runs.map((r) => thin('run', r)),
       plots: p.plots.map((q) => thin('plot', q)),
-    })
-    saveProject(p, data, insert)
+    }
+    saveWithSources(p, metadata, insert, cached)
     for (const [stream] of cached) prune.run(p.id, stream, 0)
     for (const run of eventRuns) events.remove(p.id, run)
     for (const part of todo) saveBlocks(p.id, part, put, prune)
@@ -584,7 +664,7 @@ export function connect(home, summarize) {
             )
           if (from === 2) {
             for (const r of p.runs) saveRecording(id, r)
-            saveProject(p, JSON.stringify(p))
+            saveWithSources(p)
           } else write(p)
           checkProject(id)
         }
@@ -610,15 +690,18 @@ export function connect(home, summarize) {
   const edit = (key, fn) =>
     transact(() => {
       const p = read(key)
+      // A replacement object can have the same ID but come from a different
+      // project or an earlier revision. Only reuse this transaction's getters.
+      const original = new Set([...p.runs, ...p.plots])
       const eventRuns = new Set(p.runs.filter((r) => Object.hasOwn(r, 'receipts')).map((r) => r.id))
       const result = fn(p)
       if (result?.then) throw Error('Async transaction')
       if (p.metrics.some((m) => m.formula)) {
         const order = plan(p.metrics)
-        for (const r of p.runs) if (!unread(r, 'points')) derive(r, order)
+        for (const r of p.runs) if (!original.has(r) || !unread(r, 'points')) derive(r, order)
       }
       p.updated = new Date().toISOString()
-      write(p, false, eventRuns)
+      write(p, false, eventRuns, original)
       return result
     }, true)
   // Check a single block at a time, including during an upgrade.
@@ -631,6 +714,16 @@ export function connect(home, summarize) {
       if (q.frozenSnapshot || q.frozenLength) remaining.set(streamKey('plot', q.id), q.frozenLength)
     let rows = 0
     const measurements = new Set(remaining.keys())
+    const sources = new Map()
+    for (const { manifest } of [...p.runs, ...p.jobs]) {
+      const ref = manifest?.files
+      if (!ref?.sourceBlock) continue
+      const stream = streamKey('source', ref.sourceBlock)
+      if (sources.has(stream) && sources.get(stream).length !== ref.length)
+        throw Error('Conflicting source list lengths')
+      sources.set(stream, ref)
+      remaining.set(stream, 1)
+    }
     for (const r of p.runs)
       for (const field of diagnostics)
         if (r[field + 'Length'] != null) remaining.set(streamKey(field, r.id), r[field + 'Length'])
@@ -641,6 +734,12 @@ export function connect(home, summarize) {
       if (length !== block.block * blockSize + block.count || block.count < 1 || block.count > blockSize)
         throw Error('Missing catalog data block')
       const part = decode(block)
+      const ref = sources.get(block.stream)
+      if (
+        ref &&
+        (ref.sourceBlock !== block.digest || !Array.isArray(part[0]) || part[0].length !== ref.length)
+      )
+        throw Error('Invalid catalog source list')
       if (measurements.has(block.stream)) rows += part.length
       remaining.set(block.stream, length - block.count)
     }
@@ -672,6 +771,7 @@ export function connect(home, summarize) {
     list,
     workloads,
     snapshot,
+    sourceFiles: (key, digest) => decode(sourceBlocks(key, digest)[0])[0],
     frozenPlot,
     figureEvidence,
     appendMetrics,

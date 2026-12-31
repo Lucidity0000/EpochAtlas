@@ -3,7 +3,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
+import { deflateRawSync } from 'node:zlib'
 import { open } from '../core/catalog.mjs'
 import { advanceQueue, handle, recordCommand } from '../core/execution.mjs'
 import { remoteAction } from '../core/remote.mjs'
@@ -20,6 +22,27 @@ function fixture(t) {
     remoteAction(ctx, 'queue.remote.' + op, args, send)
   return { dir, ctx, remote }
 }
+
+test('A corrupt or missing source list blocks launch before the job is claimed', async (t) => {
+  const { ctx, dir } = fixture(t)
+  const cwd = path.join(dir, 'src')
+  fs.mkdirSync(cwd)
+  fs.writeFileSync(path.join(cwd, 'train.cjs'), 'process.exit(0)')
+  const job = await ctx.dispatch('queue.enqueue', { cwd, command: [process.execPath, 'train.cjs'] })
+  const db = new DatabaseSync(path.join(ctx.home, 'catalog.sqlite'))
+  try {
+    const source = db.prepare(`SELECT stream FROM series WHERE stream LIKE '["source",%'`).get()
+    db.prepare('UPDATE series SET content=? WHERE stream=?').run(deflateRawSync('[[]]'), source.stream)
+    const start = () => recordCommand(ctx, job.id, undefined, new AbortController().signal, () => {})
+    await assert.rejects(start(), /integrity/)
+    assert.equal(ctx.metadata().jobs[0].status, 'queued')
+    db.prepare('DELETE FROM series WHERE stream=?').run(source.stream)
+    await assert.rejects(start(), /Missing catalog source list/)
+    assert.equal(fs.existsSync(job.output), false)
+  } finally {
+    db.close()
+  }
+})
 
 test('Pausing between batch selection and recorder claim prevents the automatic start', async (t) => {
   const { ctx, dir } = fixture(t)
