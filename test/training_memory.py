@@ -47,6 +47,7 @@ if (mode === 'seed') {
       }
     })
   })
+  await ctx.dispatch('preferences', {current: 'transformer', view: 'Run', run: 'run-1'})
 } else if (mode === 'verify') {
   const p = ctx.read()
   assert.equal(p.runs.length, 49)
@@ -76,7 +77,40 @@ console.log(JSON.stringify({ms: performance.now() - start, MiB: process.resource
 """
 
 
-def benchmark(root, folder, label):
+def desktop_peak(executable, home):
+    # Run only on the disposable Windows installer VM. Sample all EpochAtlas
+    # processes together, excluding the PowerShell sampler and its parent.
+    script = r"""
+$ErrorActionPreference = 'Stop'
+if (Get-Process -Name EpochAtlas -ErrorAction SilentlyContinue) {
+    throw 'An EpochAtlas process was already running'
+}
+$arguments = '--disable-gpu --smoke-test --user-data-dir="' + $env:PROFILE_PATH + '"'
+$app = Start-Process -FilePath $env:TEST_EXE -ArgumentList $arguments -PassThru
+$peak = 0
+$deadline = [DateTime]::UtcNow.AddSeconds(30)
+while (!$app.HasExited) {
+    $total = 0
+    foreach ($item in (Get-Process -Name EpochAtlas -ErrorAction SilentlyContinue)) {
+        $total += $item.PrivateMemorySize64
+    }
+    if ($total -gt $peak) { $peak = $total }
+    if ([DateTime]::UtcNow -gt $deadline) { throw 'Desktop smoke test timed out' }
+    Start-Sleep -Milliseconds 50
+}
+$app.WaitForExit()
+if ($app.ExitCode -ne 0 -or !$peak) { throw 'Failed to open the training dashboard' }
+Write-Output "PEAK=$peak"
+"""
+    env = dict(os.environ, MLM_HOME=str(home), TEST_EXE=executable, PROFILE_PATH=str(home.parent / "profile"))
+    output = subprocess.check_output(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        env=env, timeout=45, text=True,
+    )
+    return int(next(line[5:] for line in output.splitlines() if line.startswith("PEAK="))) / 2**20
+
+
+def benchmark(root, folder, label, *, desktop=False):
     app = root / "resources/app"
     if app.is_dir():
         executable = str(root / ("EpochAtlas.exe" if sys.platform == "win32" else "EpochAtlas"))
@@ -105,6 +139,14 @@ def benchmark(root, folder, label):
         peak = median(row["MiB"] for row in trials)
         ms = median(row["ms"] for row in trials)
         print(f"{label} {mode} median of 3: peak RSS {peak:.1f} MiB, {ms:.1f} ms", flush=True)
+    if desktop:
+        samples = []
+        for _ in range(3):
+            with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                home = Path(tmp) / "catalog"
+                shutil.copytree(seed, home)
+                samples.append(desktop_peak(executable, home))
+        print(f"{label} Run desktop median of 3: peak private bytes {median(samples):.1f} MiB", flush=True)
 
 
 if __name__ == "__main__":

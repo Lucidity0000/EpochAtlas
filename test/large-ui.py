@@ -124,18 +124,20 @@ def check_refresh(page, env):
         if (url === '/api') {
           const {action, args} = JSON.parse(options.body)
           if (action === 'get' && !args.onlyRun && !args.metadataOnly) {
-            window.pendingRead = options.signal
-            return new Promise((_, reject) => options.signal.addEventListener('abort',
-              () => reject(options.signal.reason), {once: true}))
+            document.body.dataset.catalogRead = 'pending'
+            return new Promise((_, reject) => options.signal.addEventListener('abort', () => {
+              document.body.dataset.catalogRead = 'aborted'
+              reject(options.signal.reason)
+            }, {once: true}))
           }
         }
         return original(url, options)
       }
     }""")
     page.locator("nav").get_by_text("Compare", exact=True).click()
-    page.wait_for_function("!!window.pendingRead")
+    page.locator('body[data-catalog-read="pending"]').wait_for()
     page.locator("nav").get_by_text("Queue", exact=True).click()
-    page.wait_for_function("window.pendingRead.aborted")
+    page.locator('body[data-catalog-read="aborted"]').wait_for()
     page.get_by_label("Filter job status").wait_for()
 
 

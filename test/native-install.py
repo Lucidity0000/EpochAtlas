@@ -54,7 +54,7 @@ def verify_upgrade(root, home, previous_version, install_new):
     check_catalog(home)
     measure = sys.platform == "win32" and previous_version == "1.0.0-rc.2"
     if measure:
-        benchmark(root, home / "synthetic", previous_version)
+        benchmark(root, home / "synthetic", previous_version, desktop=True)
     install_new()
     expected = Path(__file__).resolve().parents[1] / "package.json"
     assert version() == json.loads(expected.read_text(encoding="utf-8"))["version"]
@@ -65,7 +65,7 @@ def verify_upgrade(root, home, previous_version, install_new):
     assert check["result"] == "ok" and check["schema"] == 3
     assert Path(check["migrations"][-1]["backup"]).is_file()
     if measure:
-        benchmark(root, home / "synthetic", "Upgraded")
+        benchmark(root, home / "synthetic", "Upgraded", desktop=True)
     check_catalog(home)
     print(f"Upgrade from {previous_version} preserved CPU results, frozen chart and checkpoints.")
 
