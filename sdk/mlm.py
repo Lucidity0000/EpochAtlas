@@ -4,6 +4,7 @@ An attached recorder joins the attempt started by "mlm run". Standalone
 recorders can also buffer per-job events while away from the workstation.
 """
 import importlib.metadata
+from functools import lru_cache
 import json
 import math
 import os
@@ -17,6 +18,47 @@ import uuid
 
 _pipe_lock = threading.Lock()
 _pipe_failed = False
+
+
+@lru_cache(maxsize=1)
+def _windows_parent(expected):
+    """Accept a direct child or a CPython venv redirector under the recorder."""
+    # Windows does not fork. The process's parent ID is fixed, so avoid
+    # taking another system process snapshot for every recorded step.
+    parent = os.getppid()
+    if str(parent) == expected:
+        return True
+    if sys.prefix == sys.base_prefix:
+        return False
+    import ctypes
+    from ctypes import wintypes as w
+
+    class ProcessEntry(ctypes.Structure):
+        _fields_ = [
+            ("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD),
+            ("heap", ctypes.c_size_t), ("module", w.DWORD), ("threads", w.DWORD),
+            ("parent", w.DWORD), ("priority", w.LONG), ("flags", w.DWORD),
+            ("name", w.WCHAR * 260),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.CreateToolhelp32Snapshot.restype = w.HANDLE
+    snapshot = kernel.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if snapshot == w.HANDLE(-1).value:
+        return False
+    handle = w.HANDLE(snapshot)
+    try:
+        entry = ProcessEntry()
+        entry.size = ctypes.sizeof(entry)
+        more = kernel.Process32FirstW(handle, ctypes.byref(entry))
+        while more:
+            if entry.pid == parent:
+                return (str(entry.parent) == expected and
+                        entry.name.casefold() == Path(sys.executable).name.casefold())
+            more = kernel.Process32NextW(handle, ctypes.byref(entry))
+        return False
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def _windows_exchange(frame):
@@ -34,7 +76,8 @@ def _windows_exchange(frame):
     try:
         pid = ctypes.c_ulong()
         if (not ctypes.windll.kernel32.GetNamedPipeServerProcessId(
-                ctypes.c_void_p(pipe), ctypes.byref(pid)) or pid.value != os.getppid()):
+                ctypes.c_void_p(pipe), ctypes.byref(pid)) or str(pid.value) != os.getenv("MLM_SDK_PARENT")
+                or not _windows_parent(str(pid.value))):
             raise OSError("Unexpected recorder pipe")
 
         deadline = monotonic() + 30
@@ -89,8 +132,9 @@ def _exchange(frame):
 def _recorder_call(project, action, payload):
     """Use the managed recorder's inherited pipe for synchronous compact writes."""
     global _pipe_failed
-    if (_pipe_failed or sys.platform not in ("linux", "win32")
-            or os.getenv("MLM_SDK_PARENT") != str(os.getppid())
+    parent = os.getenv("MLM_SDK_PARENT")
+    if (_pipe_failed or not parent or sys.platform not in ("linux", "win32")
+            or (sys.platform == "linux" and parent != str(os.getppid()))
             or os.getenv("MLM_WSL_BRIDGE") or project != os.getenv("MLM_PROJECT")
             or payload.get("run") != os.getenv("MLM_RUN")
             or action not in ("run.heartbeat", "run.metric") or payload.get("compact") is not True):
@@ -103,6 +147,8 @@ def _recorder_call(project, action, payload):
         if _pipe_failed:
             return None
         try:
+            if sys.platform == "win32" and not _windows_parent(parent):
+                return None
             reply = json.loads(_exchange(frame))
             if reply.get("eventId") != payload["eventId"]:
                 raise ValueError("Unexpected recorder reply")

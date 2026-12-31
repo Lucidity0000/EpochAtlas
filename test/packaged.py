@@ -59,7 +59,7 @@ train()
     print("Detached recorder completed CPU training after CLI exit")
 
 
-def verify_sdk_loop(call, root):
+def verify_sdk_loop(call, root, interpreter=sys.executable):
     project = call("create", "--human", "--name", "SDK loop check")["id"]
     script = '''
 import json, sys, time
@@ -94,7 +94,7 @@ with mlm.Run(compact=True) as r:
     try:
         result = call(
             "run", "--human", "--project", project, "--cwd", str(root / "sdk"),
-            "--experiment", "SDK loop", "--", sys.executable, "-c", script
+            "--experiment", "SDK loop", "--", interpreter, "-c", script
         )
     except subprocess.CalledProcessError as error:
         print(error.stdout[-2000:])
@@ -103,7 +103,8 @@ with mlm.Run(compact=True) as r:
     assert [pt["step"] for pt in result["points"]] == list(range(33))
     assert result["logs"].startswith("Δ" * 90000)
     assert len([e for e in result["receipts"] if e["action"] == "run.metric"]) == 33
-    print(result["logs"][90000:].strip(), "without extra CLI processes. Lost reply retried once.")
+    label = "Python" if interpreter == sys.executable else "Windows venv"
+    print(label, result["logs"][90000:].strip(), "without extra CLI processes. Lost reply retried once.")
 
 
 def verify(root, home, *, legacy=False, sdk_loop=True):
@@ -132,6 +133,11 @@ def verify(root, home, *, legacy=False, sdk_loop=True):
         if sdk_loop and (win or (sys.platform == "linux" and
                                  re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", Path(sys.executable).name))):
             verify_sdk_loop(call, root)
+            if win:
+                with tempfile.TemporaryDirectory(prefix="training venv ") as folder:
+                    subprocess.run([sys.executable, "-m", "venv", "--without-pip", folder],
+                                   timeout=60, check=True)
+                    verify_sdk_loop(call, root, str(Path(folder) / "Scripts/python.exe"))
     smoke = subprocess.run(
         [str(executable), *([] if win or os.getenv("DISPLAY") else ["--ozone-platform=headless"]), "--disable-gpu",
          "--user-data-dir=" + str(home / "profile"), "--smoke-test"],
