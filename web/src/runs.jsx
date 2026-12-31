@@ -73,9 +73,11 @@ const star = (r, act, c) => (
 )
 const filters = ['status', 'experiment', 'dataset', 'source', 'environment', 'author', 'location']
 export function Runs() {
-  const { p, go, plot, show, act, form, openCP } = useApp()
+  const { p, go, plot, show, act, form, openCP, param } = useApp()
   const [view, set] = useState({
       q: '',
+      status: param?.status,
+      warnings: param?.warnings,
       sort: 'created',
       asc: false,
       group: '',
@@ -84,7 +86,7 @@ export function Runs() {
     }),
     [selected, select] = useState([]),
     [expanded, expand] = useState([]),
-    [panel, tune] = useState(false),
+    [panel, tune] = useState(!!param?.status),
     [page, turn] = useState(0)
   const update = (d) => {
       turn(0)
@@ -97,6 +99,7 @@ export function Runs() {
     .filter(
       (r) =>
         (!view.star || r.starred) &&
+        (!view.warnings || ['failed', 'interrupted'].includes(r.status)) &&
         filters.every((k) => !view[k] || r[k] === view[k]) &&
         (!view.threshold ||
           (finite(score(r, m)) &&
@@ -178,6 +181,7 @@ export function Runs() {
           <Btn icon={SlidersHorizontal} onClick={() => tune(!panel)}>
             Filters & columns
           </Btn>
+          {view.warnings && <Btn onClick={() => update({ warnings: false })}>Failed or interrupted ×</Btn>}
           <Btn icon={Save} onClick={save}>
             Save view
           </Btn>
@@ -1324,7 +1328,7 @@ export function Compare() {
   const allowed = (id) => {
     if (!constraint || ceiling === '') return true
     const r = runs.find((r) => r.id === id)
-    const measured = constraint === 'disk' ? totals([r]) / 1e9 : r[constraint]
+    const measured = constraint === 'disk' ? (totals([r]) ?? NaN) / 1e9 : r[constraint]
     return finite(measured) && measured <= Number(ceiling)
   }
   const top = result

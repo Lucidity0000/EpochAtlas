@@ -13,9 +13,10 @@ dialog.searchDialog {
   left: 14px;
   pointer-events: none;
 }
-.searchInput input {
+.searchDialog .searchInput input {
   padding: 12px 14px 12px 42px;
   font-size: 15px;
+  color: var(--ink);
   background: var(--soft);
 }
 .scopes {

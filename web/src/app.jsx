@@ -17,10 +17,8 @@ import {
   Moon,
   Sun,
   ArrowRight,
-  ArrowUpRight,
   FolderSearch,
   Plus,
-  Activity,
   Star,
   Bot,
   ChartSpline,
@@ -57,8 +55,7 @@ import {
   label,
 } from './ui.jsx'
 import {
-  best,
-  latest,
+  resultCheckpoint,
   metric,
   rank,
   format,
@@ -68,7 +65,8 @@ import {
   score,
   finite,
 } from '../../core/analytics.mjs'
-import { OverviewPlot, QuickPlot, basePlot } from './chart.jsx'
+import { OverviewPlot, QuickPlot, basePlot, colors } from './chart.jsx'
+import { EvidenceLinks, UsageDetails } from './OverviewDetails.jsx'
 import { Runs, RunDetail, Compare, Checkpoints, CheckpointView, RunForm } from './runs.jsx'
 import { Library } from './Library.jsx'
 import { Journal, SettingsPage, NoteForm } from './workspace.jsx'
@@ -158,7 +156,7 @@ function App({ prefs, location }) {
   async function refresh() {
     if (currentRef.current !== current) return
     const request = ++sequence.current,
-      items = await call('list')
+      items = await call('list', { volumes: true })
     if (currentRef.current !== current || request !== sequence.current) return
     all(items)
     const revision = items.find((t) => t.id === current)?.revision
@@ -388,6 +386,7 @@ function App({ prefs, location }) {
       {modal?.type === 'newrun' && <RunForm />}
       {modal?.type === 'scan' && <Scan />}
       {modal?.type === 'activity' && <ActivityView />}
+      {modal?.type === 'usage' && <UsageDetails />}
       {modal?.type === 'json' && (
         <Modal title={modal.title} close={close} wide>
           <Json data={modal.data} />
@@ -466,7 +465,15 @@ function Home() {
       )}
       <Card title="Starred and recent" className="flush">
         <Table
-          headers={['Project', 'Runs', 'Running', 'Locations', 'Storage', 'Warnings', 'Last activity']}
+          headers={[
+            'Project',
+            'Runs',
+            'Running',
+            'Local storage by location',
+            'Total',
+            'Warnings',
+            'Last activity',
+          ]}
           rows={projects
             .toSorted((a, b) => Number(!!b.starred) - Number(!!a.starred))
             .map((item) => [
@@ -475,11 +482,37 @@ function Home() {
                 {item.name}
                 {item.example ? ' · Example' : ''}
               </button>,
-              item.count,
-              item.running,
-              item.locations.join(', '),
-              bytes(item.bytes),
-              item.warnings,
+              <button className="link" onClick={() => select(item.id, 'Runs')}>
+                {item.count}
+              </button>,
+              item.running ? (
+                <button className="link" onClick={() => select(item.id, 'Runs', { status: 'running' })}>
+                  {item.running}
+                </button>
+              ) : (
+                0
+              ),
+              item.volumes?.length
+                ? item.volumes.map((v) => (
+                    <div key={v.name}>
+                      {v.name} · {bytes(v.bytes)}
+                    </div>
+                  ))
+                : item.locations.join(', ') || '—',
+              <button className="link" onClick={() => select(item.id, 'Disk map')}>
+                {bytes(item.bytes)}
+              </button>,
+              item.warnings ? (
+                <button
+                  className="link"
+                  title="Failed and interrupted runs"
+                  onClick={() => select(item.id, 'Runs', { warnings: true })}
+                >
+                  {item.warnings}
+                </button>
+              ) : (
+                0
+              ),
               ago(item.updated),
             ])}
         />
@@ -499,11 +532,12 @@ function Home() {
 }
 function Overview() {
   const ctx = useApp(),
-    { p, go, show, act, form, select, call, plot } = ctx,
+    { p, go, show, act, select, call, plot, openCP } = ctx,
     m = metric(p)
   const ranked = rank(p),
     win = ranked[0],
-    winner = p.runs.find((r) => r.id === win?.id)
+    winner = p.runs.find((r) => r.id === win?.id),
+    winningCP = winner && resultCheckpoint(winner, m, win.value)
   const gpu = p.runs.map((r) => r.gpuHours).filter(finite),
     fail = p.runs.filter((r) => r.status === 'failed').length,
     complete = p.runs.filter((r) => r.status === 'completed').length
@@ -511,10 +545,18 @@ function Overview() {
   const locations = [...new Set(p.runs.map((r) => r.location).filter(Boolean))]
   const [plan, setPlan] = useState()
   useEffect(() => {
+    let active = true
     call('storage.plan', {})
-      .then(setPlan)
-      .catch(() => {})
-  }, [p.updated])
+      .then((data) => {
+        if (active) setPlan(data)
+      })
+      .catch(() => {
+        if (active) setPlan(null)
+      })
+    return () => {
+      active = false
+    }
+  }, [p.id, p.updated])
   return (
     <>
       <Title
@@ -562,20 +604,34 @@ function Overview() {
               tone="blue"
               title={'Best ' + (m.name === 'Validation accuracy' ? 'val. accuracy' : m.name.toLowerCase())}
               value={format(win?.value, m)}
-              onClick={() => go('Compare')}
+              onClick={() =>
+                go(
+                  'Compare',
+                  win && p.baseline && win.id !== p.baseline
+                    ? { runs: [p.baseline, win.id], baseline: p.baseline, key: m.key }
+                    : undefined,
+                )
+              }
             >
-              {win && (
+              {win ? (
                 <>
-                  <b className="blueText">{win.id}</b>
-                  <span>vs. {p.baseline}</span>
-                  {finite(win.delta) && (
+                  <b className="blueText">
+                    {win.id}
+                    {winningCP?.epoch != null ? ' · E' + winningCP.epoch : ''}
+                  </b>
+                  <span>{win.id === p.baseline ? 'Baseline' : 'vs. ' + p.baseline}</span>
+                  {win.id !== p.baseline && finite(win.delta) && (
                     <strong className="positive">
-                      {win.delta >= 0 ? '↑ ' : '↓ '}
+                      {win.delta === 0 ? '= ' : win.delta > 0 ? '↑ ' : '↓ '}
                       {Math.abs(+win.delta.toFixed(m.precision))}
                       {m.unit === '%' ? ' pp' : ''}
                     </strong>
                   )}
                 </>
+              ) : p.baseline ? (
+                'No comparable result'
+              ) : (
+                'Choose baseline'
               )}
             </Kpi>
             <Kpi
@@ -594,7 +650,7 @@ function Overview() {
               tone="teal"
               title="GPU time"
               value={gpu.length ? duration(gpu.reduce((a, b) => a + b, 0) * 3600) : '—'}
-              onClick={() => go('Queue')}
+              onClick={() => show({ type: 'usage' })}
             >
               {gpu.length ? 'Across ' + gpu.length + ' runs' : 'Usage unavailable'}
             </Kpi>
@@ -634,28 +690,20 @@ function Overview() {
                 {ago(brief?.created || p.updated)}
               </div>
               <p>{p.brief || 'Add a brief to record your latest finding.'}</p>
-              <div className="row wrap">
-                {[...new Set(brief?.evidence?.map((e) => e.run_id))].map((id) => (
-                  <RunLink key={id} id={id}>
-                    <span className="ref">
-                      {id} <ArrowUpRight size={12} />
-                    </span>
-                  </RunLink>
-                ))}
-              </div>
+              <EvidenceLinks evidence={brief?.evidence} />
               <div className="next">
                 <h3>
                   <Lightbulb size={16} /> Next experiment
                 </h3>
                 <p>{p.next || 'No experiment proposed yet.'}</p>
               </div>
-              <button className="link row" onClick={() => go('Research journal')}>
+              <button className="link row" onClick={() => go('Research journal', { note: brief?.id })}>
                 Open journal <ArrowRight size={14} />
               </button>
             </Card>
           </div>
           <Card
-            className="flush"
+            className="flush recentTable"
             title="Recent runs"
             actions={
               <button className="link row" onClick={() => go('Runs')}>
@@ -675,23 +723,43 @@ function Overview() {
               rows={p.runs
                 .toSorted((a, b) => String(b.created).localeCompare(a.created))
                 .slice(0, 6)
-                .map((r) => [
-                  <RunLink id={r.id} />,
-                  <button className="runName" onClick={() => go('Run', r.id)} title={r.brief}>
-                    {r.name || r.experiment}
-                    {r.starred && <Star size={13} fill="#f7b43b" stroke="#e9a128" />}
-                  </button>,
-                  <span className={winner === r ? 'best' : ''}>
-                    {format(score(r, m), m)}
-                    {winner === r && <Trophy size={14} />}
-                  </span>,
-                  duration(r.duration),
-                  <span className="row location">
-                    <Monitor size={14} />
-                    {r.location || '—'}
-                  </span>,
-                  <Status value={r.status} />,
-                ])}
+                .map((r) => {
+                  const value = score(r, m),
+                    cp = resultCheckpoint(r, m, value)
+                  return [
+                    <RunLink id={r.id}>
+                      <span className="row">
+                        <i
+                          className="seriesDot"
+                          style={{ background: colors[p.runs.indexOf(r) % colors.length] }}
+                        />
+                        {r.id}
+                      </span>
+                    </RunLink>,
+                    <button className="runName" onClick={() => go('Run', r.id)} title={r.brief}>
+                      <span className="row">
+                        {r.name || r.experiment}
+                        {r.starred && <Star size={13} fill="#f7b43b" stroke="#e9a128" />}
+                      </span>
+                      {r.brief && <small>{r.brief}</small>}
+                    </button>,
+                    <button
+                      className={'row resultLink ' + (winner === r ? 'best' : '')}
+                      onClick={() => (cp ? openCP(r.id, cp.id, m.key) : go('Run', r.id))}
+                      title={cp ? 'Open ' + cp.id : 'Open run metrics'}
+                    >
+                      <span>{format(value, m)}</span>
+                      {cp?.epoch != null && <small>E{cp.epoch}</small>}
+                      {winner === r && <Trophy size={14} />}
+                    </button>,
+                    duration(r.duration),
+                    <span className="row location">
+                      <Monitor size={14} />
+                      {r.location || '—'}
+                    </span>,
+                    <Status value={r.status} />,
+                  ]
+                })}
             />
           </Card>
         </>

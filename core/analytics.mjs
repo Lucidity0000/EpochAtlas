@@ -27,14 +27,28 @@ export const metric = (p, key = p.metric) =>
     precision: 3,
   }
 export const files = (r) => [...r.files, ...r.checkpoints.flatMap((c) => c.files)]
-export function totals(runs) {
-  const seen = new Map()
-  for (let r of runs)
-    for (let f of files(r))
-      if (f.status === 'local' && !seen.has(f.identity || f.path || f.id))
-        seen.set(f.identity || f.path || f.id, f.allocated ?? f.size)
-  return [...seen.values()].reduce((a, b) => a + b, 0)
+export function storageUsage(runs) {
+  const seen = new Set(),
+    volumes = new Map()
+  let total = 0
+  for (const r of runs) {
+    for (const f of files(r)) {
+      const key = f.identity || f.path || f.id
+      if (f.status !== 'local' || seen.has(key)) continue
+      seen.add(key)
+      const volume = f.volume || r.location || 'Unknown location'
+      const amount = f.allocated ?? f.size
+      const value = finite(amount) && amount >= 0 ? amount : NaN
+      total += value
+      volumes.set(volume, (volumes.get(volume) ?? 0) + value)
+    }
+  }
+  return {
+    bytes: finite(total) ? total : null,
+    volumes: [...volumes].map(([name, bytes]) => ({ name, bytes: finite(bytes) ? bytes : null })),
+  }
 }
+export const totals = (runs) => storageUsage(runs).bytes
 export function points(r, m) {
   if (m.group && m.group !== r.experiment) return []
   return r.points.filter((p) => !p.stale && finite(p.values[m.key]))
@@ -112,6 +126,26 @@ export function best(r, m) {
     }
   }
   return selected
+}
+// A run aggregate only identifies a checkpoint if the same observation
+// produced that result. Do not match a nearby epoch or a repeated scalar.
+export function resultCheckpoint(r, m, value = score(r, m)) {
+  if (!finite(value) || (m.aggregation && m.aggregation !== 'best')) return
+  const root = points(r, m).find((pt) => pt.values[m.key] === value)
+  const c = root && locator(r)(root)
+  if (c && exact(r, c, m.key) === value) return c
+}
+export function evidenceCheckpoint(p, r, e) {
+  const cp = e.kind === 'checkpoint' ? e.id : e.checkpoint
+  if (!e.metric) return cp && r.checkpoints.find((c) => c.id === cp)
+  if (!finite(e.value) || (e.version != null && metric(p, e.metric).version !== e.version)) return
+  const candidates = r.checkpoints.filter((c) =>
+    cp ? c.id === cp : e.step != null ? c.step === e.step : e.epoch != null && c.epoch === e.epoch,
+  )
+  if (candidates.length !== 1) return
+  const [c] = candidates
+  if ((e.step != null && e.step !== c.step) || (e.epoch != null && e.epoch !== c.epoch)) return
+  if (exact(r, c, e.metric) === e.value) return c
 }
 export function score(r, m, window = 0) {
   let ps = points(r, m)
@@ -194,7 +228,10 @@ export function rank(p, key = p.metric) {
   )
   return rows
     .filter((x) => x.comparable)
-    .sort((a, b) => (metric(p, key).direction === 'min' ? 1 : -1) * (a.value - b.value))
+    .sort(
+      (a, b) =>
+        (metric(p, key).direction === 'min' ? 1 : -1) * (a.value - b.value) || a.id.localeCompare(b.id),
+    )
 }
 
 // A checkpoint can have repeated observations. Scope the existing comparison

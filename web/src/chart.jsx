@@ -1,9 +1,16 @@
 import React, { useEffect, useState, useRef, useId, useMemo } from 'react'
 import { Report } from './Report.jsx'
-import { plotRows, downsample, bound, displayDefinition, conversions } from '../../core/plotData.mjs'
+import {
+  axisTicks,
+  plotRows,
+  downsample,
+  bound,
+  displayDefinition,
+  conversions,
+} from '../../core/plotData.mjs'
 import './chart.css'
 import { Advanced } from './Advanced.jsx'
-import { Maximize2, Download, Pin, CloudUpload, Save, Copy, GitCompare } from 'lucide-react'
+import { ArrowRight, Download, Pin, CloudUpload, Save, Copy, GitCompare } from 'lucide-react'
 import {
   useApp,
   Tabs,
@@ -11,7 +18,6 @@ import {
   Card,
   Empty,
   Select,
-  IconBtn,
   CheckBox,
   Title,
   Table,
@@ -182,7 +188,9 @@ export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) 
   const countX = x0 === x1 || isBar ? 0 : Math.max(2, Math.min(10, Math.floor((r - l) / (isDate ? 115 : 65))))
   const xTicks = isBar
     ? []
-    : Array.from({ length: countX + 1 }, (_, i) => x0 + (i * (x1 - x0)) / (countX || 1))
+    : isDate || logX
+      ? Array.from({ length: countX + 1 }, (_, i) => x0 + (i * (x1 - x0)) / (countX || 1))
+      : axisTicks(x0, x1, countX, ['epoch', 'step'].includes(x) && all.every((d) => Number.isInteger(d.x)))
   const xLabel = (n) =>
     isDate
       ? new Date(n).toLocaleString(undefined, {
@@ -256,7 +264,7 @@ export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) 
         style={{ display: 'block', width: '100%' }}
         fontFamily="Inter, sans-serif"
         fontSize="11"
-        fill="#748197"
+        fill="var(--muted)"
         onPointerDown={start}
         onPointerMove={move}
         onPointerUp={finish}
@@ -515,7 +523,7 @@ export function Legend({ p, ids, selected, set, custom, groups, disabled }) {
   )
 }
 export function OverviewPlot() {
-  const { p, plot, openCP } = useApp(),
+  const { p, plot, openCP, go } = useApp(),
     [selected, set] = useState(null),
     [key, setKey] = useState('')
   const q = basePlot(p),
@@ -534,7 +542,6 @@ export function OverviewPlot() {
             onChange={(e) => setKey(e.target.value)}
             options={p.metrics.map((m) => [m.key, m.name])}
           />
-          <IconBtn title="Open Quick Plot" icon={Maximize2} onClick={() => plot(q)} />
         </>
       }
     >
@@ -548,6 +555,21 @@ export function OverviewPlot() {
         compact
         onPoint={(d) => (d.checkpoint ? openCP(d.run, d.checkpoint, d.metric) : plot(q))}
       />
+      <div className="row chartFooter">
+        {p.baseline ? (
+          <>
+            Baseline <RunLink id={p.baseline} />
+          </>
+        ) : (
+          <button className="link" onClick={() => go('Compare')}>
+            Choose baseline
+          </button>
+        )}
+        <div className="grow" />
+        <button className="link row" title="Open Quick Plot" onClick={() => plot(q)}>
+          Quick Plot <ArrowRight size={14} />
+        </button>
+      </div>
     </Card>
   )
 }
@@ -598,6 +620,7 @@ function combineSVG(ref, p, q) {
       { width: w, height: h } = chart.viewBox.baseVal
     text(chart.querySelector('title').textContent, offset + 15)
     clone.removeAttribute('style')
+    attr(clone, 'fill', '#52657d')
     attr(clone, 'x', 20)
     attr(clone, 'y', offset + 24)
     attr(clone, 'width', w)

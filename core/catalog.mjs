@@ -6,7 +6,16 @@ import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
 import { example, project, now, id } from './example.mjs'
-import { best, compare, compareCheckpoints, metric, rank, canonical, files, totals } from './analytics.mjs'
+import {
+  best,
+  compare,
+  compareCheckpoints,
+  metric,
+  rank,
+  canonical,
+  files,
+  storageUsage,
+} from './analytics.mjs'
 
 const defaults = { read: true, annotate: false, launch: false, transfer: false, share: false, remove: false }
 const readable = [
@@ -30,7 +39,7 @@ function summarize(p) {
     ),
     count: p.runs.length,
     running: p.runs.filter((r) => r.status === 'running').length,
-    bytes: totals(p.runs),
+    ...storageUsage(p.runs),
     warnings: p.runs.filter((r) => ['failed', 'interrupted'].includes(r.status)).length,
     locations: [...new Set(p.runs.map((r) => r.location).filter(Boolean))],
   }
@@ -38,6 +47,7 @@ function summarize(p) {
 export function open(home = defaultHome(), desktop) {
   const store = connect(home, summarize)
   const { db, list, insert, workloads } = store
+  const legacyUsage = new Map()
   store.seed(example)
   function context(key, human = true, actor = human ? 'Researcher' : 'Agent', client = 'desktop') {
     const read = () => store.read(key)
@@ -134,7 +144,22 @@ export function open(home = defaultHome(), desktop) {
     }
     if (action === 'catalog.previewImport' || action === 'catalog.import')
       return (await import('./manager-import.mjs')).managerImport(store, a, action === 'catalog.import')
-    if (action === 'list') return list()
+    if (action === 'list') {
+      const items = list()
+      // Older schema-2 summaries gain per-volume totals on their next edit.
+      if (a.volumes)
+        for (const item of items) {
+          if (item.volumes) continue
+          if (!legacyUsage.has(item.id) || legacyUsage.get(item.id).revision !== item.revision) {
+            legacyUsage.set(item.id, {
+              revision: item.revision,
+              usage: storageUsage(store.read(item.id, true).runs),
+            })
+          }
+          Object.assign(item, legacyUsage.get(item.id).usage)
+        }
+      return items
+    }
     if (action === 'preferences') {
       const saved = JSON.parse(db.prepare('SELECT data FROM preferences WHERE id=1').get()?.data || '{}')
       if (!a.view) return saved

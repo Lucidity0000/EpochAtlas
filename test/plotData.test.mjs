@@ -6,9 +6,19 @@ import path from 'node:path'
 import { open } from '../core/catalog.mjs'
 import { csv } from '../core/analytics.mjs'
 import { example } from '../core/example.mjs'
-import { plotRows, downsample } from '../core/plotData.mjs'
+import { axisTicks, plotRows, downsample } from '../core/plotData.mjs'
 import { reportHTML, reportChoices } from '../core/report.mjs'
 const q = { kind: 'line', runs: ['R006'], metrics: ['val_accuracy', 'val_loss', 'val_macro_f1'], x: 'epoch' }
+
+test('PLOT-02 · readable epoch intervals preserve the selected endpoints', () => {
+  assert.deepEqual(axisTicks(0, 100, 9, true), [0, 20, 40, 60, 80, 100])
+  assert.deepEqual(axisTicks(75, 100, 6, true), [75, 80, 85, 90, 95, 100])
+  assert.deepEqual(axisTicks(76, 81, 9, true), [76, 77, 78, 79, 80, 81])
+  assert.deepEqual(axisTicks(7, 7, 0), [7])
+  assert.deepEqual(axisTicks(-0.01, 0.01, 4), [-0.01, -0.005, 0, 0.005, 0.01])
+  assert.deepEqual(axisTicks(12, 0, 7), [])
+  assert.deepEqual(axisTicks(NaN, 2, 7), [])
+})
 
 test('PLOT-01, PLOT-02 · exact range, raw and displayed values, log exclusions and bar reduction', () => {
   const p = example()
