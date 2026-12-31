@@ -118,7 +118,12 @@ function observations(r) {
     const cp = match(pt)
     if (!cp || pt.stale) continue
     if (!values.has(cp.id)) values.set(cp.id, new Map())
-    for (const [key, value] of Object.entries(pt.values)) if (value != null) values.get(cp.id).set(key, value)
+    const readings = values.get(cp.id)
+    for (const [key, value] of Object.entries(pt.values)) {
+      if (value == null) continue
+      if (!readings.has(key)) readings.set(key, [])
+      readings.get(key).push(value)
+    }
   }
   exactIndex.set(r, {
     points: r.points,
@@ -129,8 +134,26 @@ function observations(r) {
   })
   return values
 }
-export function exact(r, c, key) {
-  return observations(r).get(c.id)?.get(key)
+// Preserve the last reading for key-only lookups. With a metric definition,
+// score displays and Best use the same aggregation as Compare.
+export function exact(r, c, metricOrKey) {
+  const readings = observations(r).get(c.id)
+  if (typeof metricOrKey === 'string') return readings?.get(metricOrKey)?.at(-1)
+  const m = metricOrKey
+  if (m.group && m.group !== r.experiment) return
+  const values = readings?.get(m.key)
+  if (!values || values.length === 1) return values?.[0]
+  return aggregate(values.filter(finite), m) ?? values.at(-1)
+}
+// Storage rules use the same aggregated values as Best and Compare. Missing
+// or non-finite scores do not participate in threshold or tie decisions.
+export function checkpointScores(r, m) {
+  const scores = new Map()
+  for (const cp of r.checkpoints) {
+    const value = exact(r, cp, m)
+    if (finite(value)) scores.set(cp.id, value)
+  }
+  return scores
 }
 export const latest = (r) =>
   r.checkpoints
@@ -144,10 +167,9 @@ export const latest = (r) =>
     .at(-1)
 export function best(r, m) {
   if (m.group && m.group !== r.experiment) return
-  const data = observations(r)
   let selected, winning
   for (const cp of r.checkpoints) {
-    const value = data.get(cp.id)?.get(m.key)
+    const value = exact(r, cp, m)
     if (finite(value) && (!selected || (m.direction === 'min' ? value < winning : value > winning))) {
       selected = cp
       winning = value
@@ -159,32 +181,52 @@ export function best(r, m) {
 // produced that result. Do not match a nearby epoch or a repeated scalar.
 export function resultCheckpoint(r, m, value = score(r, m)) {
   if (!finite(value) || (m.aggregation && m.aggregation !== 'best')) return
-  const root = points(r, m).find((pt) => pt.values[m.key] === value)
-  const c = root && locator(r)(root)
-  if (c && exact(r, c, m.key) === value) return c
+  const match = locator(r)
+  let owner
+  for (const pt of points(r, m)) {
+    if (pt.values[m.key] !== value) continue
+    const cp = match(pt)
+    if (!cp || (owner && owner !== cp)) return
+    owner = cp
+  }
+  if (owner && exact(r, owner, m) === value) return owner
 }
 export function evidenceCheckpoint(p, r, e) {
   const cp = e.kind === 'checkpoint' ? e.id : e.checkpoint
   if (!e.metric) return cp && r.checkpoints.find((c) => c.id === cp)
   if (!finite(e.value) || (e.version != null && metric(p, e.metric).version !== e.version)) return
+  const identified = e.observation || e.observationIndex != null
+  let point
+  if (identified) {
+    if (e.observation) {
+      const matches = r.points.filter((pt) => pt.id === e.observation)
+      if (matches.length !== 1) return
+      point = matches[0]
+    } else point = r.points[e.observationIndex]
+    if (!point || point.stale || point.values[e.metric] !== e.value) return
+    if (e.version != null && point.versions?.[e.metric] != null && point.versions[e.metric] !== e.version)
+      return
+  }
+  const owner = point && locator(r)(point)
+  if (identified && !owner) return
+  const target = cp || owner?.id
   const candidates = r.checkpoints.filter((c) =>
-    cp ? c.id === cp : e.step != null ? c.step === e.step : e.epoch != null && c.epoch === e.epoch,
+    target ? c.id === target : e.step != null ? c.step === e.step : e.epoch != null && c.epoch === e.epoch,
   )
   if (candidates.length !== 1) return
   const [c] = candidates
-  if (e.observation || e.observationIndex != null) {
-    const point = e.observation
-      ? r.points.find((pt) => pt.id === e.observation)
-      : r.points[e.observationIndex]
-    if (!point || point.stale || point.values[e.metric] !== e.value || locator(r)(point) !== c) return
-  }
   if ((e.step != null && e.step !== c.step) || (e.epoch != null && e.epoch !== c.epoch)) return
-  if (exact(r, c, e.metric) === e.value) return c
+  if (identified) return owner === c ? c : undefined
+  const readings = observations(r).get(c.id)?.get(e.metric)
+  if (readings?.length === 1 && readings[0] === e.value) return c
 }
 export function score(r, m, window = 0) {
-  let ps = points(r, m)
+  const ps = points(r, m)
     .slice(-window)
     .map((p) => p.values[m.key])
+  return aggregate(ps, m)
+}
+function aggregate(ps, m) {
   if (!ps.length) return null
   switch (m.aggregation) {
     case 'last':
@@ -206,28 +248,41 @@ export function differences(a, b, fields) {
     .filter((k) => !a?.[k] || !b?.[k] || JSON.stringify(a[k]) !== JSON.stringify(b[k]))
     .map((k) => (!a?.[k] || !b?.[k] ? k + ' unknown' : k + ' mismatch'))
 }
+const observationFields = ['dataset', 'split', 'evaluation']
+export function observationMismatches(run, point) {
+  const saved = point.protocolMismatches
+  const fields = observationFields.filter(
+    (key) => (point[key] != null && point[key] !== run[key]) || (Array.isArray(saved) && saved.includes(key)),
+  )
+  if (Array.isArray(saved) ? saved.includes('unknown') : run.source === 'Portable catalog')
+    fields.push('unknown')
+  return fields
+}
+function observationWarnings(run, key) {
+  const issues = new Set()
+  for (const point of run.points) {
+    if (point.stale || !finite(point.values[key])) continue
+    for (const field of observationMismatches(run, point))
+      issues.add(field === 'unknown' ? 'observation protocol unknown' : 'observation ' + field + ' mismatch')
+  }
+  return [...issues]
+}
+const benchmark = (key) => /latency|vram|speed|throughput|time/i.test(key)
 export function compare(p, ids, baseline = p.baseline, key = p.metric, window = 0) {
   const m = metric(p, key),
     base = p.runs.find((r) => r.id === baseline),
     fields = ['dataset', 'split', 'preprocessing', 'evaluation']
-  if (/latency|vram|speed|throughput|time/i.test(key)) fields.push('hardware', 'precision', 'protocol')
+  if (benchmark(key)) fields.push('hardware', 'precision', 'protocol')
   const ref = base ? score(base, m, window) : null
+  const baseWarnings = base ? observationWarnings(base, key) : []
   return ids.map((id) => {
     const r = p.runs.find((t) => t.id === id)
     if (!r) throw Error('Unknown run ' + id)
     const value = score(r, m, window),
       delta = finite(value) && finite(ref) ? +(value - ref).toPrecision(12) : null
     const warnings = differences(base, r, fields)
-    for (const field of ['dataset', 'split', 'evaluation']) {
-      if (
-        [base, r].some((t) =>
-          t?.points.some(
-            (pt) => !pt.stale && finite(pt.values[key]) && pt[field] != null && pt[field] !== t[field],
-          ),
-        )
-      )
-        warnings.push('observation ' + field + ' mismatch')
-    }
+    const issues = r === base ? baseWarnings : new Set([...baseWarnings, ...observationWarnings(r, key)])
+    warnings.push(...issues)
     if ((r.metricVersions?.[key] ?? 1) !== (base?.metricVersions?.[key] ?? 1))
       warnings.push('metric version mismatch')
     if (r.mixedMetrics?.includes(key) || base?.mixedMetrics?.includes(key))
@@ -354,24 +409,46 @@ export function trials(r, base) {
     return { key: k, declared, observed, confounders, status }
   })
 }
+const seedFields = ['seed', 'random_seed', 'random_state']
+// Summaries and chart bands must agree on which runs can supply an
+// independent observation. Bands additionally check duplicates at each X.
+export function repeatGroup(r, key) {
+  const resolved = r.observed
+  return canonical([
+    key,
+    r.dataset,
+    r.split,
+    r.preprocessing,
+    r.evaluation,
+    r.revision,
+    r.metricVersions?.[key] ?? 1,
+    resolved
+      ? Object.fromEntries(Object.entries(resolved).filter(([k]) => !seedFields.includes(k)))
+      : r.config,
+    benchmark(key) ? [r.hardware, r.precision, r.protocol] : null,
+  ])
+}
+export function repeatWarnings(r, key) {
+  if (r.mixedMetrics?.includes(key)) return ['Mixed metric definitions']
+  if (
+    !r.dataset ||
+    !r.split ||
+    !r.preprocessing ||
+    !r.evaluation ||
+    !r.revision ||
+    !Object.keys(r.observed || {}).length
+  )
+    return ['Unverified settings or protocol']
+  if (benchmark(key) && (!r.hardware || !r.precision || !r.protocol)) return ['Missing benchmark conditions']
+  if (r.seed == null || !String(r.seed).trim()) return ['Missing seed']
+  if (seedFields.some((k) => r.observed[k] != null && String(r.observed[k]) !== String(r.seed)))
+    return ['Observed seed conflicts with recorded seed']
+  return observationWarnings(r, key)
+}
 export function matchedSeeds(runs, m) {
   const groups = new Map()
   for (const r of runs) {
-    const resolved = r.observed
-    const key = canonical([
-      r.dataset,
-      r.split,
-      r.preprocessing,
-      r.evaluation,
-      r.revision,
-      r.metricVersions?.[m.key] ?? 1,
-      resolved
-        ? Object.fromEntries(
-            Object.entries(resolved).filter(([k]) => !['seed', 'random_seed', 'random_state'].includes(k)),
-          )
-        : r.config,
-      /time|latency|throughput|vram|speed/i.test(m.key) ? [r.hardware, r.precision, r.protocol] : null,
-    ])
+    const key = repeatGroup(r, m.key)
     if (!groups.has(key)) groups.set(key, [])
     groups.get(key).push(r)
   }
@@ -380,27 +457,9 @@ export function matchedSeeds(runs, m) {
       bySeed = new Map()
     for (const r of group) {
       if (r.status !== 'completed') continue
-      if (r.mixedMetrics?.includes(m.key)) {
-        warnings.add('Mixed metric definitions')
-        continue
-      }
-      if (
-        !r.dataset ||
-        !r.split ||
-        !r.preprocessing ||
-        !r.evaluation ||
-        !r.revision ||
-        !Object.keys(r.observed || {}).length
-      ) {
-        warnings.add('Unverified settings or protocol')
-        continue
-      }
-      if (/time|latency|throughput|vram|speed/i.test(m.key) && (!r.hardware || !r.precision || !r.protocol)) {
-        warnings.add('Missing benchmark conditions')
-        continue
-      }
-      if (r.seed == null) {
-        warnings.add('Missing seed')
+      const issues = repeatWarnings(r, m.key)
+      if (issues.length) {
+        for (const issue of issues) warnings.add(issue)
         continue
       }
       if (!finite(score(r, m))) continue
@@ -410,9 +469,10 @@ export function matchedSeeds(runs, m) {
         bySeed.set(key, null)
       } else bySeed.set(key, r)
     }
-    const summary = statistics([...bySeed.values()].filter(Boolean), m)
+    const included = [...bySeed.values()].filter(Boolean)
+    const summary = statistics(included, m)
     if (summary.sd > 0 && summary.sd > Math.abs(summary.mean) * 0.1) warnings.add('SD > 10% of mean')
-    return { group, summary, warnings: [...warnings] }
+    return { group, included, summary, warnings: [...warnings] }
   })
 }
 // Student t quantiles at 0.975. Conservative lower-bound degrees of freedom
@@ -511,6 +571,7 @@ export function rowsFor(p, { runs, metrics, checkpoints, x = 'epoch' }) {
       const pt = r.points[i],
         c = match(pt)
       if (allowed && !allowed.has(c?.id)) continue
+      const protocolMismatches = observationMismatches(r, pt)
       for (const m of definitions) {
         const key = m.key
         if (m.group && m.group !== r.experiment) continue
@@ -538,6 +599,7 @@ export function rowsFor(p, { runs, metrics, checkpoints, x = 'epoch' }) {
                 ? 'measured'
                 : 'non-finite',
           index: i,
+          protocolMismatches,
         })
       }
     }

@@ -1243,7 +1243,7 @@ export function Backups() {
                       <div className="row small">
                         {best(r, m)?.id === c.id && <span className="tag">Best</span>}
                         {latest(r)?.id === c.id && <span className="muted">Latest</span>}
-                        {format(exact(r, c, m.key), m)}
+                        {format(exact(r, c, m), m)}
                       </div>
                     </div>
                   ))}

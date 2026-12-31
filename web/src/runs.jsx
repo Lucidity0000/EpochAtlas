@@ -1,4 +1,5 @@
 import { tensorBoardExport } from '../../core/interchange.mjs'
+import { metricFrontier } from '../../core/advanced.mjs'
 import { Artifact } from './Artifact.jsx'
 import { Differences } from './Comparison.jsx'
 import React, { useState, useRef, useEffect } from 'react'
@@ -352,7 +353,7 @@ export function Runs() {
                         c.brief || 'Epoch ' + (c.epoch ?? '—'),
                         ...view.columns.map((k) =>
                           k === 'metric'
-                            ? format(exact(r, c, m.key), m)
+                            ? format(exact(r, c, m), m)
                             : k === 'status'
                               ? c.complete
                                 ? 'Complete'
@@ -645,7 +646,7 @@ export function Checkpoints({ run }) {
               </button>
               {star(r, act, c)}
             </>,
-            format(exact(r, c, key), m),
+            format(exact(r, c, m), m),
             bytes(c.files.reduce((a, b) => a + b.size, 0)),
             [
               ...new Set(c.files.flatMap((f) => [label(f.status), ...(f.verified ? ['Verified copy'] : [])])),
@@ -673,7 +674,7 @@ export function Checkpoints({ run }) {
             headers={['Checkpoint', ...p.metrics.map((m) => m.name)]}
             rows={groups
               .filter(({ c }) => selected.includes(c.id))
-              .map(({ c, r }) => [c.id, ...p.metrics.map((m) => format(exact(r, c, m.key), m))])}
+              .map(({ c, r }) => [c.id, ...p.metrics.map((m) => format(exact(r, c, m), m))])}
           />
         </Card>
       )}
@@ -729,7 +730,7 @@ export function CheckpointView() {
       <div className="row wrap">
         {p.metrics.map((m) => (
           <span className="tag" key={m.key}>
-            {m.name} · {format(exact(r, c, m.key), m)}
+            {m.name} · {format(exact(r, c, m), m)}
           </span>
         ))}
       </div>
@@ -742,7 +743,7 @@ export function CheckpointView() {
             <Table
               headers={['Metric', 'Nearby value', 'Step offset · preview only']}
               rows={p.metrics
-                .filter((m) => exact(r, c, m.key) == null)
+                .filter((m) => exact(r, c, m) == null)
                 .map((m) => {
                   const pt = r.points
                     .filter((pt) => finite(pt.step) && finite(pt.values[m.key]))
@@ -1331,13 +1332,12 @@ export function Compare() {
     const measured = constraint === 'disk' ? (totals([r]) ?? NaN) / 1e9 : r[constraint]
     return finite(measured) && measured <= Number(ceiling)
   }
+  const withinLimits = (x) =>
+    allowed(x.id) &&
+    (!threshold ||
+      (finite(x.value) && (m.direction === 'min' ? x.value <= +threshold : x.value >= +threshold)))
   const top = result
-    .filter(
-      (x) =>
-        x.comparable &&
-        allowed(x.id) &&
-        (!threshold || (m.direction === 'min' ? x.value <= +threshold : x.value >= +threshold)),
-    )
+    .filter((x) => x.comparable && withinLimits(x))
     .sort((a, b) => (a.value - b.value) * (m.direction === 'min' ? 1 : -1) || a.id.localeCompare(b.id))[0]
   const groups = tab === 'Repeated seeds' ? matchedSeeds(runs, m) : []
   return (
@@ -1518,14 +1518,22 @@ export function Compare() {
               'Checks',
               '',
             ]}
-            rows={groups.map(({ group: repeats, summary: s, warnings }) => {
+            rows={groups.map(({ group: repeats, included, summary: s, warnings }) => {
               return [
                 <div className="row">
                   {repeats.map((r) => (
                     <RunLink key={r.id} id={r.id} />
                   ))}
                 </div>,
-                repeats.map((r) => (r.seed ?? 'Missing') + ' · ' + format(score(r, m), m)).join(', '),
+                repeats
+                  .map(
+                    (r) =>
+                      (r.seed ?? 'Missing') +
+                      ' · ' +
+                      format(score(r, m), m) +
+                      (included.includes(r) ? '' : ' (excluded)'),
+                  )
+                  .join(', '),
                 s.n + ' / ' + repeats.filter((r) => r.status === 'failed').length,
                 format(s.mean, m),
                 format(s.sd, m),
@@ -1543,25 +1551,31 @@ export function Compare() {
         </Card>
       )}
       {tab === 'Predictions' && <PredictionDiff />}
-      {tab === 'Trade-offs' && <Tradeoffs runs={runs.filter((r, i) => result[i].comparable)} m={m} />}
+      {tab === 'Trade-offs' && (
+        <Tradeoffs
+          runs={runs.filter((r, i) => withinLimits(result[i]))}
+          m={m}
+          baseline={base}
+          window={+window}
+        />
+      )}
     </>
   )
 }
-function Tradeoffs({ runs, m }) {
+function Tradeoffs({ runs, m, baseline, window }) {
   const { p } = useApp(),
-    [second, set] = useState(p.metrics.find((x) => x.key !== m.key)?.key || m.key),
-    n = metric(p, second)
-  const stats = runs
-    .map((r) => ({ id: r.id, x: score(r, m), y: score(r, n) }))
-    .filter((o) => finite(o.x) && finite(o.y))
-  const prefer = (x, y, m) => (m.direction === 'min' ? y - x : x - y)
+    [second, set] = useState(''),
+    options = p.metrics.filter((x) => x.key !== m.key),
+    n = options.find((x) => x.key === second) || options[0]
+  if (!n) return <Empty>Add a second metric to compare trade-offs.</Empty>
+  const stats = metricFrontier(p, runs, baseline, m, n, window)
   return (
     <Card
       title="Pareto frontier"
       actions={
         <Select
-          options={p.metrics.map((m) => [m.key, m.name])}
-          value={second}
+          options={options.map((m) => [m.key, m.name])}
+          value={n.key}
           onChange={(e) => set(e.target.value)}
         />
       }
@@ -1576,11 +1590,7 @@ function Tradeoffs({ runs, m }) {
           a.id,
           format(a.x, m),
           format(a.y, n),
-          stats.some(
-            (b) => prefer(b.x, a.x, m) >= 0 && prefer(b.y, a.y, n) >= 0 && (b.x !== a.x || b.y !== a.y),
-          )
-            ? 'Dominated'
-            : 'Frontier',
+          a.issues.length ? 'Excluded · ' + a.issues.join(' · ') : a.dominated ? 'Dominated' : 'Frontier',
         ])}
       />
     </Card>

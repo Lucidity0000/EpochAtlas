@@ -48,7 +48,7 @@ export function cite(p, e) {
     const m = metric(p, e.key)
     const groups = matchedSeeds(runs, m)
     if (groups.length !== 1 || !groups[0].summary.n) throw Error('No matched observations')
-    const { summary, warnings } = groups[0]
+    const { summary, warnings, included } = groups[0]
     return {
       ...ref,
       kind: e.kind,
@@ -58,7 +58,13 @@ export function cite(p, e) {
       method: 'Student t · 95%',
       summary,
       warnings,
-      measurements: runs.map((r) => ({ id: r.id, seed: r.seed, status: r.status, value: score(r, m) })),
+      measurements: runs.map((r) => ({
+        id: r.id,
+        seed: r.seed,
+        status: r.status,
+        value: score(r, m),
+        included: included.includes(r),
+      })),
     }
   }
   if (!e.metric) return ref

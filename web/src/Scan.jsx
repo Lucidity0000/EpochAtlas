@@ -182,6 +182,12 @@ function ReviewRun({ run, selected, choose, edit, change, candidates }) {
           {m}
         </div>
       ))}
+      {!!run.formulaConflicts?.length && (
+        <div className="small scan-path warn">
+          Raw columns conflict with calculated metrics ({run.formulaConflicts.join(', ')}). Go back to Column
+          mapping and assign new keys, or deselect this run.
+        </div>
+      )}
       {selected && (
         <details className="scan-details">
           <summary>Review associations</summary>
@@ -372,6 +378,7 @@ export function Scan() {
       )
     : []
   const selectedIds = new Set(selected)
+  const blocked = ready && scan.runs.some((r) => selectedIds.has(r.id) && r.formulaConflicts?.length)
   const running = scan?.state === 'scanning' || scan?.state === 'paused'
   const catalogEstimate = ready
     ? scan.runs.filter((r) => selectedIds.has(r.id)).reduce((v, r) => v + r.catalogBytes, 0)
@@ -491,6 +498,11 @@ export function Scan() {
                 {bytes(bytesSelected)} referenced · About {bytes(catalogEstimate)} of catalog data · No model
                 copies or uploads.
               </p>
+              {blocked && (
+                <p className="warn" role="alert">
+                  Resolve calculated metric conflicts or deselect the affected runs to import.
+                </p>
+              )}
               {scan.runs.length > 25 && (
                 <div className="row wrap">
                   <input
@@ -573,7 +585,7 @@ export function Scan() {
               </Btn>
             )}
             {ready && (
-              <Btn icon={Check} disabled={busy || !selected.length} tone="primary" onClick={save}>
+              <Btn icon={Check} disabled={busy || !selected.length || blocked} tone="primary" onClick={save}>
                 {busy ? 'Checking files…' : 'Import selected runs'}
               </Btn>
             )}

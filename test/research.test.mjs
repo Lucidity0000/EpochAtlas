@@ -172,12 +172,22 @@ test('Queue and collect two real checkpoint evaluations on a shared protocol, pr
     writeFileSync(output, valid)
     const final = await ctx.dispatch('evaluation.collect', entry)
     assert.equal(final.result.score, (await ctx.dispatch('evaluation.collect', entry)).result.score)
+    if (!ids.length) {
+      const edited = await ctx.dispatch('metric', { key: 'prompt_exact_match', precision: 3 })
+      assert.equal(edited.source, 'Evaluation')
+      // A prior release could already have saved the editor as the source.
+      ctx.edit((p) => {
+        metric(p, 'prompt_exact_match').source = 'Researcher'
+      })
+    }
     ids.push(entry.run)
     results.push(await ctx.dispatch('evaluation.results', entry))
   }
   const p = ctx.read()
   assert.equal(p.runs.find((r) => r.id === train.id).points.length, 20)
   assert.equal(p.runs.find((r) => r.id === ids[1]).points.length, 1)
+  assert.equal(metric(p, 'prompt_exact_match').precision, 3)
+  assert.equal(metric(p, 'prompt_exact_match').source, 'Evaluation')
   assert.equal(compare(p, ids, ids[0], 'prompt_exact_match')[1].comparable, true)
   assert.ok(predictions(...results).every((row) => row.status !== 'Unmatched'))
 })

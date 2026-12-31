@@ -2,6 +2,7 @@
 // paths, permissions, local jobs, launch commands, settings or authentication.
 import { randomUUID } from 'node:crypto'
 import { readVerified, getStore, hash, PART, requireThat as check } from './archive-store.mjs'
+import { validMetricKey, validMetricValue } from './measurements.mjs'
 
 const digest = (x) => hash(JSON.stringify(x))
 const validID = (v) =>
@@ -78,6 +79,66 @@ async function readReport(store, a) {
   check(report.project && Array.isArray(report.runs) && Array.isArray(report.notes), 'Invalid project report')
   return report
 }
+// Portable declarations bound the capabilities a newly available copy can restore.
+export function refreshPortableCheckpoint(cp) {
+  if (!cp.declared) return
+  cp.missing = cp.files
+    .filter((f) => !(f.status === 'drive' && f.archive) && !(f.status === 'local' && f.path))
+    .map((f) => f.name || f.id)
+  cp.complete = cp.declared.complete && !cp.missing.length && cp.files.some((f) => f.role === 'weights')
+  cp.resumable = cp.complete && cp.declared.resumable && cp.files.some((f) => f.role === 'state')
+  cp.inference = cp.complete && cp.declared.inference
+}
+function metricKey(key) {
+  // Older catalogs also accepted record IDs up to 180 characters.
+  check(validMetricKey(key) || validID(key), 'Invalid portable metric key')
+  return key
+}
+function versions(record) {
+  return Object.fromEntries(
+    Object.entries(record).map(([key, version]) => {
+      check(Number.isSafeInteger(version) && version > 0, 'Invalid portable metric version')
+      return [metricKey(key), version]
+    }),
+  )
+}
+function pointRecord(q, reviewed) {
+  const mismatches = q.protocolMismatches ?? []
+  check(
+    Array.isArray(mismatches) &&
+      mismatches.every((key) => ['dataset', 'split', 'evaluation', 'unknown'].includes(key)),
+    'Invalid observation protocol',
+  )
+  return {
+    ...only(q, 'id step time epoch checkpoint'),
+    ...(size(q.sourceIndex) ? { sourceIndex: q.sourceIndex } : {}),
+    ...(Number.isFinite(q.elapsed) ? { elapsed: q.elapsed } : {}),
+    ...(q.stale === true ? { stale: true } : {}),
+    ...(q.versions ? { versions: versions(q.versions) } : {}),
+    protocolMismatches: reviewed ? [...new Set(mismatches)] : ['unknown'],
+    values: Object.fromEntries(
+      Object.entries(q.values || {}).map(([key, value]) => {
+        check(validMetricValue(value), 'Invalid portable measurement')
+        return [metricKey(key), value]
+      }),
+    ),
+  }
+}
+function mergeFiles(files, incoming, includeMissing) {
+  const byId = new Map(files.map((f) => [f.id, f]))
+  for (const f of incoming) {
+    const prev = byId.get(f.id)
+    if (!prev) {
+      if (includeMissing || f.status === 'drive') {
+        files.push(f)
+        byId.set(f.id, f)
+      }
+      continue
+    }
+    if (prev.sha256 && f.sha256) check(prev.sha256 === f.sha256, 'Conflicting file content for ' + f.id)
+    if (f.status === 'drive' && prev.status === 'missing' && prev.sha256 === f.sha256) Object.assign(prev, f)
+  }
+}
 function runRecord(raw, archives) {
   check(validID(raw.id) && Array.isArray(raw.checkpoints) && Array.isArray(raw.points), 'Invalid run')
   const run = {
@@ -93,37 +154,38 @@ function runRecord(raw, archives) {
     location: 'Archive',
     files: [],
     checkpoints: [],
-    points: raw.points.map((q) => ({
-      ...only(q, 'id step time epoch checkpoint'),
-      values: Object.fromEntries(
-        Object.entries(q.values || {}).filter(
-          ([k, v]) =>
-            validID(k) && (v == null || Number.isFinite(v) || ['NaN', 'Infinity', '-Infinity'].includes(v)),
-        ),
-      ),
-    })),
+    ...(raw.metricVersions ? { metricVersions: versions(raw.metricVersions) } : {}),
+    ...(raw.mixedMetrics ? { mixedMetrics: entries(raw.mixedMetrics).map(metricKey) } : {}),
+    points: raw.points.map((q) => pointRecord(q, raw.observationProtocol === 1)),
     dependencies: entries(raw.dependencies).filter(validID),
   }
   if (!['completed', 'failed', 'interrupted', 'canceled'].includes(run.status)) run.status = 'interrupted'
+  const byCheckpoint = new Map()
+  const shared = []
+  for (const archive of archives) {
+    for (const f of archive.files) {
+      if (f.run !== run.id || f.role === 'report') continue
+      const file = {
+        ...only(f, 'id role size name sha256'),
+        archive: archive.id,
+        remoteId: archive.object.id,
+        status: 'drive',
+      }
+      if (f.runShared === true && ['config', 'tokenizer'].includes(f.role)) shared.push(file)
+      else {
+        if (!byCheckpoint.has(f.checkpoint)) byCheckpoint.set(f.checkpoint, [])
+        byCheckpoint.get(f.checkpoint).push(file)
+      }
+    }
+  }
+  mergeFiles(run.files, shared)
   for (const c of raw.checkpoints) {
     check(validID(c.id), 'Invalid checkpoint ID')
-    const matches = archives.flatMap((archive) =>
-      archive.files
-        .filter((f) => f.checkpoint === c.id && f.run === run.id && f.role !== 'report')
-        .map((f) => ({
-          ...only(f, 'id role size name sha256'),
-          archive: archive.id,
-          remoteId: archive.object.id,
-          status: 'drive',
-        })),
-    )
-    const referenced = entries(c.files)
+    const files = entries(c.files)
       .filter((f) => validID(f.id) && size(f.size))
       .map((f) => ({ ...only(f, 'id role size name sha256'), status: 'missing' }))
-    const files = [...new Map([...referenced, ...matches].map((f) => [f.id, f])).values()]
-    const hasWeights = files.some((f) => f.role === 'weights' && f.status === 'drive')
-    const complete = !!c.complete && hasWeights && files.every((f) => f.status === 'drive')
-    run.checkpoints.push({
+    mergeFiles(files, byCheckpoint.get(c.id) || [])
+    const cp = {
       ...only(c, 'id step epoch'),
       declared: {
         complete: c.complete === true,
@@ -133,12 +195,10 @@ function runRecord(raw, archives) {
       brief: text(c.brief),
       files,
       dependencies: entries(c.dependencies).filter(validID),
-      complete,
-      resumable: complete && !!c.resumable && files.some((f) => f.role === 'state'),
-      inference: complete && c.inference === true,
-      missing: files.filter((f) => f.status === 'missing').map((f) => f.name),
       source: 'Archive manifest',
-    })
+    }
+    refreshPortableCheckpoint(cp)
+    run.checkpoints.push(cp)
   }
   return run
 }
@@ -173,23 +233,106 @@ function conflict(p, type, local, remote) {
   if (p.portable.conflicts.some((c) => c.id === key)) return
   p.portable.conflicts.push({ id: key, kind: type, local, remote, created: new Date().toISOString() })
 }
+// Both a receipt and a synced revision can overlap an earlier selection. A
+// repeated scalar without an ID is significant, so match occurrences one for
+// one against the original set rather than deduplicating the incoming series.
+function pointKey(q) {
+  if (q.id) return 'id:' + q.id
+  const values = Object.keys(q.values)
+    .sort()
+    .map((key) => [key, q.values[key]])
+  return digest([q.step, q.epoch, q.time, q.checkpoint, values])
+}
+function takePrior(prior, q, portable) {
+  const exact = prior.get(pointKey(q))?.pop()
+  if (exact || q.id || !portable) return exact
+  // RC2 dropped tracker keys from anonymous rows. Only repair an unreviewed
+  // row matching the exact subset its reader would have retained.
+  const keys = Object.keys(q.values)
+  if (keys.every(validID)) return
+  const values = Object.fromEntries(keys.filter(validID).map((k) => [k, q.values[k]]))
+  const candidates = prior.get(pointKey({ ...q, values }))
+  const legacy = candidates?.at(-1)
+  if (legacy && (!legacy.protocolMismatches || legacy.protocolMismatches.includes('unknown')))
+    return candidates.pop()
+}
+
+function restoreSourceOrder(run, notes) {
+  // Never infer recording order from epoch, which can repeat or reset.
+  const rows = run.points
+  if (
+    !rows.every((pt) => size(pt.sourceIndex)) ||
+    !rows.some((pt, i) => i && pt.sourceIndex < rows[i - 1].sourceIndex)
+  )
+    return
+  const sorted = rows.toSorted((a, b) => a.sourceIndex - b.sourceIndex)
+  const positions = new Map(sorted.map((pt, i) => [pt, i]))
+  for (const note of notes) {
+    for (const e of note.evidence || []) {
+      if (e.run_id === run.id && size(e.observationIndex) && e.observationIndex < rows.length)
+        e.observationIndex = positions.get(rows[e.observationIndex])
+    }
+  }
+  run.points = sorted
+}
+
+function mergeObservations(local, incoming, notes) {
+  const portable = local.source === 'Portable catalog'
+  // Each observation was checked against its own source run. A later
+  // receipt can have different headers while the retained run stays local.
+  const changed = ['dataset', 'split', 'evaluation'].filter((field) => local[field] !== incoming[field])
+  if (local.preprocessing !== incoming.preprocessing) changed.push('unknown')
+  // Consume matches in source order, including equal readings with distinct evidence.
+  const prior = Map.groupBy(local.points.toReversed(), pointKey)
+  for (const q of incoming.points) {
+    const match = takePrior(prior, q, portable)
+    if (!match) {
+      if (changed.length) q.protocolMismatches = [...new Set([...q.protocolMismatches, ...changed])]
+      local.points.push(q)
+      continue
+    }
+    if (!portable) continue
+    // A newer export may supply evidence or SDK keys omitted by an older
+    // reader. Preserve all existing observations and never rewrite scores.
+    for (const [key, value] of Object.entries(q.values))
+      if (!Object.hasOwn(match.values, key)) match.values[key] = value
+    if (q.stale) match.stale = true
+    if (q.versions) match.versions = { ...q.versions, ...match.versions }
+    if (Number.isFinite(q.elapsed)) match.elapsed ??= q.elapsed
+    if (size(q.sourceIndex)) match.sourceIndex ??= q.sourceIndex
+    if (!q.protocolMismatches.includes('unknown')) {
+      const retained = (match.protocolMismatches || []).filter((field) => field !== 'unknown')
+      match.protocolMismatches = [...new Set([...retained, ...q.protocolMismatches, ...changed])]
+    }
+  }
+  if (portable) restoreSourceOrder(local, notes)
+  const mixed = new Set([...(local.mixedMetrics || []), ...(incoming.mixedMetrics || [])])
+  for (const [key, version] of Object.entries(incoming.metricVersions || {})) {
+    const previous = local.metricVersions?.[key]
+    if (previous != null && previous !== version) mixed.add(key)
+    else if (local.source === 'Portable catalog') (local.metricVersions ??= {})[key] = version
+  }
+  if (mixed.size) local.mixedMetrics = [...mixed]
+}
 function merge(p, snapshot) {
   const { main, archives, report } = snapshot
   sameLineage(p, main.project)
   const fresh = !p.runs.length && !p.notes.length
   p.portable ||= { origin: main.project, revisions: [], conflicts: [] }
-  if (p.portable.revisions.includes(main.id)) return
+  // Explicitly importing an old receipt again can repair missing measurements.
+  // Only refresh existing observations and immutable file references on replay.
+  const replay = p.portable.revisions.includes(main.id)
   for (const a of archives) {
     const prior = p.archives.find((z) => z.id === a.id)
     if (prior) check(prior.object.sha256 === a.object.sha256, 'Contradictory archive IDs')
     else p.archives.push(a)
   }
-  if (fresh) {
+  if (fresh && !replay) {
     for (const k of ['objective', 'brief', 'next', 'metric', 'baseline'])
       if (text(report.project[k])) p[k] = report.project[k]
   }
   for (const metric of entries(report.metrics)) {
-    if (!validID(metric.key)) continue
+    metricKey(metric.key)
     const safe = {
       key: metric.key,
       name: text(metric.name) || metric.key,
@@ -204,12 +347,14 @@ function merge(p, snapshot) {
     }
     const i = p.metrics.findIndex((m) => m.key === metric.key)
     if (i < 0) p.metrics.push(safe)
-    else if (fresh) p.metrics[i] = safe
+    else if (fresh && !replay) p.metrics[i] = safe
   }
   for (const raw of report.runs) {
     const run = runRecord(raw, archives)
     const local = p.runs.find((r) => r.id === run.id)
+    if (local) mergeObservations(local, run, p.notes)
     if (!local) {
+      if (replay) continue
       check(
         !p.runs.some((r) => r.checkpoints.some((c) => run.checkpoints.some((d) => c.id === d.id))),
         'Duplicate checkpoint ID in another run',
@@ -217,21 +362,25 @@ function merge(p, snapshot) {
       p.runs.push(run)
       continue
     }
-    if (local.brief !== run.brief && local.brief && run.brief)
+    mergeFiles(local.files, run.files)
+    if (!replay && local.brief !== run.brief && local.brief && run.brief)
       conflict(p, 'brief', only(local, 'id brief'), only(run, 'id brief'))
     for (const c of run.checkpoints) {
       const existing = local.checkpoints.find((x) => x.id === c.id)
       if (!existing) {
+        if (replay) continue
+        check(
+          !p.runs.some((r) => r !== local && r.checkpoints.some((d) => d.id === c.id)),
+          'Duplicate checkpoint ID in another run',
+        )
         local.checkpoints.push(c)
         continue
       }
-      for (const f of c.files.filter((f) => f.status === 'drive')) {
-        const prev = existing.files.find((z) => z.id === f.id)
-        if (prev?.status === 'missing' && prev.sha256 === f.sha256) Object.assign(prev, f)
-        else if (!prev) existing.files.push(f)
-      }
+      mergeFiles(existing.files, c.files, !!existing.declared)
+      refreshPortableCheckpoint(existing)
     }
   }
+  if (replay) return
   for (const raw of report.notes) {
     const note = noteRecord(raw)
     if (note.subject === main.project) note.subject = p.id
@@ -251,7 +400,7 @@ function merge(p, snapshot) {
       x: text(plot.x) || 'epoch',
       runs: entries(plot.runs).filter(validID),
       checkpoints: plot.checkpoints ? entries(plot.checkpoints).filter(validID) : undefined,
-      metrics: entries(plot.metrics).filter(validID),
+      metrics: entries(plot.metrics).map(metricKey),
       created: text(plot.created),
     })
   }

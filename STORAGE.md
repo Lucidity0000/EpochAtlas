@@ -10,6 +10,13 @@
 
 EpochAtlas preserves run and checkpoint IDs, parent links, observations, selected scalar settings, questions, journal revisions, resolvable evidence and line, bar and scatter plots. Frozen plots retain their stored measurements. Original commands, logs, private records, approvals and backup credentials stay in the source. Open attempts are historical snapshots. Imported files are offline and cannot be used to resume a job. Scan the original data folders separately to verify files. Keep the source for separate evaluations, unsupported plots and other omitted records. Check free text, filenames and metric definitions before enabling agent access or sharing.
 
+## Check existing archives after upgrading
+
+1. If you backed up a parent checkpoint and a dependent child together in RC1 or RC2, check the archived state files for **each** checkpoint before removing any local copy. A verified older archive can lack the parent’s state. Create a new full backup from the original files if needed. Verification cannot recover bytes that were never uploaded.
+2. If an earlier receipt import omitted measurements, preview and import the original receipts again. RC3 merges their observations and preserves the values already present. New receipts record the original order of observations. If older receipts were imported out of order, sync from the original catalog or check the latest score and rolling windows there. After restoring an earlier synced checkpoint, use **Map local files** if the catalog still marks a verified local copy as missing.
+3. A selective restore from a new backup includes shared run configs and tokenizers. For older backups, restore the whole archive if you no longer have the original catalog. Earlier receipts can associate shared files with just the first checkpoint.
+4. Upgrade linked devices together, then sync from the original catalog first. Earlier exports omitted observation-level comparison checks. A replica with unknown protocol evidence stays out of the ranking until the original supplies that evidence. Use the original data to review older results before sharing.
+
 ## Make a verified backup
 
 1. Open **Drive backups**. Select a run or individual checkpoints. A preview does not write files. The sample project uses fictional model files. Select **Report only** to try a real backup of its measurements.
@@ -57,7 +64,7 @@ Synchronization uses append-only, checksummed revisions up to 64 MiB of metadata
 
 **Migrate** copies selected complete, verified local checkpoints and their known checkpoint dependencies into a new directory. Review related scripts and the exact path mapping. Avoid active jobs and synchronized locations. The app compares the source and destination by hash before switching the catalog references in one transaction. A failure or cancellation leaves originals intact and can leave partial destination files. **Roll back** verifies original contents before switching back. Both copies remain available. Migrate each group once while its history retains an extra copy. External scripts, untracked dependencies and training commands are never rewritten.
 
-**Cleanup preview** estimates potential savings after independent removal. Eligible groups must pass protection checks and have a verified backup. **Quarantine** moves originals to private sibling directories after rechecking local identity, active work and archived contents. It changes the original paths and releases **zero bytes**. Use **Undo** before reusing those paths. Never quarantine synchronized folders or files in use by external software. The app cannot detect all synchronization providers or external writers.
+**Cleanup preview** estimates potential savings after independent removal. Eligible groups must pass protection checks and have a verified backup. The best score uses the metric’s checkpoint aggregation and protects all tied winners. **Quarantine** rechecks other projects in this catalog, local identity, active work and archived contents before moving each original to a private sibling directory. It changes the original paths and releases **zero bytes**. Use **Undo** before reusing those paths. Never quarantine synchronized folders or files in use by external software. The app cannot detect all synchronization providers or external writers.
 
 ## Optional managed offload
 

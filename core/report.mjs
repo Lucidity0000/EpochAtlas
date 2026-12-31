@@ -35,6 +35,7 @@ function field(settings, key) {
   return candidateSettings([{ config: { [key]: value } }]).length ? value : undefined
 }
 export function reportChoices(p, q, rows) {
+  if (q.frozen) return { runs: [], notes: [], settings: [], links: [] }
   const runs = p.runs.filter((r) => q.runs.includes(r.id))
   const checkpoints = new Set(rows.map((d) => d.checkpoint).filter(Boolean))
   const superseded = new Set(p.notes.map((n) => n.supersedes))
@@ -58,7 +59,8 @@ export function reportChoices(p, q, rows) {
           if (driveURL.test(url)) links.push({ id: f.id, checkpoint: cp.id, url })
         }
       }
-  return { runs, notes, settings: candidateSettings(runs), links }
+  const privateBrief = p.notes.some((n) => n.private && (n.id === p.featured || n.text === p.brief))
+  return { runs, notes, settings: candidateSettings(runs), links, brief: privateBrief ? undefined : p.brief }
 }
 function table(headers, rows) {
   return (
@@ -69,22 +71,49 @@ function table(headers, rows) {
     '</tbody></table></div>'
   )
 }
+// A report may choose a different baseline after a figure is frozen. Save
+// which runs shared each protocol field without copying its private value.
+export function freezeComparisonRuns(p, q) {
+  const classes = new Map()
+  const fields = ['dataset', 'split', 'preprocessing', 'evaluation', 'hardware', 'precision', 'protocol']
+  return p.runs
+    .filter((r) => q.runs.includes(r.id))
+    .map((r) => {
+      const run = {
+        id: r.id,
+        status: r.status,
+        metricVersions: Object.fromEntries(q.metrics.map((key) => [key, r.metricVersions?.[key] ?? 1])),
+        mixedMetrics: q.metrics.filter((key) => r.mixedMetrics?.includes(key)),
+      }
+      if (p.metrics.some((m) => m.group && m.group === r.experiment && q.metrics.includes(m.key)))
+        run.experiment = r.experiment
+      for (const field of fields) {
+        if (!r[field]) continue
+        const key = JSON.stringify([field, r[field]])
+        if (!classes.has(key)) classes.set(key, classes.size + 1)
+        run[field] = classes.get(key)
+      }
+      return run
+    })
+}
+
 function comparisonRows(p, q, rows, baseline) {
   const records = []
+  const runs = q.frozen ? q.frozenRuns : p.runs
+  const ids = q.runs.filter((id) => runs.some((r) => r.id === id))
+  const definitions = q.definitions || p.metrics
   for (const key of q.metrics) {
-    const ids = q.runs.filter((id) => p.runs.some((r) => r.id === id))
-    const definitions = q.definitions || p.metrics
     const m = metric({ metrics: definitions }, key)
     const reduced = {
       ...p,
       metrics: definitions,
-      runs: p.runs
+      runs: runs
         .filter((r) => ids.includes(r.id))
         .map((r) => ({
           ...r,
           points: rows
             .filter((d) => d.run === r.id && d.metric === key && finite(d.value))
-            .map((d) => ({ values: { [key]: d.value } })),
+            .map((d) => ({ values: { [key]: d.value }, protocolMismatches: d.protocolMismatches })),
         })),
     }
     for (const row of compare(reduced, ids, baseline, key)) {
@@ -196,11 +225,13 @@ export function reportHTML({ p, q, rows, svg, timestamp }, options = {}) {
   if (options.compare && q.runs.includes(options.baseline)) {
     sections.push(
       heading('Comparison with ' + options.baseline) +
-        '<p>Aggregated over the source observations in this selection.</p>' +
-        table(
-          ['Run', 'Metric', 'Unit', 'Score', 'Change', 'Status'],
-          comparisonRows(p, q, rows, options.baseline),
-        ),
+        (q.frozen && !q.frozenRuns
+          ? '<p>Comparison unavailable. This frozen figure has no saved protocol evidence.</p>'
+          : '<p>Aggregated over the source observations in this selection.</p>' +
+            table(
+              ['Run', 'Metric', 'Unit', 'Score', 'Change', 'Status'],
+              comparisonRows(p, q, rows, options.baseline),
+            )),
     )
   }
   const refs = new Map()

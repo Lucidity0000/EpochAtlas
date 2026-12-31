@@ -1,5 +1,6 @@
 import { cite } from './evidence.mjs'
 import { saveMetric } from './formulas.mjs'
+import { freezeComparisonRuns } from './report.mjs'
 import { connect } from './store.mjs'
 import { findRecords } from './search.mjs'
 import { agentData, prepareAgentSearch } from './agent-data.mjs'
@@ -438,7 +439,9 @@ export function open(home = defaultHome(), desktop) {
         id: id(),
         created: now(),
         author: ctx.actor,
-        ...(a.freeze ? { frozen: rows, definitions: p.metrics } : {}),
+        ...(a.freeze
+          ? { frozen: rows, definitions: p.metrics, frozenRuns: freezeComparisonRuns(p, query) }
+          : {}),
       }
       return edit((q) => {
         q.plots.push(plot)

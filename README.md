@@ -1,6 +1,6 @@
 # EpochAtlas
 
-An offline desktop catalog for existing training folders, new attempts, experiment comparisons and reviewed backups. **Version 1.0.0-rc.2** is an unsigned release candidate for x64. Keep a separate backup of valuable training data. See [verification and limitations](STATUS.md) before using the storage tools.
+An offline desktop catalog for existing training folders, new attempts, experiment comparisons and reviewed backups. **Version 1.0.0-rc.3** is an unsigned release candidate for x64. Keep a separate backup of valuable training data. See [verification and limitations](STATUS.md) before using the storage tools.
 
 The desktop, CLI and Python SDK now use the EpochAtlas name. Existing `mlm` scripts, `MLM_*` variables, the `mlm-wsl` bridge and local catalogs remain compatible. The original project specification retains its working title.
 
@@ -10,15 +10,24 @@ Moving from the Python ML Experiment Manager 0.1 build? [Compare the builds](STA
 
 ![EpochAtlas showing the Transformer Lab example project](docs/EpochAtlas-overview.png)
 
-## What changed in RC2
+## What changed in RC3
+
+- Quarantine rechecks other projects before each move. Selective restores include shared configs and tokenizers. Cleanup protects tied winners using the same checkpoint scores as Compare.
+- Scan previews flag raw columns that would overwrite a formula. Remap the column to keep both values. JSON round trips preserve stale flags and measurement protocol warnings.
+- Full backups include the state of every selected resumable checkpoint, even when a child also depends on it. Restoring a synced checkpoint refreshes its availability.
+- Overlapping receipts merge measurements. Sync preserves metric names such as `val/loss` and carries comparison warnings without copying private observation labels.
+- Quick Plot and Compare use the same checkpoint aggregation. Repeated-seed estimates exclude conflicting runtime seeds. New frozen reports retain the evidence needed for comparisons.
+- Pausing a batch withdraws automatic starts that are still preparing. Remote jobs stay separate across scheduler endpoints, and reconnecting preserves unresolved submission checks.
+
+**Before upgrading from RC1 or RC2**, finish or cancel active work, save a catalog snapshot in Settings, close all clients and keep your existing backups. RC3 opens the same catalog. [Review older backups and synced records](STORAGE.md#check-existing-archives-after-upgrading). If you used multiple schedulers on one host, check earlier job links against the scheduler histories. RC3 cannot separate measurements already combined in one run.
+
+## Features introduced in RC2
 
 - Find runs, checkpoints, files, notes, plots and metrics across projects with **Ctrl+K**. Return to your last view when switching projects.
 - Follow a result from the overview to its exact checkpoint. Open **GPU time** for per-run costs and **Projects** for local storage by volume.
 - Compare selected checkpoints, switch archive modes and review estimated bytes without losing a chart selection. Annotate a specific measurement even when several share the same epoch.
 - Save, pin, freeze and export all four advanced charts. Keep original scores, units and eligibility decisions in a frozen figure.
 - Approved local commands keep recording when their launching client exits. Use `mlm run --human --detach` to return immediately. An explicit cancellation still stops the command.
-
-**Upgrading from EpochAtlas RC1** uses the existing catalog. Finish or cancel active work, save a catalog snapshot in Settings, close all clients and install the new release. Keep your earlier backup if you plan to go back to RC1, which cannot interpret all RC2 figures. The Python ML Experiment Manager uses a different format and has a separate [reviewed import](STORAGE.md#bring-over-an-ml-experiment-manager-01-project).
 
 ## Start the desktop
 

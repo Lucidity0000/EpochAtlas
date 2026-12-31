@@ -79,6 +79,8 @@ test('UI-02 · dashboard links refer to exact observations and rank ties by run 
     assert.equal(evidenceCheckpoint(p, r, { ...e, ...mismatch }), undefined)
   r.points.push({ ...r.points.find((pt) => pt.epoch === 75), values: { val_accuracy: 94.6 } })
   assert.equal(evidenceCheckpoint(p, r, e), undefined)
+  assert.equal(resultCheckpoint(r, m).id, 'R006-E75')
+  r.points.push({ checkpoint: 'R006-E100', epoch: 100, values: { val_accuracy: 94.8 } })
   assert.equal(resultCheckpoint(r, m), undefined)
   p.runs.push({ ...r, id: 'R001' })
   assert.equal(rank(p)[0].id, 'R001')

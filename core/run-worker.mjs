@@ -17,7 +17,7 @@ function reply(value) {
 }
 
 if (process.send)
-  process.once('message', async ({ home, project, actor, client, id, wait, command }) => {
+  process.once('message', async ({ home, project, actor, client, id, wait, command, batchId }) => {
     let catalog
     const controller = new AbortController()
     const interrupt = (message) => {
@@ -27,9 +27,10 @@ if (process.send)
     try {
       catalog = open(home)
       const ctx = catalog.context(project, true, actor, client)
-      const result = await recordCommand(ctx, id, command, controller.signal, (run) => {
+      const ready = (run) => {
         if (!wait) void reply({ run })
-      })
+      }
+      const result = await recordCommand(ctx, id, command, controller.signal, ready, batchId)
       if (wait) await reply({ run: result.id, check: result.check })
     } catch (e) {
       await reply({ error: scrub(e.message) })

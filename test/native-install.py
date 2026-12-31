@@ -12,35 +12,43 @@ import time
 from packaged import packaged_cli, verify
 
 
-# Pin the public RC1 packages independently of the current build artifacts.
-PREVIOUS = "https://github.com/Lucidity0000/EpochAtlas/releases/download/v1.0.0-rc.1/"
+# Pin published packages independently of the current build artifacts.
+RELEASES = "https://github.com/Lucidity0000/EpochAtlas/releases/download"
 SHA256 = {
-    "EpochAtlas-Windows-x64-Setup.exe": "55754a1259c2364ba9ea83c91a4c9eecbfd48eb35c5147aa554db5fc14f2ce24",
-    "EpochAtlas-Ubuntu-amd64.deb": "6ab3bb6733693c423d22b6a96994e6c4cfcf5f24edf2ee41d933b14b3342efe8",
+    "1.0.0-rc.1": {
+        "EpochAtlas-Windows-x64-Setup.exe": "55754a1259c2364ba9ea83c91a4c9eecbfd48eb35c5147aa554db5fc14f2ce24",
+        "EpochAtlas-Ubuntu-amd64.deb": "6ab3bb6733693c423d22b6a96994e6c4cfcf5f24edf2ee41d933b14b3342efe8",
+    },
+    "1.0.0-rc.2": {
+        "EpochAtlas-Windows-x64-Setup.exe": "d1de6d4b169a677ea70c3928a02d8bd0a85e82a0ee9fefdeb0dd788fb7234b17",
+        "EpochAtlas-Ubuntu-amd64.deb": "11ceabd3ed76a7e5d4c22b5434a2db70534ca1df6ba60665d184a5496ed6b0e3",
+    },
 }
 
 
-def previous_installer(folder, name):
+def previous_installer(folder, version, name):
     folder.mkdir()
     path = folder / name
     invoke("curl.exe" if sys.platform == "win32" else "curl",
            "--proto", "=https", "--proto-redir", "=https", "--fail", "--location",
-           "--silent", "--show-error", "--retry", "3", "-o", path, PREVIOUS + name)
-    if sha256(path.read_bytes()).hexdigest() != SHA256[name]:
-        raise RuntimeError("RC1 installer checksum mismatch")
+           "--silent", "--show-error", "--retry", "3", "-o", path, f"{RELEASES}/v{version}/{name}")
+    if sha256(path.read_bytes()).hexdigest() != SHA256[version][name]:
+        raise RuntimeError(f"{version} installer checksum mismatch")
     return path.resolve()
 
 
-def verify_upgrade(root, home, install_new):
+def verify_upgrade(root, home, previous_version, install_new):
     def version():
         return json.loads((root / "resources/app/package.json").read_text(encoding="utf-8"))["version"]
 
-    assert version() == "1.0.0-rc.1"
-    project = verify(root, home, legacy=True)
+    assert version() == previous_version
+    legacy = previous_version == "1.0.0-rc.1"
+    project = verify(root, home, legacy=legacy)
     call = packaged_cli(root, home)
     figure = call("call", "plot.save", "--project", project, "--human",
                   "--name", "Before upgrade", "--metrics", "val_loss", "--freeze", "--pinned")
-    assert len(figure["frozen"]) == 20
+    # RC2 also records the detached run in the same project.
+    assert len(figure["frozen"]) == (20 if legacy else 40)
     before = call("get", "--human", "--project", project)
     check_catalog(home)
     install_new()
@@ -51,7 +59,7 @@ def verify_upgrade(root, home, install_new):
     assert after["plots"] == before["plots"]
     assert call("call", "catalog.check", "--human")["result"] == "ok"
     check_catalog(home)
-    print("RC1 upgrade preserved CPU run, 20 observations, frozen chart and all checkpoints.")
+    print(f"Upgrade from {previous_version} preserved CPU results, frozen chart and checkpoints.")
 
 
 def checked_installer(folder, filename):
@@ -74,12 +82,13 @@ def check_catalog(home):
         assert db.execute("PRAGMA quick_check").fetchone() == ("ok",)
         docs = db.execute("SELECT data FROM projects").fetchall()
         built = next(p for p in (json.loads(data) for (data,) in docs) if p["name"] == "CPU check")
-        run = next(r for r in built["runs"] if r["experiment"] == "linear")
-        assert run["status"] == "completed"
-        assert len(run["checkpoints"]) == 4
-        for checkpoint in run["checkpoints"]:
-            for f in checkpoint["files"]:
-                assert Path(f["path"]).is_file()
+        assert any(r["experiment"] == "linear" for r in built["runs"])
+        for run in built["runs"]:
+            assert run["status"] == "completed"
+            assert len(run["checkpoints"]) == 4
+            for checkpoint in run["checkpoints"]:
+                for f in checkpoint["files"]:
+                    assert Path(f["path"]).is_file()
     finally:
         db.close()
 
@@ -122,23 +131,27 @@ def main():
             invoke(uninstall, "/S")
         else:
             invoke("sudo", "apt-get", "remove", "-y", "epochatlas")
-        # NSIS launches an uninstaller copy from the temporary directory.
+        # NSIS removes the uninstaller last, after the other application files.
+        pending = [executable, uninstall] if win else [executable]
         deadline = time.monotonic() + 90
-        while executable.exists() and time.monotonic() < deadline:
+        while any(file.exists() for file in pending) and time.monotonic() < deadline:
             time.sleep(0.5)
-        if executable.exists():
-            raise RuntimeError("Uninstall left the application executable behind")
+        if any(file.exists() for file in pending):
+            raise RuntimeError("Uninstall left application files behind")
 
-    previous = previous_installer(package / "previous", installer.name)
     with tempfile.TemporaryDirectory(prefix="EpochAtlas test ") as tmp:
         home = Path(tmp).resolve()
-        upgraded = home / "upgrade Δ"
-        install(previous)
-        try:
-            verify_upgrade(root, upgraded, lambda: install(installer))
-        finally:
-            remove()
-        check_catalog(upgraded)
+        upgrades = []
+        for version in SHA256:
+            previous = previous_installer(package / f"previous-{version}", version, installer.name)
+            upgraded = home / f"upgrade {version} Δ"
+            install(previous)
+            try:
+                verify_upgrade(root, upgraded, version, lambda: install(installer))
+            finally:
+                remove()
+            check_catalog(upgraded)
+            upgrades.append(upgraded)
 
         fresh = home / "fresh Δ"
         install(installer)
@@ -150,8 +163,9 @@ def main():
         finally:
             remove()
         check_catalog(fresh)
-        check_catalog(upgraded)
-        print("Native installer passed. Both catalogs and checkpoint files survived uninstall.")
+        for upgraded in upgrades:
+            check_catalog(upgraded)
+        print("Native installer passed. All catalogs and checkpoint files survived uninstall.")
 
 
 if __name__ == "__main__":
