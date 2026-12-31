@@ -1,6 +1,7 @@
 // The endpoint and credential are bound to one project and never echoed to logs.
 // An encrypted credential survives restart only when the OS vault is available.
 import { randomUUID } from 'node:crypto'
+import { canonical } from './analytics.mjs'
 import { digest, sanitized, scrub } from './recorder.mjs'
 const credentials = new Map()
 const now = () => new Date().toISOString()
@@ -65,10 +66,10 @@ function configure(ctx, a, key) {
     need(/^[A-Za-z0-9_.-]+$/.test(a.user || '') && token, 'Slurm requires a user and token')
   const interval = Math.max(10, Math.min(3600, Number(a.interval) || 30))
   const previous = ctx.read()[key]
-  const namespace = digest(url.href + '\0' + type + '\0' + (a.user || ''))
+  const namespace = (base) => digest(base + '\0' + type + '\0' + (a.user || ''))
   const connection = {
     id,
-    namespace,
+    namespace: namespace(url.href),
     type,
     host: url.host,
     created: now(),
@@ -76,6 +77,14 @@ function configure(ctx, a, key) {
     sealed: store(ctx, id, { url: url.href, token, user: a.user }),
   }
   const result = ctx.edit((p) => {
+    if (scheduler) {
+      // request() strips trailing slashes. Preserve the original namespace if
+      // an older catalog already has jobs under the slash-terminated spelling.
+      const base = url.href.replace(/\/+$/, '')
+      const known = new Set([...(p.remoteJobs || []), ...(p.submissions || [])].map((j) => j.namespace))
+      connection.namespace =
+        [base, base + '/', url.href].map(namespace).find((key) => known.has(key)) ?? namespace(base)
+    }
     p[key] = connection
     if (!scheduler) p.delivery = { sent: [], pending: [], since: connection.created }
     return { id, host: url.host, type, persistent: !!connection.sealed }
@@ -126,8 +135,7 @@ async function request(ctx, c, route, method, payload, send, requestId) {
   need(json && typeof json === 'object' && !json.errors?.length, 'Scheduler rejected the operation')
   return json
 }
-function preview(ctx, a) {
-  const c = ctx.read().scheduler
+function preview(ctx, a, c = ctx.read().scheduler) {
   need(c, 'Connect a scheduler first')
   const secret = unlock(ctx, c)
   const { experiment, spec } = a
@@ -156,26 +164,34 @@ function preview(ctx, a) {
 }
 
 async function submit(ctx, a, send) {
-  const plan = preview(ctx, a),
-    c = ctx.read().scheduler
+  const c = ctx.read().scheduler
+  const plan = preview(ctx, a, c)
   need(
     a.confirm === true && plan.fingerprint === a.fingerprint,
     'Review the current submission before sending',
   )
+  // Approval is connection-specific. A lost response, however, must block
+  // resending the same scheduler request even after credentials are renewed.
+  const requestKey = digest(canonical([c.namespace, plan.body]))
   const item = {
     id: randomUUID(),
     fingerprint: plan.fingerprint,
+    requestKey,
+    namespace: c.namespace,
     name: plan.experiment,
     host: c.host,
     started: now(),
     status: 'submitting',
   }
   ctx.edit((p) => {
+    need(p.scheduler?.id === c.id, 'Review the current submission before sending')
     const items = (p.submissions ??= [])
     need(
-      !items.some(
-        (row) => row.fingerprint === plan.fingerprint && ['submitting', 'unconfirmed'].includes(row.status),
-      ),
+      !items.some((row) => {
+        if (!['submitting', 'unconfirmed'].includes(row.status)) return false
+        // Legacy submissions retained neither the namespace nor the request body.
+        return row.requestKey ? row.requestKey === requestKey : row.host === c.host && row.name === item.name
+      }),
       'Check the previous submission with the scheduler before retrying. Link its job ID to reconcile it.',
     )
     items.unshift(item)
@@ -198,12 +214,17 @@ async function attach(ctx, c, a) {
   need(c && a.confirm === true && validId(a.remoteId), 'Confirm a valid scheduler job ID')
   if (c.type === 'slurm') need(/^\d+$/.test(a.remoteId), 'Slurm requires a numeric job ID')
   const source = ctx.read().submissions?.find((row) => row.id === a.submission)
-  if (a.submission) need(source?.host === c.host, 'Submission host changed')
+  if (a.submission)
+    need(
+      source?.host === c.host && (!source.namespace || source.namespace === c.namespace),
+      'Reconnect the original scheduler to reconcile this submission',
+    )
   const linkId = digest(c.namespace + '\0' + a.remoteId)
   const r = await ctx.dispatch('run.register', {
     experiment: source?.name || a.experiment || a.remoteId,
     host: c.host,
     scheduler: c.type,
+    schedulerNamespace: c.namespace,
     remoteId: a.remoteId,
     eventId: 'link:' + linkId,
     submission: { id: a.submission, source: c.host, spec: sanitized(a.spec || {}), created: now() },
@@ -212,8 +233,7 @@ async function attach(ctx, c, a) {
   return ctx.edit((p) => {
     const links = (p.remoteJobs ??= [])
     const prior = links.find((l) => l.id === linkId)
-    if (prior) return prior
-    const link = {
+    const link = prior || {
       id: linkId,
       run: r.id,
       remoteId: a.remoteId,
@@ -222,11 +242,11 @@ async function attach(ctx, c, a) {
       status: 'submitted',
       created: now(),
     }
-    links.unshift(link)
+    if (!prior) links.unshift(link)
     if (source)
       Object.assign(
         p.submissions.find((row) => row.id === source.id),
-        { status: 'linked', remoteId: a.remoteId, run: r.id },
+        { status: 'linked', remoteId: a.remoteId, run: link.run },
       )
     return link
   })

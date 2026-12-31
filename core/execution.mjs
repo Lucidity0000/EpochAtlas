@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { validMetricKey, validMetricValue } from './measurements.mjs'
 import { remoteAction, serviceRemote } from './remote.mjs'
 import { referenceAction, prepareEnvironment } from './reproduction.mjs'
 import { score, metric as definition } from './analytics.mjs'
@@ -99,6 +100,7 @@ const properties = [
   'repeatReason',
   'remoteId',
   'scheduler',
+  'schedulerNamespace',
   'transferStatus',
   'revision',
   'host',
@@ -109,7 +111,12 @@ function register(p, ctx, a, status = 'running') {
   const prior = previous(p, a)
   if (prior) return prior
   if (a.host && a.remoteId) {
-    const same = p.runs.find((r) => r.host === a.host && r.remoteId === a.remoteId)
+    const same = p.runs.find((r) => {
+      if (r.host !== a.host || r.remoteId !== a.remoteId) return false
+      // Older catalogs stored the scheduler namespace only on the job link.
+      const namespace = r.schedulerNamespace ?? p.remoteJobs?.find((j) => j.run === r.id)?.namespace
+      return namespace === a.schedulerNamespace
+    })
     if (same) {
       receipt(same, a, 'run.register')
       return same
@@ -222,10 +229,8 @@ function metric(p, r, a) {
     }
   }
   for (const [k, value] of Object.entries(values)) {
-    if (!k.trim() || k.length > 160 || ['constructor', '__proto__', 'prototype'].includes(k))
-      throw Error('Invalid metric key')
-    if (value != null && !Number.isFinite(value) && !['NaN', 'Infinity', '-Infinity'].includes(value))
-      throw Error('Use numbers, null or explicit non-finite values for ' + k)
+    if (!validMetricKey(k)) throw Error('Invalid metric key')
+    if (!validMetricValue(value)) throw Error('Use numbers, null or explicit non-finite values for ' + k)
     pt.values[k] = value
     let m = p.metrics.find((m) => m.key === k)
     if (m?.formula) throw Error('Calculated fields are read-only. Record source metrics instead.')
@@ -893,11 +898,11 @@ function monitor(ctx, j, child, started, interrupt, log) {
   })
 }
 
-async function launch(ctx, id, wait, rawCommand) {
+async function launch(ctx, id, wait, { command, batchId } = {}) {
   requireHuman(ctx)
   const p = ctx.metadata()
   const j = job(p, id)
-  if (j.direct && !rawCommand)
+  if (j.direct && !command)
     throw Error('A direct command must be launched from a trusted terminal or the desktop')
   return new Promise((resolve, reject) => {
     // Detached stdio is essential: a waiting CLI or Electron window can
@@ -946,7 +951,8 @@ async function launch(ctx, id, wait, rawCommand) {
         client: ctx.client,
         id: j.id,
         wait,
-        command: rawCommand,
+        command,
+        batchId,
       },
       (error) => {
         if (error) done(error)
@@ -955,15 +961,27 @@ async function launch(ctx, id, wait, rawCommand) {
   })
 }
 
+// Only an automatic start carries a batch ID. Keep the scheduler's original
+// selection through the handoff, even if a client pauses and reviews a new set.
+function batchApproved(p, j, batchId) {
+  return (
+    !p.executionPaused &&
+    j.batchId === batchId &&
+    p.batches?.some((b) => b.id === batchId && b.jobs.includes(j.id))
+  )
+}
+
 // The recorder owns this transaction and revalidates the approval itself.
 // Competing clients can never claim the same job twice.
-export async function recordCommand(ctx, id, rawCommand, interrupt, ready) {
+export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batchId) {
   requireHuman(ctx)
   const recorder = { host: os.hostname(), pid: process.pid, processStamp: processStamp(process.pid) }
   const j = ctx.edit((p) => {
     if (sharedProjects(ctx, p).some((x) => x.wslOperations?.some((item) => item.status === 'running')))
       throw Error('Wait for host maintenance to finish')
     const j = job(p, id)
+    if (batchId && (j.status !== 'queued' || !batchApproved(p, j, batchId)))
+      throw Error('Queue approval was withdrawn')
     if (j.approvalHash && j.approvalHash !== jobFingerprint(j))
       throw Error('The approved launch has changed. Review it again.')
     if (!['queued', 'paused'].includes(j.status)) throw Error('Only approved queued jobs can start')
@@ -988,12 +1006,8 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready) {
     const wanted = check.reservedBytes + check.bytes
     if (wanted > Math.min(telemetry.freeBytes ?? 0, settings.diskBudget ?? Infinity))
       throw Error('Insufficient disk capacity. Review the queue.')
-    if (job(ctx.read(), j.id).status !== 'starting') throw Error('Canceled before launch')
-    await fsp.mkdir(j.output, { mode: 0o700 })
     const config = path.join(path.dirname(j.output), 'config.json')
-    fs.writeFileSync(config, JSON.stringify(j.config || {}, null, 2), { flag: 'wx', mode: 0o600 })
     const logFile = path.join(path.dirname(j.output), 'console.log')
-    log = fs.openSync(logFile, 'wx', 0o600)
     const env = {
       ...process.env,
       MLM_HOME: path.resolve(ctx.home),
@@ -1025,11 +1039,13 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready) {
     }
     const started = ctx.edit((p) => {
       const current = job(p, j.id)
-      if (j.batchId && (!current.batchId || current.batchId !== j.batchId))
-        throw Error('Queue approval was withdrawn')
-      if (p.executionPaused && j.batchId) throw Error('Queue paused before launch')
       if (current.status !== 'starting') throw Error('Job was canceled')
+      if (batchId && !batchApproved(p, current, batchId)) throw Error('Queue approval was withdrawn')
       if (interrupt.aborted) throw Error('Interrupted before launch')
+      // Keep the output path available for a later start if the batch was paused during staging.
+      fs.mkdirSync(j.output, { mode: 0o700 })
+      fs.writeFileSync(config, JSON.stringify(j.config || {}, null, 2), { flag: 'wx', mode: 0o600 })
+      log = fs.openSync(logFile, 'wx', 0o600)
       current.status = 'running'
       const r = run(p, j.run)
       child = spawn(command[0], command.slice(1), {
@@ -1081,7 +1097,11 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready) {
       const current = job(p, j.id)
       const r = run(p, j.run)
       if (current.status !== 'starting' && current.status !== 'running') return
-      if (interrupt.aborted && !child) {
+      if (batchId && !child && !batchApproved(p, current, batchId)) {
+        current.status = 'queued'
+        delete current.recorder
+        delete current.launchRequested
+      } else if (interrupt.aborted && !child) {
         finish(p, r, 'interrupted', { error: 'Interrupted before launch' })
       } else if (!j.direct && !child) {
         current.status = 'paused'
@@ -1209,7 +1229,7 @@ export async function handle(ctx, action, a = {}) {
     case 'run.launch': {
       const j = await prepare(ctx, a, true)
       try {
-        return await launch(ctx, j.id, !!a.wait, argv(a.command))
+        return await launch(ctx, j.id, !!a.wait, { command: argv(a.command) })
       } catch (error) {
         // A failed handoff cannot be retried with the redacted command.
         // Never release a reservation for work another recorder has claimed.
@@ -1420,7 +1440,7 @@ function batch(ctx, action, a) {
   return ctx.edit((p) => {
     if (action === 'queue.pause') {
       p.executionPaused = true
-      for (const j of p.jobs) if (j.status === 'queued') delete j.batchId
+      for (const j of p.jobs) if (['queued', 'starting'].includes(j.status)) delete j.batchId
       return { paused: true }
     }
     if (a.confirm !== true || !Array.isArray(a.jobs) || !a.jobs.length)
@@ -1530,12 +1550,7 @@ export async function advanceQueue(ctx) {
   const p = ctx.read()
   if (p.executionPaused || !ctx.human) return
   const waiting = p.jobs
-    .filter(
-      (j) =>
-        j.batchId &&
-        j.status === 'queued' &&
-        p.batches?.some((b) => b.id === j.batchId && b.jobs.includes(j.id)),
-    )
+    .filter((j) => j.batchId && j.status === 'queued' && batchApproved(p, j, j.batchId))
     .reverse()
   for (const j of waiting) {
     const latest = ctx.read()
@@ -1546,13 +1561,13 @@ export async function advanceQueue(ctx) {
     )
       return
     try {
-      await launch(ctx, j.id, false)
+      await launch(ctx, j.id, false, { batchId: j.batchId })
       ctx.event('queue.automatic', j.run, { outcome: 'started', batch: j.batchId })
     } catch (e) {
-      if (/Concurrency limit|Only approved queued/.test(e.message)) return
+      if (/Concurrency limit|Only approved queued|Queue approval was withdrawn/.test(e.message)) return
       ctx.edit((project) => {
         const current = job(project, j.id)
-        if (current.status === 'queued') {
+        if (current.status === 'queued' && current.batchId === j.batchId) {
           current.status = 'paused'
           current.error = text(e.message)
         }
