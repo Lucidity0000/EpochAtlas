@@ -247,3 +247,83 @@ test('Overlapping receipts preserve anonymous repeats and allow reimport to repa
     [[], ['split']],
   )
 })
+
+test('Reverse receipt order retains the source order for last, windows and existing citations', async (t) => {
+  const { a, b, record, backup } = await fixture(t)
+  await record('training', ['cp1', 'cp2'])
+  a.edit((p) => {
+    p.metrics[0].aggregation = 'last'
+    for (const point of p.runs[0].points) delete point.id
+  })
+  for (const cp of ['cp2', 'cp1']) {
+    const manifest = await backup([cp])
+    const { fingerprint } = await b.dispatch('drive.recover.preview', { manifest })
+    await b.dispatch('drive.recover', { manifest, fingerprint, confirm: true })
+    if (cp === 'cp2')
+      b.edit((p) => {
+        p.notes.push({
+          id: 'link',
+          subject: 'training',
+          text: 'Second',
+          evidence: [{ run_id: 'training', observationIndex: 0, metric: 'val_accuracy', value: 87 }],
+        })
+      })
+  }
+  const replica = b.read()
+  assert.deepEqual(
+    replica.runs[0].points.map((pt) => pt.checkpoint),
+    ['cp1', 'cp2'],
+  )
+  assert.equal(replica.notes[0].evidence[0].observationIndex, 1)
+  assert.equal(compare(replica, ['training'], 'training')[0].value, 87)
+})
+
+test('Merging receipts across a run correction cannot silently pool different validation protocols', async (t) => {
+  const { a, b, record, backup } = await fixture(t)
+  await record('training', ['cp1', 'cp2'])
+  for (const [checkpoint, split] of [
+    ['cp1', 'validation'],
+    ['cp2', 'test'],
+  ]) {
+    await a.dispatch('correct', {
+      run: 'training',
+      dataset: 'v1',
+      preprocessing: 'v1',
+      evaluation: 'v1',
+      split,
+    })
+    const manifest = await backup([checkpoint])
+    const { fingerprint } = await b.dispatch('drive.recover.preview', { manifest })
+    await b.dispatch('drive.recover', { manifest, fingerprint, confirm: true })
+  }
+  const [result] = compare(b.read(), ['training'], 'training')
+  assert.equal(result.comparable, false)
+  assert.ok(result.warnings.includes('observation split mismatch'))
+})
+
+test('Replaying a pre-RC3 receipt fills missing slash keys without duplicating anonymous rows', async (t) => {
+  const { a, b, record, backup } = await fixture(t)
+  await record('training', ['cp1', 'cp2'])
+  a.edit((p) => {
+    for (const pt of p.runs[0].points) delete pt.id
+    p.runs[0].points[0].values['val/loss'] = 0.32
+  })
+  const manifest = await backup(['cp1', 'cp2'])
+  const recover = async () => {
+    const { fingerprint } = await b.dispatch('drive.recover.preview', { manifest })
+    await b.dispatch('drive.recover', { manifest, fingerprint, confirm: true })
+  }
+  await recover()
+  b.edit((p) => {
+    for (const point of p.runs[0].points) {
+      delete point.values['val/loss']
+      delete point.protocolMismatches
+      delete point.sourceIndex
+    }
+  })
+  await recover()
+  await recover()
+  const { points } = b.read().runs[0]
+  assert.equal(points.length, 2)
+  assert.equal(points[0].values['val/loss'], 0.32)
+})

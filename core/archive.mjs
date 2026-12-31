@@ -198,7 +198,7 @@ function makeReport(p, runs, cps, mode, filter) {
           ...pick(c.declared || c, 'complete resumable inference'),
           ...(metadata ? { files: c.files.map((f) => pick(f, 'id role size name sha256')) } : {}),
         })),
-      points: r.points.flatMap((q) => {
+      points: r.points.flatMap((q, index) => {
         const c = matchedCheckpoint(r, q)
         if (filter && !allowed.has(c?.id)) return []
         // Only the names of mismatched fields leave the machine. Actual
@@ -207,6 +207,7 @@ function makeReport(p, runs, cps, mode, filter) {
         return [
           {
             ...pick(q, 'id epoch step time'),
+            sourceIndex: r.source === 'Portable catalog' ? q.sourceIndex : index,
             ...(Number.isFinite(q.elapsed) ? { elapsed: q.elapsed } : {}),
             ...(q.stale ? { stale: true } : {}),
             ...(q.versions ? { versions: portableVersions(q.versions) } : {}),

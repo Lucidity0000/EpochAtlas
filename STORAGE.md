@@ -13,7 +13,7 @@ EpochAtlas preserves run and checkpoint IDs, parent links, observations, selecte
 ## Check existing archives after upgrading
 
 1. If you backed up a parent checkpoint and a dependent child together in RC1 or RC2, check the archived state files for **each** checkpoint before removing any local copy. A verified older archive can lack the parent’s state. Create a new full backup from the original files if needed. Verification cannot recover bytes that were never uploaded.
-2. If an earlier receipt import omitted measurements, preview and import the original receipts again. RC3 merges their observations and preserves the values already present. After restoring an earlier synced checkpoint, use **Map local files** if the catalog still marks a verified local copy as missing.
+2. If an earlier receipt import omitted measurements, preview and import the original receipts again. RC3 merges their observations and preserves the values already present. New receipts record the original order of observations. If older receipts were imported out of order, sync from the original catalog or check the latest score and rolling windows there. After restoring an earlier synced checkpoint, use **Map local files** if the catalog still marks a verified local copy as missing.
 3. Upgrade linked devices together, then sync from the original catalog first. Earlier exports omitted observation-level comparison checks. A replica with unknown protocol evidence stays out of the ranking until the original supplies that evidence. Use the original data to review older results before sharing.
 
 ## Make a verified backup

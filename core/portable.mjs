@@ -111,6 +111,7 @@ function pointRecord(q, reviewed) {
   )
   return {
     ...only(q, 'id step time epoch checkpoint'),
+    ...(size(q.sourceIndex) ? { sourceIndex: q.sourceIndex } : {}),
     ...(Number.isFinite(q.elapsed) ? { elapsed: q.elapsed } : {}),
     ...(q.stale === true ? { stale: true } : {}),
     ...(q.versions ? { versions: versions(q.versions) } : {}),
@@ -218,16 +219,55 @@ function pointKey(q) {
     .map((key) => [key, q.values[key]])
   return digest([q.step, q.epoch, q.time, q.checkpoint, values])
 }
-function mergeObservations(local, incoming) {
+function takePrior(prior, q, portable) {
+  const exact = prior.get(pointKey(q))?.pop()
+  if (exact || q.id || !portable) return exact
+  // RC2 dropped tracker keys from anonymous rows. Only repair an unreviewed
+  // row matching the exact subset its reader would have retained.
+  const keys = Object.keys(q.values)
+  if (keys.every(validID)) return
+  const values = Object.fromEntries(keys.filter(validID).map((k) => [k, q.values[k]]))
+  const candidates = prior.get(pointKey({ ...q, values }))
+  const legacy = candidates?.at(-1)
+  if (legacy && (!legacy.protocolMismatches || legacy.protocolMismatches.includes('unknown')))
+    return candidates.pop()
+}
+
+function restoreSourceOrder(run, notes) {
+  // Never infer recording order from epoch, which can repeat or reset.
+  const rows = run.points
+  if (
+    !rows.every((pt) => size(pt.sourceIndex)) ||
+    !rows.some((pt, i) => i && pt.sourceIndex < rows[i - 1].sourceIndex)
+  )
+    return
+  const sorted = rows.toSorted((a, b) => a.sourceIndex - b.sourceIndex)
+  const positions = new Map(sorted.map((pt, i) => [pt, i]))
+  for (const note of notes) {
+    for (const e of note.evidence || []) {
+      if (e.run_id === run.id && size(e.observationIndex) && e.observationIndex < rows.length)
+        e.observationIndex = positions.get(rows[e.observationIndex])
+    }
+  }
+  run.points = sorted
+}
+
+function mergeObservations(local, incoming, notes) {
+  const portable = local.source === 'Portable catalog'
+  // Each observation was checked against its own source run. A later
+  // receipt can have different headers while the retained run stays local.
+  const changed = ['dataset', 'split', 'evaluation'].filter((field) => local[field] !== incoming[field])
+  if (local.preprocessing !== incoming.preprocessing) changed.push('unknown')
   // Consume matches in source order, including equal readings with distinct evidence.
   const prior = Map.groupBy(local.points.toReversed(), pointKey)
   for (const q of incoming.points) {
-    const match = prior.get(pointKey(q))?.pop()
+    const match = takePrior(prior, q, portable)
     if (!match) {
+      if (changed.length) q.protocolMismatches = [...new Set([...q.protocolMismatches, ...changed])]
       local.points.push(q)
       continue
     }
-    if (local.source !== 'Portable catalog') continue
+    if (!portable) continue
     // A newer export may supply evidence or SDK keys omitted by an older
     // reader. Preserve all existing observations and never rewrite scores.
     for (const [key, value] of Object.entries(q.values))
@@ -235,11 +275,13 @@ function mergeObservations(local, incoming) {
     if (q.stale) match.stale = true
     if (q.versions) match.versions = { ...q.versions, ...match.versions }
     if (Number.isFinite(q.elapsed)) match.elapsed ??= q.elapsed
+    if (size(q.sourceIndex)) match.sourceIndex ??= q.sourceIndex
     if (!q.protocolMismatches.includes('unknown')) {
       const retained = (match.protocolMismatches || []).filter((field) => field !== 'unknown')
-      match.protocolMismatches = [...new Set([...retained, ...q.protocolMismatches])]
+      match.protocolMismatches = [...new Set([...retained, ...q.protocolMismatches, ...changed])]
     }
   }
+  if (portable) restoreSourceOrder(local, notes)
   const mixed = new Set([...(local.mixedMetrics || []), ...(incoming.mixedMetrics || [])])
   for (const [key, version] of Object.entries(incoming.metricVersions || {})) {
     const previous = local.metricVersions?.[key]
@@ -286,7 +328,7 @@ function merge(p, snapshot) {
   for (const raw of report.runs) {
     const run = runRecord(raw, archives)
     const local = p.runs.find((r) => r.id === run.id)
-    if (local) mergeObservations(local, run)
+    if (local) mergeObservations(local, run, p.notes)
     if (replay) continue
     if (!local) {
       check(
