@@ -2,7 +2,7 @@
 
 ## Upgrading the local training catalog
 
-Schema 3 moves console tails and device samples into checksummed blocks. It indexes event IDs separately so the recorder can recognize a retried measurement without rereading every previous event. Model files and existing observation and figure blocks stay in place.
+Schema 3 moves console tails and device samples into checksummed blocks. Identical lists of captured source files share one block within a project. The recorder looks up event IDs in a separate index to recognize retries without rereading every previous event. Model files, captured source directories and existing observation and figure blocks stay in place.
 
 1. Finish managed commands and transfers, save a snapshot in **Settings → Catalog maintenance**, then close the desktop, local servers and CLI clients. Keep a separate backup of model files and job folders. Leave room for a database copy and the upgrade transaction.
 2. Open the new build. On first access to a version 1 or 2 EpochAtlas catalog it creates and checks a snapshot in `MLM_HOME/backups/catalog-before-v3-*.sqlite`. The upgrade validates the stored histories before committing. A failed upgrade rolls back. If a recorder is still running, let it finish in the older build before trying again.

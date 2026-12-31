@@ -8,6 +8,11 @@ import manifest from '../package.json' with { type: 'json' }
 const { name, version, type, engines, dependencies, scripts } = manifest
 const readme = `# EpochAtlas Lite ${version}
 
+Before upgrading, finish active jobs and transfers, save a catalog snapshot
+in Settings and close older clients. First use upgrades older EpochAtlas
+catalogs to schema 3 and saves a verified copy. Older clients cannot open
+the upgraded catalog. See [storage and recovery](STORAGE.md).
+
 Install Node.js 24 and extract the whole ZIP. Open PowerShell on Windows or
 a terminal on Linux in the extracted EpochAtlas-Lite folder. Run
 

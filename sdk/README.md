@@ -25,9 +25,18 @@ For independent local work provide `Run(project="transformer", experiment="basel
 
 Use `Run(compact=True)` for long jobs. Each online `log` and `heartbeat` call returns the run ID, status, creation time and latest complete checkpoint ID when available. The catalog retains all measurements. Existing scripts using `Run()` still receive the full run.
 
-On Windows and Linux, start a managed command directly with `python`, `python3` or a versioned Python interpreter to send compact measurements and heartbeats through a private pipe to the existing recorder. Windows also accepts an absolute path to `python.exe`. Use the SDK shipped with this build, including any copy beside your training script. Python launchers, virtual environment redirectors and worker processes that change the parent process can fall back to the CLI.
+On Windows and Linux, start a managed command directly with `python`, `python3` or a versioned Python interpreter. Compact measurements and heartbeats can then use a private pipe to the running recorder. Update any copy of `mlm.py` beside your training script to the SDK shipped with this build.
 
-The pipe uses inherited file descriptor 3 and closes when the command exits. The SDK checks the parent process against the Windows pipe server or Linux peer credentials, then waits for the catalog commit. A missing pipe or lost reply triggers a CLI retry with the same event ID to avoid duplicate measurements. Validation errors go straight back to the caller.
+For a Windows virtual environment, use the absolute interpreter path in the reviewed command. For example, from your training folder in PowerShell, replace `PROJECT_ID` with your project ID and run
+
+```powershell
+$atlas = Join-Path $env:LOCALAPPDATA 'Programs\EpochAtlas'
+$python = (Resolve-Path '.\.venv\Scripts\python.exe').Path
+$env:PYTHONPATH = "$atlas\sdk;$env:PYTHONPATH"
+& "$atlas\mlm.cmd" run --human --project PROJECT_ID --cwd "$PWD" -- "$python" train.py
+```
+
+The pipe uses inherited file descriptor 3 and closes when the command exits. The SDK verifies the Windows pipe server and parent process, including the standard CPython virtual environment launcher. On Linux it verifies the peer process and user. Other launchers such as `py.exe`, workers without the pipe and unrecognized process trees use the CLI. A lost reply triggers a CLI retry with the same event ID to avoid duplicate measurements. Validation errors go straight back to the caller.
 
 Full responses, checkpoints, messages over 1 MiB, standalone online jobs and the WSL bridge continue to use the CLI. For high-frequency logging on any platform, pass up to 128 observations to `log_many` in one call. Each dictionary uses the same arguments as `log`. For example, record a window of three steps inside a managed run.
 

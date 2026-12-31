@@ -14,9 +14,9 @@ Moving from the Python ML Experiment Manager 0.1 build? [Compare the builds](STA
 
 **Before first launch**, finish managed jobs, save a catalog snapshot and close older clients. This source upgrades older EpochAtlas catalogs to schema 3 and saves a verified copy first. Use matching desktop, CLI and Lite builds with the upgraded catalog. See [upgrade and rollback](STORAGE.md#upgrading-the-local-training-catalog).
 
-In the **full desktop**, leave **Queue** open to monitor a long job. Queue and Projects use project metadata and skip measurement histories. Open a run for its console and device samples, or select a frozen figure to retrieve its original rows. Returning to an analysis view reloads measurements from the local catalog. Minimizing the desktop pauses the Queue display's hardware sampling. Recorders, job scheduling, alerts and configured watches keep working while the app is open.
+Leave **Queue** open to monitor a long job. Queue and Projects skip measurement histories. Expand a job's source details to inspect the captured files. **Run** opens just the selected attempt's measurements, console and device samples. Comparing checkpoints or linking evidence loads the other measurements as needed. Minimizing the desktop pauses hardware sampling for the Queue display. Recorders, scheduling, alerts and configured watches keep working while the app is open.
 
-For managed Windows and Linux jobs launched directly with Python, the bundled SDK can send compact measurements to the running recorder without starting a process on every step. Acknowledgments still wait for the catalog write. See the [SDK guide](sdk/README.md#frequent-measurements) for compatibility and fallback behavior.
+For managed Python training, use the current bundled SDK and `Run(compact=True)`. On Windows, launch `python.exe` directly. For a virtual environment, use the absolute path to `.venv\Scripts\python.exe`. The SDK can send compact measurements to the running recorder without starting a process on each step. Each acknowledgment waits for the catalog write. See the [PowerShell example and SDK guide](sdk/README.md#frequent-measurements).
 
 For a lightweight setup on a machine with Node.js 24 and a modern browser, extract **EpochAtlas-Lite.zip** and run `node cli.mjs serve` in the extracted folder. Open the private loopback URL it prints on that computer. Do not share the URL or forward its port. Leave the terminal running for queue starts, folder watches and scheduled checks. Enter paths directly. The native file picker, desktop notifications, persistent OS credential storage and bundled WSL bridge require the desktop build.
 
@@ -29,12 +29,13 @@ npm run package:lite
 
 The ZIP in `out/` includes the local browser interface, CLI, SDK, guides and runtime dependency. Use `node cli.mjs` in place of `./mlm` in the examples. Both builds use the same local catalog. Save a catalog snapshot before switching builds, and keep separate backups of model files.
 
-For long runs use [`Run(compact=True)` and `run.log_many(...)`](sdk/README.md#frequent-measurements). Submit up to 128 observations together when a short delay before alerts is acceptable. The running and completed attempts appear in training curves. The chart can show a recorded metric when the preferred metric has no readings. Rankings still use the preferred metric and exclude incomplete runs.
+Use [`run.log_many(...)`](sdk/README.md#frequent-measurements) to submit up to 128 observations together when a short delay before alerts is acceptable. Running and completed attempts appear in training curves. The chart can show a recorded metric when the preferred metric has no readings. Rankings still use the preferred metric and exclude incomplete runs.
 
 These source changes are newer than the published installers. See [resource measurements and limits](STATUS.md#daily-training-checks).
 
 ## What changed in RC3
 
+- The Windows recorder accepts compact writes from managed Python and virtual environments. Queue skips histories, Run loads one attempt and captured file lists load on demand.
 - Quarantine rechecks other projects before each move. Selective restores include shared configs and tokenizers. Cleanup protects tied winners using the same checkpoint scores as Compare.
 - Scan previews flag raw columns that would overwrite a formula. Remap the column to keep both values. JSON round trips preserve stale flags and measurement protocol warnings.
 - Full backups include the state of every selected resumable checkpoint, even when a child also depends on it. Restoring a synced checkpoint refreshes its availability.
@@ -63,6 +64,14 @@ Both installers and both portable archives include the desktop runtime. Keep the
 | Windows with WSL 2 | Start the Windows application and use **mlm-wsl** from your distribution. See [WSL instructions](AGENTS-GUIDE.md#connect-wsl-2). |
 
 For a per-user Windows installation, the default directory is `%LOCALAPPDATA%\Programs\EpochAtlas`. Close the app and finish active commands before installing an update. Use Windows Installed apps to uninstall. The installer includes an optional desktop shortcut. The catalog stays under your profile.
+
+To try the Windows ZIP with sample data before upgrading your catalog, close EpochAtlas and open a **new PowerShell window** in the extracted folder containing `EpochAtlas.exe`. These commands use a fresh catalog and desktop profile in a temporary folder. Close this PowerShell window after the trial. Keep real training outputs outside that temporary folder.
+
+```powershell
+$trial = Join-Path $env:TEMP ("EpochAtlas-" + [guid]::NewGuid())
+$env:MLM_HOME = Join-Path $trial 'catalog'
+.\EpochAtlas.exe --user-data-dir="$trial\profile"
+```
 
 On Ubuntu 22.04 or 24.04, run these commands from the download directory as a normal user.
 
