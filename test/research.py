@@ -68,7 +68,28 @@ def exercise(page, tmp):
     field("command").fill(f'"{sys.executable}" evaluate.py --checkpoint {{checkpoint}} --prompts {{prompts}} --output {{output}}')
     field("confirm").check()
     button("Capture and queue")
+    lists = []
+    def inspect(route):
+        payload = route.request.post_data_json
+        if payload["action"] == "queue.sourceFiles":
+            lists.append(payload["args"]["digest"])
+            if len(lists) == 1:
+                route.fulfill(status=400, json={"error": "Temporary source read failure"})
+                return
+        route.continue_()
+    page.route("**/api", inspect)
     button("Review & start")
+    details = dialog.locator("details").filter(has_text="Snapshot ·")
+    summary = details.locator("summary")
+    summary.wait_for()
+    assert not lists
+    summary.click()
+    details.get_by_text("Temporary source read failure", exact=False).wait_for()
+    summary.click()
+    summary.click()
+    details.get_by_text('"path": "evaluate.py"', exact=False).wait_for()
+    assert len(lists) == 2 and lists[0] == lists[1]
+    page.unroute("**/api", inspect)
     button("Start command")
     dialog.wait_for(state="hidden")
     nav("Library")

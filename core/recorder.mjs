@@ -366,14 +366,34 @@ export function processStamp(pid) {
   } catch {}
 }
 
-export function processState(r) {
-  if (!r.pid || r.host !== os.hostname()) return 'unknown'
+function probe(r) {
+  if (!Number.isSafeInteger(r.pid) || r.pid <= 0 || r.host !== os.hostname()) return 'unknown'
   try {
     process.kill(r.pid, 0)
+    return 'present'
   } catch (e) {
     return e.code === 'ESRCH' ? 'gone' : 'unknown'
   }
+}
+
+// This hint can defer a background check, never authorize an action on
+// a process. Only the recorder itself refreshes this timestamp.
+export function recentRecorder(r) {
+  const age = Date.now() - Date.parse(r.heartbeat)
+  return !!r.processStamp && age >= 0 && age < 10000 && probe(r) === 'present'
+}
+
+export function processState(r) {
+  const state = probe(r)
+  if (state !== 'present') return state
   const current = processStamp(r.pid)
   if (!current || !r.processStamp) return 'unknown'
   return r.processStamp === current ? 'alive' : 'reused'
+}
+
+// A local PID with an unavailable creation stamp could still be recording.
+// Let its owner finish before changing the catalog format.
+export function mayBeRecording(r) {
+  const state = processState(r)
+  return state === 'alive' || (state === 'unknown' && probe(r) === 'present')
 }

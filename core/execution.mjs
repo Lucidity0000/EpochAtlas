@@ -17,6 +17,7 @@ import {
   machine,
   processStamp,
   processState,
+  recentRecorder,
   safeArgv,
   sample,
   sanitized,
@@ -49,10 +50,6 @@ function job(p, id) {
   if (!j) throw Error('Unknown job ' + id)
   return j
 }
-function previous(p, a) {
-  const key = eventID(a)
-  return key && p.runs.find((r) => r.receipts?.some((e) => e.id === key))
-}
 function receipt(r, a, action) {
   const key = eventID(a)
   if (!key) return
@@ -72,10 +69,10 @@ function mutateRun(ctx, a, action, fn) {
     receipt(r, a, action)
     return recordingResult(r, a)
   }
-  if (a.compact !== true) return ctx.edit((p) => previous(p, a) || update(p))
-  return ctx.appendMetrics(who(a), update, (p) => {
-    const prior = previous(p, a)
-    if (prior) return recordingResult(prior, a)
+  return ctx.appendMetrics(who(a), update, {
+    eventId: eventID(a),
+    full: a.compact !== true,
+    replay: (prior) => recordingResult(prior, a),
   })
 }
 
@@ -116,8 +113,6 @@ const properties = [
   'instrumented',
 ]
 function register(p, ctx, a, status = 'running') {
-  const prior = previous(p, a)
-  if (prior) return prior
   if (a.host && a.remoteId) {
     const same = p.runs.find((r) => {
       if (r.host !== a.host || r.remoteId !== a.remoteId) return false
@@ -689,8 +684,8 @@ async function prepare(ctx, a, direct) {
     approved: now(),
     machine: os.hostname(),
   }
-  const result = ctx.edit((project) => {
-    const previousRun = previous(project, a)
+  const result = ctx.editMetadata((project, previous) => {
+    const previousRun = previous(eventID(a))
     if (previousRun) return job(project, previousRun.id)
     if (a.draft) {
       const prior = job(project, a.draft)
@@ -776,9 +771,11 @@ function substitute(j, cmd, cwd) {
   })
 }
 
-function cancel(ctx, id) {
+function cancel(ctx, id, options = {}) {
   requireHuman(ctx)
-  const r = ctx.edit((p) => {
+  // Only the recorder has a child handle. Clients leave a request for it.
+  const edit = options.compact === true ? ctx.editMetadata : ctx.edit
+  return edit((p) => {
     const r = run(p, id)
     if (r.status === 'queued' || (r.status === 'running' && !r.job)) {
       if (r.remote) throw Error('Use the remote scheduler to cancel and report the outcome')
@@ -788,10 +785,8 @@ function cancel(ctx, id) {
         throw Error('The recorder could not be identified. Reconcile the attempt before canceling.')
       r.cancelRequested = now()
     }
-    return r
+    return recordingResult(r, options)
   })
-  // Only the recorder has a child handle. Clients leave a request for it.
-  return r
 }
 
 function tee(stream, onText) {
@@ -876,6 +871,7 @@ function monitor(ctx, j, child, started, interrupt, log) {
           : ctx.appendMetrics(id, (p) => {
               const r = run(p, id)
               heartbeat(p, r, { logs: pending, telemetry })
+              r.recorder.heartbeat = r.heartbeat
               const proc = telemetry?.processes.find((g) => g.pid === child.pid)
               if (proc?.used != null) {
                 r.vram = Math.max(r.vram || 0, proc.used / 1024)
@@ -986,8 +982,8 @@ async function launch(ctx, id, wait, { command, batchId } = {}) {
       if (error) return done(Error(error))
       try {
         if (rid !== j.run) throw Error('Unexpected recorder response')
-        if (!j.direct) return done(null, job(ctx.metadata(), j.id))
-        const result = run(ctx.read(), rid)
+        if (!j.direct) return done(null, job(ctx.metadata({ sources: true }), j.id))
+        const result = ctx.readRun(rid)
         if (check) result.check = check
         done(null, result)
       } catch (e) {
@@ -1030,7 +1026,7 @@ function batchApproved(p, j, batchId) {
 export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batchId) {
   requireHuman(ctx)
   const recorder = { host: os.hostname(), pid: process.pid, processStamp: processStamp(process.pid) }
-  const j = ctx.edit((p) => {
+  const j = ctx.editMetadata((p) => {
     if (sharedProjects(ctx, p).some((x) => x.wslOperations?.some((item) => item.status === 'running')))
       throw Error('Wait for host maintenance to finish')
     const j = job(p, id)
@@ -1077,10 +1073,15 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batch
       MLM_CLI: path.resolve(import.meta.dirname, '../cli.mjs'),
     }
     const wsl = process.platform === 'win32' && command[0].toLowerCase() === 'wsl.exe'
-    // Linux provides peer credentials for inherited socket pairs. Other
-    // runtimes and non-Python commands keep the original three descriptors.
+    // The Windows child needs an overlapped handle so it can time out a
+    // blocked write as well as a missing reply. No listener or shared token.
+    const interpreter = path.basename(command[0])
     const sdkPipe =
-      process.platform === 'linux' && /^python(?:\d+(?:\.\d+)?)?$/.test(path.basename(command[0]))
+      process.platform === 'win32' && /^python(?:\d+(?:\.\d+)?)?(?:\.exe)?$/i.test(interpreter)
+        ? 'overlapped'
+        : process.platform === 'linux' && /^python(?:\d+(?:\.\d+)?)?$/.test(interpreter)
+          ? 'pipe'
+          : null
     if (sdkPipe) env.MLM_SDK_PARENT = String(process.pid)
     else delete env.MLM_SDK_PARENT
     if (wsl) {
@@ -1099,7 +1100,7 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batch
         .filter(Boolean)
         .join(':')
     }
-    const started = ctx.edit((p) => {
+    const started = ctx.editMetadata((p) => {
       const current = job(p, j.id)
       if (current.status !== 'starting') throw Error('Job was canceled')
       if (batchId && !batchApproved(p, current, batchId)) throw Error('Queue approval was withdrawn')
@@ -1115,7 +1116,7 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batch
         env,
         shell: false,
         windowsHide: true,
-        stdio: sdkPipe ? ['ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
+        stdio: sdkPipe ? ['ignore', 'pipe', 'pipe', sdkPipe] : ['ignore', 'pipe', 'pipe'],
       })
       if (sdkPipe && child.stdio?.[3]) attachRecorderPipe(child, ctx, j.run)
       cleanup.move()
@@ -1143,7 +1144,8 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batch
       })
       if (wsl) r.location = 'WSL ' + (command[command.indexOf('--distribution') + 1] || '')
       heartbeat(p, r, { telemetry })
-      return r
+      r.recorder.heartbeat = r.heartbeat
+      return { id: r.id, started: r.started }
     })
     const completed = monitor(ctx, j, child, started, interrupt, log)
     ready(started.id)
@@ -1185,13 +1187,16 @@ function reconcile(ctx, known) {
   // A normal heartbeat with a live recorder needs no write, no history,
   // and no new revision. Recheck any suspect state under the write lock.
   const info = known ?? ctx.metadata()
+  // Avoid launching PowerShell on the desktop thread every 15 seconds
+  // while the recorder is actively reporting. Manual checks, cancellation
+  // and any change to a reservation still require the full process identity.
+  const recording = (recorder) =>
+    recorder &&
+    ((known && process.platform === 'win32' && recentRecorder(recorder)) ||
+      processState(recorder) === 'alive')
   if (
     !info.jobs.some((j) => j.status === 'starting') &&
-    info.runs.every(
-      (r) =>
-        r.status !== 'running' ||
-        (!stalled(info, r) && (!r.job || (r.recorder && processState(r.recorder) === 'alive'))),
-    )
+    info.runs.every((r) => r.status !== 'running' || (!stalled(info, r) && (!r.job || recording(r.recorder))))
   )
     return { changed: [] }
   return ctx.edit((p) => {
@@ -1256,7 +1261,7 @@ export async function handle(ctx, action, a = {}) {
   if (action === 'queue.template.save') return saveTemplate(ctx, a)
   if (action === 'queue.template.enqueue') {
     requireHuman(ctx)
-    const p = ctx.metadata()
+    const p = ctx.metadata({ sources: true })
     const template = p.templates?.find((row) => row.id === a.id)
     if (!template || template.hash !== jobFingerprint(job(p, template.job)))
       throw Error('The registered template changed. Register it again.')
@@ -1268,18 +1273,19 @@ export async function handle(ctx, action, a = {}) {
   const key = who(a)
   // The transaction already checks receipts. Avoid a second catalog read
   // on high-frequency SDK writes, but still deduplicate before hashing files.
-  const compactWrite = a.compact === true && (action === 'run.metric' || action === 'run.heartbeat')
-  if (!compactWrite && eventID(a) && action.startsWith('run.')) {
-    const match = previous(a.compact === true ? ctx.metadata() : ctx.read(), a)
+  if (!['run.metric', 'run.heartbeat'].includes(action) && eventID(a) && action.startsWith('run.')) {
+    const match = ctx.receipt(eventID(a), a.compact !== true)
     if (match) return recordingResult(match, a)
   }
   switch (action) {
     case 'run.system':
       return sample(ctx.home)
     case 'run.status':
-      return run(ctx.read(), key)
+      return ctx.readRun(key)
     case 'run.register':
-      return ctx.edit((p) => recordingResult(register(p, ctx, a), a))
+      return ctx.editMetadata((p, previous) =>
+        recordingResult(previous(eventID(a)) || register(p, ctx, a), a),
+      )
     case 'run.metric':
     case 'run.heartbeat':
       return mutateRun(ctx, a, action, (p, r) => {
@@ -1316,7 +1322,7 @@ export async function handle(ctx, action, a = {}) {
     case 'run.reconcile':
       return reconcile(ctx)
     case 'run.cancel':
-      return cancel(ctx, key)
+      return cancel(ctx, key, a)
     case 'run.launch': {
       const j = await prepare(ctx, a, true)
       try {
@@ -1372,8 +1378,8 @@ export async function handle(ctx, action, a = {}) {
       return launch(ctx, a.id, !!a.wait)
     case 'queue.cancel': {
       const j = job(ctx.metadata(), a.id)
-      cancel(ctx, j.run)
-      return job(ctx.metadata(), j.id)
+      cancel(ctx, j.run, { compact: true })
+      return job(ctx.metadata({ sources: true }), j.id)
     }
     default:
       throw Error('Unknown execution operation ' + action)
@@ -1435,7 +1441,7 @@ function saveTemplate(ctx, a) {
 }
 async function repeat(ctx, a, template) {
   requireHuman(ctx)
-  const p = ctx.metadata(),
+  const p = ctx.metadata({ sources: true }),
     sourceRun = run(p, a.run),
     source = job(p, sourceRun.job)
   if (

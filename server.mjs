@@ -130,6 +130,7 @@ export async function serve({ port = 0, picker, notify, desktop, home } = {}) {
           return
         }
         if (action === 'plot.evidence') return json(ctx.figureEvidence(args.run))
+        if (action === 'queue.sourceFiles') return json(ctx.sourceFiles(args.digest))
         if (action === 'get' && Array.isArray(args?.knownBlocks)) {
           const snapshot = ctx.snapshot(args.knownBlocks, args)
           if (notify && snapshot.project.settings.notifications) notify(snapshot.project)

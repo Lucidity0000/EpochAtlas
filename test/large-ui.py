@@ -9,6 +9,17 @@ from tempfile import TemporaryDirectory
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
+# Observe the lifetime of an actual catalog row, independent of Chromium's
+# allocator, machine RAM, and the size of the browser's own caches.
+WATCH_HISTORY = """
+const read = Response.prototype.json
+Response.prototype.json = async function() {
+  const data = await read.call(this)
+  const row = data.blocks && Object.values(data.blocks)[0]?.[0]
+  if (row && !window.historySample) window.historySample = new WeakRef(row)
+  return data
+}
+"""
 FIXTURE = """
 import { open } from './core/catalog.mjs'
 const catalog = open()
@@ -87,14 +98,47 @@ def check_refresh(page, env):
     # Another client starts a job. The original 40k rows are already cached.
     registered = refresh("run.register", {"run": "live", "experiment": "Live test"})
     assert registered["blocks"] == {}
+    assert page.evaluate("!!window.historySample.deref()")
     page.locator(".overviewChart").get_by_text("live · running", exact=True).wait_for()
-    page.locator(".recentTable").get_by_text("live", exact=True).click()
+    with page.expect_response(lambda r: r.url.endswith("/api") and
+                              r.request.post_data_json["action"] == "get" and
+                              r.request.post_data_json["args"].get("onlyRun") == "live") as opened:
+        page.locator(".recentTable").get_by_text("live", exact=True).click()
+    detail = opened.value.json()
+    assert detail["blocks"] == {}
+    assert all("points" not in r for r in detail["project"]["runs"] if r["id"] != "live")
     page.get_by_text("No matching values. Check the selected axis and measurements.").wait_for()
+    page.request_gc()
+    assert page.evaluate("!window.historySample.deref()"), "Run retained another run's 40k observations"
     added = refresh("run.metric", {"run": "live", "compact": True, "step": 1, "values": {"val_loss": 0.25}})
+    assert added["onlyRun"] == "live"
     assert len(added["blocks"]) == 1 and len(next(iter(added["blocks"].values()))) == 1
     page.get_by_role("img", name="Validation loss by step").wait_for()
     assert page.get_by_label("Observation metric").input_value() == "val_loss"
     assert added["project"]["metric"] == "val_accuracy"
+
+    # Hold a comparison read open while returning to the queue.
+    page.evaluate("""() => {
+      const original = window.fetch
+      window.fetch = (url, options) => {
+        if (url === '/api') {
+          const {action, args} = JSON.parse(options.body)
+          if (action === 'get' && !args.onlyRun && !args.metadataOnly) {
+            document.body.dataset.catalogRead = 'pending'
+            return new Promise((_, reject) => options.signal.addEventListener('abort', () => {
+              document.body.dataset.catalogRead = 'aborted'
+              reject(options.signal.reason)
+            }, {once: true}))
+          }
+        }
+        return original(url, options)
+      }
+    }""")
+    page.locator("nav").get_by_text("Compare", exact=True).click()
+    page.locator('body[data-catalog-read="pending"]').wait_for()
+    page.locator("nav").get_by_text("Queue", exact=True).click()
+    page.locator('body[data-catalog-read="aborted"]').wait_for()
+    page.get_by_label("Filter job status").wait_for()
 
 
 def main():
@@ -107,6 +151,7 @@ def main():
             page = browser.new_page(viewport={"width": 1280, "height": 960})
             errors = []
             page.on("pageerror", lambda exc: errors.append(str(exc)))
+            page.add_init_script(WATCH_HISTORY)
             page.goto(proc.stdout.readline().strip())
             check(page)
             check_refresh(page, env)

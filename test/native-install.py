@@ -10,6 +10,7 @@ import tempfile
 import time
 
 from packaged import packaged_cli, verify
+from training_memory import benchmark
 
 
 # Pin published packages independently of the current build artifacts.
@@ -51,13 +52,20 @@ def verify_upgrade(root, home, previous_version, install_new):
     assert len(figure["frozen"]) == (20 if legacy else 40)
     before = call("get", "--human", "--project", project)
     check_catalog(home)
+    measure = sys.platform == "win32" and previous_version == "1.0.0-rc.2"
+    if measure:
+        benchmark(root, home / "synthetic", previous_version, desktop=True)
     install_new()
     expected = Path(__file__).resolve().parents[1] / "package.json"
     assert version() == json.loads(expected.read_text(encoding="utf-8"))["version"]
     after = call("get", "--human", "--project", project)
     assert after["runs"] == before["runs"]
     assert after["plots"] == before["plots"]
-    assert call("call", "catalog.check", "--human")["result"] == "ok"
+    check = call("call", "catalog.check", "--human")
+    assert check["result"] == "ok" and check["schema"] == 3
+    assert Path(check["migrations"][-1]["backup"]).is_file()
+    if measure:
+        benchmark(root, home / "synthetic", "Upgraded", desktop=True)
     check_catalog(home)
     print(f"Upgrade from {previous_version} preserved CPU results, frozen chart and checkpoints.")
 

@@ -4,7 +4,7 @@
 
 ## Comparing the two builds
 
-Both builds target the same specification. RC3 extends the EpochAtlas repository and keeps its existing file formats, release tools and public command names.
+Both builds target the same specification. The current source keeps the release tools, portable archive format and public command names. It [upgrades the local SQLite catalog](STORAGE.md#upgrading-the-local-training-catalog).
 
 | Workflow | Python ML Experiment Manager 0.1 | EpochAtlas RC1 | EpochAtlas RC3 |
 | --- | --- | --- | --- |
@@ -20,9 +20,9 @@ Both builds target the same specification. RC3 extends the EpochAtlas repository
 
 RC3 adds regression coverage for column mapping conflicts, JSON round trips, shared files across projects, selective restore, dependency ordering during backup, previously synced checkpoints, overlapping and out-of-order archive receipts, metric names, comparison evidence, seed conflicts, repeated measurements, paused starts and scheduler reconnection. See the [upgrade checks for existing archives](STORAGE.md#check-existing-archives-after-upgrading).
 
-- EpochAtlas keeps its Electron desktop, SQLite schema 2, native installers, SDK, CLI, agent protocol and archive format. The Python ML Experiment Manager 0.1 project uses a different schema. Its [reviewed import](STORAGE.md#bring-over-an-ml-experiment-manager-01-project) copies supported records into a separate project and leaves the source intact. Imported file references start offline.
-- On Debian 13 x64, all 180 Node 24 regression tests passed with loopback fixtures enabled. Run `MLM_LOOPBACK_TESTS=1 npm test` to include transfer, agent and scheduling exercises without external accounts. The locked dependency audit reported zero known vulnerabilities during RC3 development.
-- After `npm run build`, the three headless Chromium workflows cover navigation, exact checkpoint comparisons, the archive preview, chart exports, frozen gallery figures, report privacy, journal evidence and a real CPU evaluation.
+- EpochAtlas uses an Electron desktop, SQLite schema 3, native installers, SDK, CLI and agent protocol. The Python ML Experiment Manager 0.1 project uses a different schema. Its [reviewed import](STORAGE.md#bring-over-an-ml-experiment-manager-01-project) copies supported records into a separate project and leaves the source intact. Imported file references start offline.
+- Run `MLM_LOOPBACK_TESTS=1 npm test` with Node 24 on Linux to include local transfer, agent and scheduler fixtures without external accounts.
+- After `npm run build`, the five headless Chromium workflows cover navigation, exact checkpoint comparisons, the archive preview, chart exports, frozen gallery figures, report privacy, journal evidence, large catalogs and a real CPU evaluation.
 - The package verifier compares both native installer payloads with their portable counterparts and checks the application sources, guides and screenshot. Electron 42.11.18 and the installer tool archives are checked against pinned checksums.
 - [Native installer checks](https://github.com/Lucidity0000/EpochAtlas/actions/workflows/native-install.yml) run on GitHub-hosted Windows and Ubuntu. The upgrade checks verify both published RC1 and RC2 installer checksums. Each records a CPU run and frozen plot, upgrades in place and reopens the same data. A separate clean installation checks both attached and detached CPU runs. Each uninstall must retain the catalog and checkpoints. Ubuntu uses a virtual display. The [release workflow](https://github.com/Lucidity0000/EpochAtlas/releases) only publishes a tag after those checks pass.
 
@@ -39,9 +39,27 @@ RC3 adds regression coverage for column mapping conflicts, JSON round trips, sha
 
 ## Daily training checks
 
-On Linux x64 with Node 24.22.3, 213 Node tests passed with loopback fixtures enabled. Five Chromium workflows covered the dashboard, chart exports, research, large catalogs and on-demand figures. Both Lite and the Linux portable build recorded attached and detached CPU training. The Linux desktop passed its headless startup check. These source checks do not certify native Windows operation, GPU telemetry, live cloud services or remote schedulers.
+### Windows x64 desktop and recorder
 
-### Full desktop
+The [Windows installer check](https://github.com/Lucidity0000/EpochAtlas/actions/runs/53008612067/job/164134064707) compared the published RC2 installer with the build at `6f38de9`. Each value is the median of three fresh launches using copies of the same synthetic catalog. It contains 99,152 observations and as many recording receipts. One run has 50,000 observations. Each of the other 48 has 1,024 observations, 120,000 characters of console output and 240 hardware samples.
+
+| Workload | RC2 | Updated |
+| --- | ---: | ---: |
+| Open Run on an attempt with 1,024 observations, peak private memory across Electron processes | 424.0 MiB | 123.7 MiB |
+| Read project metadata 16 times, peak catalog process working set | 410.3 MiB | 42.2 MiB |
+| Register a new run with a retry ID, peak catalog process working set | 189.1 MiB | 43.5 MiB |
+| Commit 32 individual compact measurements on the 50,000-step run, peak catalog process working set | 431.3 MiB | 50.5 MiB |
+| Time to commit those 32 measurements | 22.90 s | 0.67 s |
+
+The desktop check uses a fresh profile with GPU acceleration disabled and samples the sum of private bytes for all EpochAtlas processes every 50 ms. The catalog checks use the installed runtime in Node mode and report its peak resident working set. These measurements exclude migration, Python model memory and GPU VRAM. Training speed depends on the model, hardware and logging frequency.
+
+Run `python test/training_memory.py` from a checkout with Node 24 or pass the path to an extracted desktop build to reproduce the catalog workloads in a temporary folder. The [native installer workflow](https://github.com/Lucidity0000/EpochAtlas/actions/workflows/native-install.yml) adds desktop sampling on a disposable Windows runner.
+
+The packaged Python checks exercise direct and virtual-environment interpreters, 32 committed writes without extra CLI launches and a retry after a lost reply. Canceling a detached virtual-environment job stops the training interpreter and preserves the last committed step. Monitoring a healthy recorder avoids a PowerShell launch. A manual check still verifies process identity.
+
+On Linux x64 with Node 24.22.3, all 229 Node tests passed with loopback fixtures enabled. The large-catalog Chromium check verifies that opening a new run releases the previous chart's observations, a canceled read cannot replace a later view, and logging the first point transfers just that record.
+
+### Earlier Linux desktop measurements
 
 The following measurements compare the optimized full desktop with `0b33b37`, which already included the shared dashboard improvements. They are medians of three local Linux x64 trials with synthetic data.
 
@@ -67,12 +85,10 @@ The earlier comparison below measured `0b33b37` against `d6e645d`. Values are me
 
 The CSV was generated before starting each Node 24 process. Each SDK trial began with a fresh copy of the same SQLite catalog. The browser checks used a fresh 1280 × 960 Chromium page and measured the heap after garbage collection. They exclude native browser and Electron memory. Initial JavaScript fell from about 1.38 MB to 0.54 MB before compression. PDF export loads its local code on demand.
 
-Run `MLM_LOOPBACK_TESTS=1 npm test` and, after building, `python3 test/large-ui.py` in addition to the other Chromium workflows. The large-catalog check covers selection across pages, exact chart hits after a gap and updates from another process. It checks that registering a new job transfers no historical measurement blocks and adding the first point transfers just that record.
-
 ## Operational limits
 
-- SQLite stores compressed, checksummed chunks for observations and frozen rows. Projects and Queue skip observation histories. Analysis views still load the selected project's measurements and reuse unchanged chunks on refresh. Frozen figures load when opened. Large scans, full exports, changes to formulas and detailed plots can still require memory proportional to the selected data. The server still parses project metadata, including console histories, when preparing a changed snapshot.
-- Compact writes update project metadata, including event receipts, and read at most two blocks of observations for the target run. The direct recorder connection is available to managed Python commands on Linux. Other online SDK calls use the CLI. Streaming discovery caps individual records and non-streamable sidecars at 8 MiB. See [import limits](DISCOVERY.md).
+- SQLite stores compressed, checksummed chunks for observations, frozen rows, console tails, telemetry and captured source lists. Projects and Queue skip observation histories. Run detail loads the selected attempt. Comparisons and journal evidence can load other runs. Analysis views reuse unchanged chunks on refresh. Frozen figures load when opened. Large scans, full exports, changes to formulas and detailed plots can still require memory proportional to the selected data.
+- Compact writes update project metadata and look up retry IDs in an index. They decode at most two blocks of observations for the target run. The direct recorder connection is available to managed Python commands on Windows and Linux. Other online SDK calls use the CLI. Streaming discovery caps individual records and non-streamable sidecars at 8 MiB. See [import limits](DISCOVERY.md).
 - Protocol equivalence depends on recorded versions and instrumentation. Opaque model formats remain opaque. The bundled evaluator is for the example model. Other models need the researcher's trusted evaluator. See [research workflows](RESEARCH.md).
 - Child processes run with the user's privileges. Review arguments, snapshots, exclusion lists and mutable dependencies. Python environment preparation uses local, hash-locked wheels. Drivers, system packages and remote file staging remain external. A disconnected child can outlive a recorder.
 - Google Drive needs an authorized desktop OAuth client and an unlocked OS keyring for durable credentials, or a temporary token. The application provides no shared cloud credentials. Remote gateways, Slurm and HTTPS webhooks are opt-in. Network and OS keyring tests used substitutes.

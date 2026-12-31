@@ -11,7 +11,7 @@ const need = (value, message) => {
 }
 const validId = (id) => typeof id === 'string' && /^[a-zA-Z0-9_-][a-zA-Z0-9_.:-]{0,149}$/.test(id)
 const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o[k] != null).map((k) => [k, o[k]]))
-const sealedKey = (ctx, key) => [ctx.home, ctx.read().id, key].join('\0')
+const sealedKey = (ctx, key) => [ctx.home, ctx.projectId, key].join('\0')
 
 function endpoint(value) {
   const u = new URL(value)
@@ -22,7 +22,7 @@ function endpoint(value) {
   return u
 }
 function store(ctx, id, payload) {
-  const value = JSON.stringify({ project: ctx.read().id, id, ...payload })
+  const value = JSON.stringify({ project: ctx.projectId, id, ...payload })
   if (ctx.desktop?.encrypt) {
     try {
       const encrypted = ctx.desktop.encrypt(value)
@@ -43,7 +43,7 @@ function unlock(ctx, connection) {
   } catch {}
   need(
     decoded &&
-      decoded.project === ctx.read().id &&
+      decoded.project === ctx.projectId &&
       decoded.id === connection.id &&
       endpoint(decoded.url).host === connection.host,
     'Reconnect the service to unlock its credentials',
@@ -66,7 +66,7 @@ function configure(ctx, a, key) {
   if (type === 'slurm')
     need(/^[A-Za-z0-9_.-]+$/.test(a.user || '') && token, 'Slurm requires a user and token')
   const interval = Math.max(10, Math.min(3600, Number(a.interval) || 30))
-  const previous = ctx.read()[key]
+  const previous = ctx.metadata()[key]
   const namespace = (base) => digest(base + '\0' + type + '\0' + (a.user || ''))
   const connection = {
     id,
@@ -136,7 +136,7 @@ async function request(ctx, c, route, method, payload, send, requestId) {
   need(json && typeof json === 'object' && !json.errors?.length, 'Scheduler rejected the operation')
   return json
 }
-function preview(ctx, a, c = ctx.read().scheduler) {
+function preview(ctx, a, c = ctx.metadata().scheduler) {
   need(c, 'Connect a scheduler first')
   const secret = unlock(ctx, c)
   const { experiment, spec } = a
@@ -165,7 +165,7 @@ function preview(ctx, a, c = ctx.read().scheduler) {
 }
 
 async function submit(ctx, a, send) {
-  const c = ctx.read().scheduler
+  const c = ctx.metadata().scheduler
   const plan = preview(ctx, a, c)
   need(
     a.confirm === true && plan.fingerprint === a.fingerprint,
@@ -214,7 +214,7 @@ async function submit(ctx, a, send) {
 async function attach(ctx, c, a) {
   need(c && a.confirm === true && validId(a.remoteId), 'Confirm a valid scheduler job ID')
   if (c.type === 'slurm') need(/^\d+$/.test(a.remoteId), 'Slurm requires a numeric job ID')
-  const source = ctx.read().submissions?.find((row) => row.id === a.submission)
+  const source = ctx.metadata().submissions?.find((row) => row.id === a.submission)
   if (a.submission)
     need(
       source?.host === c.host && (!source.namespace || source.namespace === c.namespace),
@@ -222,6 +222,7 @@ async function attach(ctx, c, a) {
     )
   const linkId = digest(c.namespace + '\0' + a.remoteId)
   const r = await ctx.dispatch('run.register', {
+    compact: true,
     experiment: source?.name || a.experiment || a.remoteId,
     host: c.host,
     scheduler: c.type,
@@ -317,15 +318,18 @@ async function applyEvents(ctx, link, data) {
       'checkpoint',
     ])
     if (fields.checkpoint) fields.checkpoint = link.id + ':' + fields.checkpoint
+    // The scheduler only needs a committed acknowledgment. A full run
+    // response for each event would reread its entire history on every step.
     await ctx.dispatch('run.' + evt.type, {
       ...fields,
+      compact: true,
       run: link.run,
       eventId: 'remote:' + link.id + ':' + evt.id,
     })
   }
 }
 async function poll(ctx, id, send, auto = false) {
-  const p = ctx.read()
+  const p = ctx.metadata()
   const c = p.scheduler
   const link = p.remoteJobs?.find((j) => j.id === id)
   need(c && link && link.namespace === c.namespace, 'Reconnect the same scheduler before polling')
@@ -349,7 +353,7 @@ async function poll(ctx, id, send, auto = false) {
     p.scheduler?.id !== c.id || !row || terminal.includes(row.status) || row.cursor !== link.cursor
   try {
     const result = await request(ctx, c, route, 'GET', null, send)
-    const latest = ctx.read()
+    const latest = ctx.metadata()
     const current = latest.remoteJobs?.find((j) => j.id === id)
     if (outdated(latest, current)) return current || link
     const data = slurm ? normalizeSlurm(result, link) : result
@@ -404,7 +408,7 @@ export async function remoteAction(ctx, action, a, send = fetch) {
   const key = action.startsWith('queue.webhook.') ? 'webhook' : 'scheduler'
   const op = action.split('.').at(-1)
   if (op === 'configure') return configure(ctx, a, key)
-  const c = ctx.read()[key]
+  const c = ctx.metadata()[key]
   if (op === 'disconnect') {
     if (c) credentials.delete(sealedKey(ctx, c.id))
     ctx.edit((p) => {
@@ -429,7 +433,7 @@ export async function remoteAction(ctx, action, a, send = fetch) {
       })
     }
     if (op === 'cancel') {
-      const job = ctx.read().remoteJobs?.find((j) => j.id === a.id)
+      const job = ctx.metadata().remoteJobs?.find((j) => j.id === a.id)
       need(
         c && job && c.namespace === job.namespace && a.confirm === true,
         'Review the linked job before requesting cancellation',
@@ -457,7 +461,7 @@ export async function remoteAction(ctx, action, a, send = fetch) {
 // Webhook payloads are intentionally fixed. Never forward notes, command text,
 // metric values, sample IDs, file paths, destination credentials or console logs.
 async function deliver(ctx, send, retry = false) {
-  const p = ctx.read(),
+  const p = ctx.metadata(),
     c = p.webhook
   if (!c || !p.delivery || (!retry && p.delivery.next > Date.now())) return
   const items = (p.alerts || [])
@@ -465,11 +469,11 @@ async function deliver(ctx, send, retry = false) {
     .reverse()
     .slice(0, 20)
   for (const e of items) {
-    if (ctx.read().webhook?.id !== c.id) return
+    if (ctx.metadata().webhook?.id !== c.id) return
     const payload = { event: e.id, kind: e.type.split(':')[0], time: e.time, run: e.run }
     try {
       await request(ctx, c, '', 'POST', payload, send, e.id)
-      if (ctx.read().webhook?.id !== c.id) return
+      if (ctx.metadata().webhook?.id !== c.id) return
       ctx.edit((project) => {
         const journal = project.delivery
         journal.sent = [...journal.sent.slice(-999), e.id]
@@ -495,7 +499,7 @@ async function deliver(ctx, send, retry = false) {
   return { count: items.length }
 }
 export async function serviceRemote(ctx, send = fetch) {
-  const p = ctx.read()
+  const p = ctx.metadata()
   if (p.scheduler) {
     for (const j of p.remoteJobs || []) {
       if (j.namespace === p.scheduler.namespace && !terminal.includes(j.status) && !(j.nextPoll > Date.now()))

@@ -6,7 +6,7 @@ import os from 'node:os'
 import { spawn } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { open } from '../core/catalog.mjs'
-import { processStamp } from '../core/recorder.mjs'
+import { processStamp, processState, recentRecorder } from '../core/recorder.mjs'
 
 const cli = path.resolve(import.meta.dirname, '..', 'cli.mjs')
 async function until(fn, description) {
@@ -90,6 +90,7 @@ test('A08 killing the waiting CLI leaves a live recorder, new checkpoints and th
   const r = await started()
   assert.notEqual(r.recorder.pid, proc.pid)
   assert.notEqual(r.recorder.pid, r.pid)
+  assert.ok(r.recorder.heartbeat)
   proc.kill('SIGKILL')
   await done
   const db = open(home)
@@ -126,7 +127,9 @@ test('A detached CLI exits immediately and another client can request cancellati
   assert.equal(result.code, 0, result.error)
   assert.equal(JSON.parse(result.output).id, r.id)
   assert.equal(JSON.parse(result.output).status, 'running')
-  await ctx.dispatch('run.cancel', { run: r.id })
+  const ack = await ctx.dispatch('run.cancel', { run: r.id, compact: true })
+  assert.equal(ack.id, r.id)
+  assert.ok(!Object.hasOwn(ack, 'points'))
   const final = await ended(r.id)
   assert.equal(final.status, 'canceled')
   assert.match(final.error, /Canceled by researcher/)
@@ -144,6 +147,33 @@ test(
     assert.equal((await ended(r.id)).status, 'interrupted')
   },
 )
+test('Only recent local recorder reports can defer a background process check', async (t) => {
+  const { ctx } = setup(t)
+  const id = (await ctx.dispatch('run.register', { experiment: 'health' })).id
+  const live = {
+    host: os.hostname(),
+    pid: process.pid,
+    processStamp: processStamp(process.pid),
+    heartbeat: new Date().toISOString(),
+  }
+  assert.equal(recentRecorder(live), true)
+  assert.equal(recentRecorder({ ...live, pid: 2147483647 }), false)
+  assert.equal(recentRecorder({ ...live, host: 'another-host' }), false)
+  assert.equal(recentRecorder({ ...live, processStamp: undefined }), false)
+  assert.equal(recentRecorder({ ...live, heartbeat: undefined }), false)
+  assert.equal(recentRecorder({ ...live, heartbeat: new Date(Date.now() + 60000).toISOString() }), false)
+  assert.equal(processState({ ...live, processStamp: 'wrong' }), 'reused')
+  const old = new Date(Date.now() - 11000).toISOString()
+  ctx.edit((p) => {
+    p.runs[0].recorder = { ...live, heartbeat: old }
+  })
+  await ctx.dispatch('run.heartbeat', { run: id, compact: true, recorder: live })
+  const r = ctx.readRun(id)
+  assert.equal(r.recorder.heartbeat, old)
+  assert.equal(recentRecorder(r.recorder), false)
+  assert.notEqual(r.heartbeat, old)
+})
+
 test('Reconciliation protects the recorder during finalization and releases only the lost attempt', async (t) => {
   const { ctx } = setup(t)
   const r = await ctx.dispatch('run.register', { experiment: 'recovery' })

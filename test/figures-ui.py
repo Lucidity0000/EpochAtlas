@@ -79,11 +79,33 @@ def check(page, url):
     row = page.locator(".recentTable").get_by_text("R004", exact=True)
     row.wait_for()
     detail = snapshot_for(row.click)
+    assert detail["onlyRun"] == "R004"
     assert detail["blocks"] == {}
     assert detail["project"]["runs"][0]["logs"] == "Console from R004"
+    assert all("points" not in r for r in detail["project"]["runs"][1:])
     assert "logs" not in detail["project"]["runs"][1]
     button("Console").click()
     page.get_by_text("Console from R004", exact=True).wait_for()
+    # Comparing a different run needs its points. Returning must restore
+    # the original tab and selection and drop the extra blocks again.
+    main = page.locator("main")
+    main.get_by_role("button", name="Checkpoints", exact=True).click()
+    chosen = main.get_by_label("Select R004-E40", exact=True)
+    chosen.check()
+    compare = snapshot_for(main.get_by_role("button", name="Compare", exact=True).click)
+    assert "points" in compare["project"]["runs"][2]
+    dialog = page.get_by_role("dialog", name="Compare checkpoints")
+    dialog.get_by_label("Add checkpoint").select_option("R006-E75")
+    dialog.locator("tr").filter(has_text="R006-E75").get_by_text("11.0%", exact=True).wait_for()
+    limited = snapshot_for(lambda: page.keyboard.press("Escape"))
+    assert limited["onlyRun"] == "R004" and limited["blocks"] == {}
+    assert chosen.is_checked()
+    button("Notes").click()
+    snapshot_for(button("Add note").click)
+    page.get_by_role("dialog", name="New journal entry").wait_for()
+    snapshot_for(lambda: page.keyboard.press("Escape"))
+    main.get_by_role("button", name="Quick Plot", exact=True).click()
+    page.get_by_text("Source data · 21", exact=True).wait_for()
     nav.get_by_text("Overview", exact=True).click()
 
     # A failed read cannot silently plot the changed live observation.

@@ -73,7 +73,7 @@ export function open(home = defaultHome(), desktop) {
   store.seed(example)
   function context(key, human = true, actor = human ? 'Researcher' : 'Agent', client = 'desktop') {
     const read = () => store.read(key)
-    const metadata = () => store.read(key, true)
+    const metadata = (options) => store.read(key, true, options)
     const summary = () => store.summary(key)
     const edit = (fn) => store.edit(key, fn)
     function event(action, target, details = {}) {
@@ -151,19 +151,23 @@ export function open(home = defaultHome(), desktop) {
       home,
       projectId: key,
       snapshot: (known, options) => store.snapshot(key, known, options),
+      sourceFiles: (digest) => store.sourceFiles(key, digest),
       frozenPlot: (id) => store.frozenPlot(key, id),
       figureEvidence: (run) => store.figureEvidence(key, run),
       // Reconstruct worker hints for catalogs written before they existed.
       serviceSummary: () => summarize(metadata()),
       summary,
       executionPending: () => summary().executionPending !== false,
-      appendMetrics: (runId, fn, replay) => store.appendMetrics(key, runId, fn, replay),
+      appendMetrics: (runId, fn, options) => store.appendMetrics(key, runId, fn, options),
+      receipt: (eventId, full) => store.receipt(key, eventId, full),
+      readRun: (runId) => store.readRun(key, runId),
       human,
       actor,
       client,
       read,
       metadata,
       edit,
+      editMetadata: (fn) => store.editMetadata(key, fn),
       event,
       dispatch,
       list,
@@ -219,7 +223,7 @@ export function open(home = defaultHome(), desktop) {
         .all(ctx.projectId)
         .map((r) => JSON.parse(r.data))
     if (action === 'project.update')
-      return edit((p) => {
+      return ctx.editMetadata((p) => {
         if (Object.hasOwn(a, 'name') && !a.name?.trim()) throw Error('Project name is required')
         if (a.metric && !p.metrics.some((m) => m.key === a.metric)) throw Error('Unknown metric')
         if (a.baseline && !p.runs.some((r) => r.id === a.baseline)) throw Error('Unknown baseline')

@@ -84,11 +84,18 @@ test('C05 gateway review, reconnect, cursor replay, remote result attribution an
   assert.equal(requests[0].info.body, JSON.stringify(plan.body))
   await assert.rejects(cmd('poll', { id: j.id }), /unavailable/)
   assert.equal(ctx.read().remoteJobs[0].failures, 1)
+  const full = t.mock.method(ctx, 'read')
+  const events = t.mock.method(ctx, 'dispatch')
   const job = await cmd('poll', { id: j.id })
   assert.equal(job.cursor, 'page1')
   await cmd('poll', { id: j.id })
   assert.match(requests.at(-1).url, /cursor=page1/)
   await cmd('poll', { id: j.id })
+  assert.equal(full.mock.callCount(), 0)
+  assert.deepEqual(
+    events.mock.calls.map((entry) => entry.arguments[1].compact),
+    [true, true, true],
+  )
   const r = await call('run.status', { run: j.run })
   assert.equal(requests.length, 4)
   assert.equal(r.status, 'completed')

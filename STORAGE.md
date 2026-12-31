@@ -1,5 +1,15 @@
 # Storage and recovery
 
+## Upgrading the local training catalog
+
+Schema 3 moves console tails and device samples into checksummed blocks. Identical lists of captured source files share one block within a project. The recorder looks up event IDs in a separate index to recognize retries without rereading every previous event. Model files, captured source directories and existing observation and figure blocks stay in place.
+
+1. Finish managed commands and transfers, save a snapshot in **Settings → Catalog maintenance**, then close the desktop, local servers and CLI clients. Keep a separate backup of model files and job folders. Leave room for a database copy and the upgrade transaction.
+2. Open the new build. On first access to a version 1 or 2 EpochAtlas catalog it creates and checks a snapshot in `MLM_HOME/backups/catalog-before-v3-*.sqlite`. The upgrade validates the stored histories before committing. A failed upgrade rolls back. If a recorder is still running, let it finish in the older build before trying again.
+3. Use updated clients together. Older builds cannot open a schema 3 catalog. In **Settings → Catalog maintenance**, check integrity and review the latest runs and a frozen figure before resuming work.
+
+To inspect the prior version, copy the pre-upgrade snapshot into a **new, empty** local folder as `catalog.sqlite`. Set `MLM_HOME` to that folder before starting the older build. Keep the upgraded folder intact. The old snapshot excludes subsequent writes and still refers to the original file locations. Avoid running commands or moving files from both catalogs.
+
 ## Bring over an ML Experiment Manager 0.1 project
 
 **Settings → Catalog maintenance** shows the active database. Existing EpochAtlas installations continue to use `catalog.sqlite` in `MLM_HOME` (by default `~/.mlm`). If the Python ML Experiment Manager already owns that filename, EpochAtlas uses `epochatlas.sqlite` alongside it. The two applications have separate schemas. Back up each catalog separately before moving either one.

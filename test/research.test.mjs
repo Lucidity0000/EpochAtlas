@@ -60,7 +60,7 @@ test('Schema migration preserves original catalog, large measurements and empty 
     }),
   )
   assert.equal(b.read().runs[0].points.length, 2556)
-  assert.equal((await a.dispatch('catalog.backup')).version, 2)
+  assert.equal((await a.dispatch('catalog.backup')).version, 3)
   db.prepare('UPDATE series SET digest=? WHERE block=1').run('corrupt')
   await assert.rejects(b.dispatch('catalog.check'), /integrity/)
 })
