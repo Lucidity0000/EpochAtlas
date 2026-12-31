@@ -445,7 +445,7 @@ function Selection({ run, graph, m, setSelected }) {
                     {c.starred && <Star size={14} color="#e8ab30" fill="#e8ab30" />}
                   </span>
                   <span className="row">
-                    <b>{format(exact(run, c, m.key), m)}</b>
+                    <b>{format(exact(run, c, m), m)}</b>
                     {c === top && (
                       <span className="small best">
                         <Trophy size={13} /> Best

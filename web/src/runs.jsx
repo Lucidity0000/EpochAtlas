@@ -352,7 +352,7 @@ export function Runs() {
                         c.brief || 'Epoch ' + (c.epoch ?? '—'),
                         ...view.columns.map((k) =>
                           k === 'metric'
-                            ? format(exact(r, c, m.key), m)
+                            ? format(exact(r, c, m), m)
                             : k === 'status'
                               ? c.complete
                                 ? 'Complete'
@@ -645,7 +645,7 @@ export function Checkpoints({ run }) {
               </button>
               {star(r, act, c)}
             </>,
-            format(exact(r, c, key), m),
+            format(exact(r, c, m), m),
             bytes(c.files.reduce((a, b) => a + b.size, 0)),
             [
               ...new Set(c.files.flatMap((f) => [label(f.status), ...(f.verified ? ['Verified copy'] : [])])),
@@ -673,7 +673,7 @@ export function Checkpoints({ run }) {
             headers={['Checkpoint', ...p.metrics.map((m) => m.name)]}
             rows={groups
               .filter(({ c }) => selected.includes(c.id))
-              .map(({ c, r }) => [c.id, ...p.metrics.map((m) => format(exact(r, c, m.key), m))])}
+              .map(({ c, r }) => [c.id, ...p.metrics.map((m) => format(exact(r, c, m), m))])}
           />
         </Card>
       )}
@@ -729,7 +729,7 @@ export function CheckpointView() {
       <div className="row wrap">
         {p.metrics.map((m) => (
           <span className="tag" key={m.key}>
-            {m.name} · {format(exact(r, c, m.key), m)}
+            {m.name} · {format(exact(r, c, m), m)}
           </span>
         ))}
       </div>
@@ -742,7 +742,7 @@ export function CheckpointView() {
             <Table
               headers={['Metric', 'Nearby value', 'Step offset · preview only']}
               rows={p.metrics
-                .filter((m) => exact(r, c, m.key) == null)
+                .filter((m) => exact(r, c, m) == null)
                 .map((m) => {
                   const pt = r.points
                     .filter((pt) => finite(pt.step) && finite(pt.values[m.key]))

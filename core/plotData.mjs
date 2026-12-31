@@ -1,6 +1,6 @@
 // Shared by the catalog, CLI, desktop rendering, exports and frozen figures.
 // A displayed value never replaces the raw measurement or source unit.
-import { rowsFor, metric, finite, tCritical } from './analytics.mjs'
+import { rowsFor, metric, finite, tCritical, repeatGroup, repeatWarnings } from './analytics.mjs'
 
 // Align interior ticks to readable increments, while retaining both ends
 // of the selected range. Bound the iteration for huge or tiny coordinates.
@@ -77,18 +77,6 @@ export function downsample(set, width) {
   return out
 }
 
-function repeatKey(r, key) {
-  // Compare actual settings where available. A trial with no resolved
-  // configuration or protocol does not silently become a matched replicate.
-  if (r.status !== 'completed' || r.seed == null || !r.observed || !Object.keys(r.observed).length) return
-  const criteria = [r.dataset, r.split, r.preprocessing, r.evaluation, r.revision]
-  if (/latency|vram|speed|throughput|time/i.test(key)) criteria.push(r.hardware, r.precision, r.protocol)
-  if (criteria.some((x) => !x)) return
-  const config = Object.entries(r.observed)
-    .filter(([k]) => !['seed', 'random_seed', 'random_state'].includes(k))
-    .sort(([a], [b]) => a.localeCompare(b))
-  return JSON.stringify([criteria, config, r.metricVersions?.[key], key])
-}
 function addBands(groups, mode) {
   let index = 0
   for (const series of groups.values()) {
@@ -199,8 +187,8 @@ export function plotRows(p, q) {
       }
     }
     if (['ci', 'sd'].includes(q.band)) {
-      const group = repeatKey(run, m.key)
-      if (!group) continue
+      if (run.status !== 'completed' || repeatWarnings(run, m.key).length) continue
+      const group = repeatGroup(run, m.key)
       if (!groups.has(group)) groups.set(group, [])
       groups.get(group).push({ rows: data, seed: String(run.seed) })
     }
