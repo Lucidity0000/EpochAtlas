@@ -17,10 +17,8 @@ import {
   Moon,
   Sun,
   ArrowRight,
-  ArrowUpRight,
   FolderSearch,
   Plus,
-  Activity,
   Star,
   Bot,
   ChartSpline,
@@ -57,8 +55,7 @@ import {
   label,
 } from './ui.jsx'
 import {
-  best,
-  latest,
+  resultCheckpoint,
   metric,
   rank,
   format,
@@ -68,14 +65,18 @@ import {
   score,
   finite,
 } from '../../core/analytics.mjs'
-import { OverviewPlot, QuickPlot, basePlot } from './chart.jsx'
+import { OverviewPlot, QuickPlot, basePlot, colors } from './chart.jsx'
+import { EvidenceLinks, UsageDetails } from './OverviewDetails.jsx'
 import { Runs, RunDetail, Compare, Checkpoints, CheckpointView, RunForm } from './runs.jsx'
 import { Library } from './Library.jsx'
 import { Journal, SettingsPage, NoteForm } from './workspace.jsx'
 import { Agents, Queue, ActivityView } from './Automation.jsx'
 import { Lineage } from './Lineage.jsx'
 import { Scan } from './Scan.jsx'
-import { Backups, Storage } from './Backups.jsx'
+import { SearchView } from './Search.jsx'
+import { CheckpointComparison } from './Comparison.jsx'
+import { ManagerImport } from './ManagerImport.jsx'
+import { Backups, Storage, ArchiveEstimate } from './Backups.jsx'
 import './style.css'
 const nav = [
   ['Workspace', ['Overview', LayoutDashboard], ['Research journal', NotebookText]],
@@ -130,17 +131,19 @@ class ViewBoundary extends React.Component {
     return this.props.children
   }
 }
-function App({ prefs }) {
+function App({ prefs, location }) {
   const [projects, all] = useState([]),
     [current, setProject] = useState(prefs.current || 'transformer'),
     [p, update] = useState(),
-    [view, setView] = useState(prefs.view || 'Overview'),
+    [view, setView] = useState(prefs.view || (location.legacy ? 'Projects' : 'Overview')),
     [param, setParam] = useState(prefs.run),
+    [visit, setVisit] = useState(0),
     [modal, show] = useState(),
     [alert, toast] = useState(''),
     [dark, mode] = useState(!!prefs.dark),
     [collapsed, collapse] = useState(false)
   const timeout = useRef(),
+    recent = useRef(new Map(Object.entries(prefs.recent || {}))),
     lastRevision = useRef(),
     sequence = useRef(0),
     currentRef = useRef(current)
@@ -153,7 +156,7 @@ function App({ prefs }) {
   async function refresh() {
     if (currentRef.current !== current) return
     const request = ++sequence.current,
-      items = await call('list')
+      items = await call('list', { volumes: true })
     if (currentRef.current !== current || request !== sequence.current) return
     all(items)
     const revision = items.find((t) => t.id === current)?.revision
@@ -175,14 +178,16 @@ function App({ prefs }) {
   }
   const go = (v, arg) => {
     show(null)
+    setVisit((n) => n + 1)
     setView(v)
     setParam(arg)
     window.scrollTo(0, 0)
   }
-  const select = (id, v = 'Overview', arg) => {
+  const select = (id, v, arg) => {
     currentRef.current = id
     setProject(id)
-    go(v, arg)
+    const prior = recent.current.get(id)
+    go(v || prior?.view || 'Overview', v ? arg : prior?.run)
   }
   useEffect(() => {
     refresh().catch(async (e) => {
@@ -215,19 +220,26 @@ function App({ prefs }) {
   }, [])
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
-    call('preferences', { view, current, dark, run: view === 'Run' ? param : undefined }).catch(() => {})
+    const run = view === 'Run' ? param?.id || param : undefined
+    if (view !== 'Projects') recent.current.set(current, { view, run })
+    call('preferences', { view, current, dark, run }).catch(() => {})
   }, [view, current, dark, param])
   if (!p || p.id !== current) return <div className="empty">{alert || 'Opening local catalog…'}</div>
   const Page = pages[view] || Overview
   const close = () => show(null)
   const form = (title, fields, save, submit, children) =>
     show({ type: 'form', title, fields, save, submit, children })
-  const openCP = (run, id) => show({ type: 'checkpoint', run, id })
+  const openCP = (run, id, metric) => show({ type: 'checkpoint', run, id, metric })
   const plot = (q = {}) => go('Quick Plot', { ...basePlot(p), ...q })
-  const backup = (checkpoints, runs) => go('Drive backups', { checkpoints, runs })
+  const backup = (checkpoints, runs) =>
+    view === 'Quick Plot' || ['checkpoint', 'compareCheckpoints'].includes(modal?.type)
+      ? show({ type: 'archiveEstimate', checkpoints, runs })
+      : go('Drive backups', { checkpoints, runs })
   const ctx = {
     p,
+    location,
     projects,
+    recent: recent.current,
     current,
     select,
     view,
@@ -257,7 +269,12 @@ function App({ prefs }) {
             <img src="/icon.svg" width="38" alt="" />
             <span>EpochAtlas</span>
           </button>
-          <button className="switcher" onClick={() => show({ type: 'projects' })} title="Switch project">
+          <button
+            className="switcher"
+            onClick={() => show({ type: 'projects' })}
+            title="Switch project"
+            aria-label={'Switch project · ' + p.name}
+          >
             <Folder size={17} />
             <b>{p.name}</b>
             <ChevronsUpDown size={15} />
@@ -304,13 +321,18 @@ function App({ prefs }) {
                   {p.name}
                 </button>
                 <ChevronRight size={14} />
-                <b>{view === 'Run' ? param : view}</b>
+                <b>{view === 'Run' ? param?.id || param : view}</b>
               </>
             )}
             <div className="grow" />
-            <button className="search" onClick={() => show({ type: 'search' })}>
+            <button
+              className="search"
+              aria-label="Search projects and evidence"
+              aria-keyshortcuts="Control+k Meta+k"
+              onClick={() => show({ type: 'search' })}
+            >
               <Search size={16} />
-              <span>Search projects...</span>
+              <span>Search catalog…</span>
               <kbd>Ctrl K</kbd>
             </button>
             <IconBtn
@@ -327,7 +349,7 @@ function App({ prefs }) {
             </span>
           </header>
           <div className="content stack">
-            <ViewBoundary key={p.id + view + JSON.stringify(param)} go={go}>
+            <ViewBoundary key={p.id + view + visit} go={go}>
               <Page />
             </ViewBoundary>
           </div>
@@ -356,11 +378,15 @@ function App({ prefs }) {
         </Modal>
       )}
       {modal?.type === 'search' && <SearchView />}
+      {modal?.type === 'managerImport' && <ManagerImport />}
       {modal?.type === 'note' && <NoteForm />}
       {modal?.type === 'checkpoint' && <CheckpointView />}
+      {modal?.type === 'compareCheckpoints' && <CheckpointComparison />}
+      {modal?.type === 'archiveEstimate' && <ArchiveEstimate />}
       {modal?.type === 'newrun' && <RunForm />}
       {modal?.type === 'scan' && <Scan />}
       {modal?.type === 'activity' && <ActivityView />}
+      {modal?.type === 'usage' && <UsageDetails />}
       {modal?.type === 'json' && (
         <Modal title={modal.title} close={close} wide>
           <Json data={modal.data} />
@@ -398,14 +424,14 @@ function newProject(ctx, scan = false) {
   )
 }
 function ProjectList() {
-  const { projects, select } = useApp()
+  const { projects, select, recent } = useApp()
   return projects.map((p) => (
     <button key={p.id} className="projectItem row" onClick={() => select(p.id)}>
       <FolderOpen size={20} />
       <b>{p.name}</b>
       {p.example && <span className="tag">Example</span>}
       <div className="grow" />
-      {p.count} runs
+      <small>{recent.get(p.id)?.run || recent.get(p.id)?.view || p.count + ' runs'}</small>
       <ChevronRight size={16} />
     </button>
   ))
@@ -426,9 +452,28 @@ function Home() {
           New project
         </Btn>
       </Title>
+      {ctx.location.legacy && (
+        <Card title="ML Experiment Manager catalog found">
+          <p>
+            EpochAtlas opened a separate catalog. Preview the earlier projects to bring their runs and results
+            here.
+          </p>
+          <Btn icon={FolderOpen} onClick={() => show({ type: 'managerImport' })}>
+            Review earlier catalog
+          </Btn>
+        </Card>
+      )}
       <Card title="Starred and recent" className="flush">
         <Table
-          headers={['Project', 'Runs', 'Running', 'Locations', 'Storage', 'Warnings', 'Last activity']}
+          headers={[
+            'Project',
+            'Runs',
+            'Running',
+            'Local storage by location',
+            'Total',
+            'Warnings',
+            'Last activity',
+          ]}
           rows={projects
             .toSorted((a, b) => Number(!!b.starred) - Number(!!a.starred))
             .map((item) => [
@@ -437,16 +482,47 @@ function Home() {
                 {item.name}
                 {item.example ? ' · Example' : ''}
               </button>,
-              item.count,
-              item.running,
-              item.locations.join(', '),
-              bytes(item.bytes),
-              item.warnings,
+              <button className="link" onClick={() => select(item.id, 'Runs')}>
+                {item.count}
+              </button>,
+              item.running ? (
+                <button className="link" onClick={() => select(item.id, 'Runs', { status: 'running' })}>
+                  {item.running}
+                </button>
+              ) : (
+                0
+              ),
+              item.volumes?.length
+                ? item.volumes.map((v) => (
+                    <div key={v.name}>
+                      {v.name} · {bytes(v.bytes)}
+                    </div>
+                  ))
+                : item.locations.join(', ') || '—',
+              <button className="link" onClick={() => select(item.id, 'Disk map')}>
+                {bytes(item.bytes)}
+              </button>,
+              item.warnings ? (
+                <button
+                  className="link"
+                  title="Failed and interrupted runs"
+                  onClick={() => select(item.id, 'Runs', { warnings: true })}
+                >
+                  {item.warnings}
+                </button>
+              ) : (
+                0
+              ),
               ago(item.updated),
             ])}
         />
       </Card>
-      <div>
+      <div className="row wrap">
+        {!ctx.location.legacy && (
+          <Btn icon={FolderOpen} onClick={() => show({ type: 'managerImport' })}>
+            Import earlier catalog
+          </Btn>
+        )}
         <Btn icon={Box} onClick={async () => select((await call('create', { example: true })).id)}>
           Import example project
         </Btn>
@@ -454,57 +530,14 @@ function Home() {
     </>
   )
 }
-function SearchView() {
-  const { projects, close, select } = useApp(),
-    [q, set] = useState(''),
-    [items, results] = useState([])
-  useEffect(() => {
-    let live = true
-    Promise.all(projects.map(async (p) => await api(p.id, 'search', { query: q }))).then(
-      (data) => live && results(data),
-    )
-    return () => {
-      live = false
-    }
-  }, [q, projects])
-  return (
-    <Modal title="Search projects and evidence" close={close}>
-      <input
-        autoFocus
-        value={q}
-        onChange={(e) => set(e.target.value)}
-        placeholder="Find runs, projects, briefs, or settings…"
-      />
-      {items.map((p) => (
-        <div key={p.id}>
-          <button onClick={() => select(p.id)}>
-            <b>{p.name}</b>
-          </button>
-          {p.attempts.slice(0, 40).map((r) => (
-            <button key={r.id} className="projectItem" onClick={() => select(p.id, 'Run', r.id)}>
-              <b>{r.id}</b> {r.name} · {r.brief}
-            </button>
-          ))}
-          {q &&
-            p.notes
-              .filter((n) => n.text.toLowerCase().includes(q.toLowerCase()))
-              .map((n) => (
-                <button key={n.id} className="projectItem" onClick={() => select(p.id, 'Research journal')}>
-                  {n.text}
-                </button>
-              ))}
-        </div>
-      ))}
-    </Modal>
-  )
-}
 function Overview() {
   const ctx = useApp(),
-    { p, go, show, act, form, select, call, plot } = ctx,
+    { p, go, show, act, select, call, plot, openCP } = ctx,
     m = metric(p)
   const ranked = rank(p),
     win = ranked[0],
-    winner = p.runs.find((r) => r.id === win?.id)
+    winner = p.runs.find((r) => r.id === win?.id),
+    winningCP = winner && resultCheckpoint(winner, m, win.value)
   const gpu = p.runs.map((r) => r.gpuHours).filter(finite),
     fail = p.runs.filter((r) => r.status === 'failed').length,
     complete = p.runs.filter((r) => r.status === 'completed').length
@@ -512,10 +545,18 @@ function Overview() {
   const locations = [...new Set(p.runs.map((r) => r.location).filter(Boolean))]
   const [plan, setPlan] = useState()
   useEffect(() => {
+    let active = true
     call('storage.plan', {})
-      .then(setPlan)
-      .catch(() => {})
-  }, [p.updated])
+      .then((data) => {
+        if (active) setPlan(data)
+      })
+      .catch(() => {
+        if (active) setPlan(null)
+      })
+    return () => {
+      active = false
+    }
+  }, [p.id, p.updated])
   return (
     <>
       <Title
@@ -563,20 +604,34 @@ function Overview() {
               tone="blue"
               title={'Best ' + (m.name === 'Validation accuracy' ? 'val. accuracy' : m.name.toLowerCase())}
               value={format(win?.value, m)}
-              onClick={() => go('Compare')}
+              onClick={() =>
+                go(
+                  'Compare',
+                  win && p.baseline && win.id !== p.baseline
+                    ? { runs: [p.baseline, win.id], baseline: p.baseline, key: m.key }
+                    : undefined,
+                )
+              }
             >
-              {win && (
+              {win ? (
                 <>
-                  <b className="blueText">{win.id}</b>
-                  <span>vs. {p.baseline}</span>
-                  {finite(win.delta) && (
+                  <b className="blueText">
+                    {win.id}
+                    {winningCP?.epoch != null ? ' · E' + winningCP.epoch : ''}
+                  </b>
+                  <span>{win.id === p.baseline ? 'Baseline' : 'vs. ' + p.baseline}</span>
+                  {win.id !== p.baseline && finite(win.delta) && (
                     <strong className="positive">
-                      {win.delta >= 0 ? '↑ ' : '↓ '}
+                      {win.delta === 0 ? '= ' : win.delta > 0 ? '↑ ' : '↓ '}
                       {Math.abs(+win.delta.toFixed(m.precision))}
                       {m.unit === '%' ? ' pp' : ''}
                     </strong>
                   )}
                 </>
+              ) : p.baseline ? (
+                'No comparable result'
+              ) : (
+                'Choose baseline'
               )}
             </Kpi>
             <Kpi
@@ -595,7 +650,7 @@ function Overview() {
               tone="teal"
               title="GPU time"
               value={gpu.length ? duration(gpu.reduce((a, b) => a + b, 0) * 3600) : '—'}
-              onClick={() => go('Queue')}
+              onClick={() => show({ type: 'usage' })}
             >
               {gpu.length ? 'Across ' + gpu.length + ' runs' : 'Usage unavailable'}
             </Kpi>
@@ -635,28 +690,20 @@ function Overview() {
                 {ago(brief?.created || p.updated)}
               </div>
               <p>{p.brief || 'Add a brief to record your latest finding.'}</p>
-              <div className="row wrap">
-                {[...new Set(brief?.evidence?.map((e) => e.run_id))].map((id) => (
-                  <RunLink key={id} id={id}>
-                    <span className="ref">
-                      {id} <ArrowUpRight size={12} />
-                    </span>
-                  </RunLink>
-                ))}
-              </div>
+              <EvidenceLinks evidence={brief?.evidence} />
               <div className="next">
                 <h3>
                   <Lightbulb size={16} /> Next experiment
                 </h3>
                 <p>{p.next || 'No experiment proposed yet.'}</p>
               </div>
-              <button className="link row" onClick={() => go('Research journal')}>
+              <button className="link row" onClick={() => go('Research journal', { note: brief?.id })}>
                 Open journal <ArrowRight size={14} />
               </button>
             </Card>
           </div>
           <Card
-            className="flush"
+            className="flush recentTable"
             title="Recent runs"
             actions={
               <button className="link row" onClick={() => go('Runs')}>
@@ -676,23 +723,43 @@ function Overview() {
               rows={p.runs
                 .toSorted((a, b) => String(b.created).localeCompare(a.created))
                 .slice(0, 6)
-                .map((r) => [
-                  <RunLink id={r.id} />,
-                  <button className="runName" onClick={() => go('Run', r.id)} title={r.brief}>
-                    {r.name || r.experiment}
-                    {r.starred && <Star size={13} fill="#f7b43b" stroke="#e9a128" />}
-                  </button>,
-                  <span className={winner === r ? 'best' : ''}>
-                    {format(score(r, m), m)}
-                    {winner === r && <Trophy size={14} />}
-                  </span>,
-                  duration(r.duration),
-                  <span className="row location">
-                    <Monitor size={14} />
-                    {r.location || '—'}
-                  </span>,
-                  <Status value={r.status} />,
-                ])}
+                .map((r) => {
+                  const value = score(r, m),
+                    cp = resultCheckpoint(r, m, value)
+                  return [
+                    <RunLink id={r.id}>
+                      <span className="row">
+                        <i
+                          className="seriesDot"
+                          style={{ background: colors[p.runs.indexOf(r) % colors.length] }}
+                        />
+                        {r.id}
+                      </span>
+                    </RunLink>,
+                    <button className="runName" onClick={() => go('Run', r.id)} title={r.brief}>
+                      <span className="row">
+                        {r.name || r.experiment}
+                        {r.starred && <Star size={13} fill="#f7b43b" stroke="#e9a128" />}
+                      </span>
+                      {r.brief && <small>{r.brief}</small>}
+                    </button>,
+                    <button
+                      className={'row resultLink ' + (winner === r ? 'best' : '')}
+                      onClick={() => (cp ? openCP(r.id, cp.id, m.key) : go('Run', r.id))}
+                      title={cp ? 'Open ' + cp.id : 'Open run metrics'}
+                    >
+                      <span>{format(value, m)}</span>
+                      {cp?.epoch != null && <small>E{cp.epoch}</small>}
+                      {winner === r && <Trophy size={14} />}
+                    </button>,
+                    duration(r.duration),
+                    <span className="row location">
+                      <Monitor size={14} />
+                      {r.location || '—'}
+                    </span>,
+                    <Status value={r.status} />,
+                  ]
+                })}
             />
           </Card>
         </>
@@ -752,6 +819,6 @@ function Kpi({ icon: Icon, tone, title, value, children, onClick }) {
   )
 }
 const root = createRoot(document.getElementById('app'))
-api(null, 'preferences')
-  .then((prefs) => root.render(<App prefs={prefs} />))
+Promise.all([api(null, 'preferences'), api(null, 'catalog.location')])
+  .then(([prefs, location]) => root.render(<App prefs={prefs} location={location} />))
   .catch((e) => root.render(<Empty>{e.message}</Empty>))

@@ -227,7 +227,7 @@ test('Report selection redacts secrets, backup requires a fresh preview, no writ
   assert.deepEqual(await readdir(destination), [])
 })
 test('C02: portable catalog reads manifests only, resolves concurrent revisions and fetches weights on demand', async (t) => {
-  const { p, ctx, call, home, backup } = await fixture(t)
+  const { p, ctx, home, backup } = await fixture(t)
   p.notes.push({ id: 'n1', subject: 'R001', text: 'Initial' })
   const full = await backup()
   assert.equal(full.status, 'completed', full.error)
@@ -488,7 +488,7 @@ test('DRV-08: a reviewed standalone Google report is private until a separate re
 
 async function managedFixture(t) {
   const state = await fixture(t)
-  const { p, call, files, home, backup } = state
+  const { call, files, home, backup } = state
   const contents = new Map()
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     assert.match(url, /^https:\/\/www\.googleapis\.com\//)

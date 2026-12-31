@@ -16,7 +16,7 @@ export function scrub(s) {
   return String(s)
     .replace(/(https?:\/\/)[^/\s@]+@/gi, '$1[redacted]@')
     .replace(
-      /\b(?:sk-[\w-]{12,}|gh[pousr]_\w+|AKIA[0-9A-Z]{16}|AIza[\w-]{35}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g,
+      /\b(?:sk-[\w-]{12,}|gh[pousr]_\w+|(?:github_pat_|hf_|ya29\.)[\w.-]{8,}|AKIA[0-9A-Z]{16}|AIza[\w-]{35}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g,
       '[redacted]',
     )
     .replace(/\b(bearer|basic)\s+[\w+/=._-]{8,}/gi, '$1 [redacted]')

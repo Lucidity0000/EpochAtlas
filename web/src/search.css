@@ -1,0 +1,94 @@
+dialog.searchDialog {
+  width: min(680px, 94vw);
+}
+.searchDialog .body {
+  gap: 12px;
+}
+.searchInput {
+  color: var(--muted);
+  position: relative;
+}
+.searchInput > svg {
+  position: absolute;
+  left: 14px;
+  pointer-events: none;
+}
+.searchDialog .searchInput input {
+  padding: 12px 14px 12px 42px;
+  font-size: 15px;
+  color: var(--ink);
+  background: var(--soft);
+}
+.scopes {
+  gap: 6px;
+}
+.scopes button {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px 9px;
+  font-size: 12px;
+  font-weight: 550;
+}
+.scopes button[aria-pressed='true'] {
+  background: var(--tint);
+  border-color: var(--brand);
+  color: var(--brand);
+}
+.catalogHits {
+  max-height: 42vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.catalogHits:empty {
+  display: none;
+}
+.catalogHits button {
+  text-align: left;
+  border-radius: 9px;
+  width: 100%;
+  padding: 10px 12px;
+  gap: 12px;
+}
+.catalogHits button:hover {
+  background: var(--soft);
+}
+.catalogHits .glyph {
+  background: var(--soft);
+  color: var(--muted);
+}
+.catalogHits button[aria-selected='true'] {
+  background: var(--tint);
+  color: var(--brand);
+}
+.catalogHits button[aria-selected='true'] .glyph {
+  background: var(--card);
+  color: var(--brand);
+}
+.catalogHits b {
+  color: var(--brand);
+}
+.hitTitle,
+.hitMeta {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hitTitle {
+  color: var(--ink);
+  font-weight: 540;
+}
+.hitMeta {
+  margin-top: 2px;
+}
+.hitTarget {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 2px var(--tint);
+  scroll-margin-top: 90px;
+}
+tr:has(.hitFile) {
+  background: var(--tint);
+}
+.hitFile {
+  scroll-margin: 120px 0;
+  font-weight: 600;
+}

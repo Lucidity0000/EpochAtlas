@@ -13,7 +13,6 @@ import {
   Pause,
   RotateCw,
   ArrowRight,
-  Check,
   CloudOff,
   SlidersHorizontal,
   Star,
@@ -995,10 +994,31 @@ function Rules() {
     </div>
   )
 }
-export function Backups() {
-  const { p, param, call, act, form, go } = useApp()
-  const [include, mode] = useState('weights'),
-    [roles, setRoles] = useState(['weights'])
+function ArchiveMode({ include, mode, roles, setRoles }) {
+  return (
+    <>
+      <Select
+        options={modes}
+        value={include}
+        onChange={(e) => mode(e.target.value)}
+        aria-label="Archive content"
+      />
+      {include === 'custom' && (
+        <div className="row wrap">
+          {['weights', 'state', 'config', 'tokenizer', 'source', 'data', 'log', 'other'].map((r) => (
+            <CheckBox key={r} checked={roles.includes(r)} change={() => setRoles(toggle(roles, r))}>
+              {label(r)}
+            </CheckBox>
+          ))}
+        </div>
+      )}
+    </>
+  )
+}
+function useArchivePlan(param) {
+  const { p, call } = useApp()
+  const [include, mode] = useState(param?.include || 'weights'),
+    [roles, setRoles] = useState(param?.roles || ['weights'])
   const allCP = p.runs.flatMap((r) => r.checkpoints.map((c) => c.id))
   const initial = param?.checkpoints?.length
     ? param.checkpoints
@@ -1013,8 +1033,8 @@ export function Backups() {
         ? param.runs
         : p.runs.map((r) => r.id),
   )
-  const [account, setAccount] = useState(),
-    [plan, setPlan] = useState(),
+
+  const [plan, setPlan] = useState(),
     [error, setError] = useState('')
   const metadata = ['metadata', 'report'].includes(include)
   const limited = selected.length && (!metadata || selected.length < allCP.length)
@@ -1023,9 +1043,6 @@ export function Backups() {
     : p.runs.filter((r) => r.checkpoints.some((c) => selected.includes(c.id))).map((r) => r.id)
   const request = { runs: filtered, checkpoints: limited ? selected : [], include, roles }
   const ready = metadata ? runs.length > 0 || !p.runs.length : selected.length > 0
-  useEffect(() => {
-    call('drive.status').then(setAccount)
-  }, [JSON.stringify(p.drive), p.archives.length])
   useEffect(() => {
     let active = true
     setError('')
@@ -1043,6 +1060,99 @@ export function Backups() {
       active = false
     }
   }, [JSON.stringify(request), p.updated, ready])
+
+  return {
+    allCP,
+    include,
+    mode,
+    roles,
+    setRoles,
+    selected,
+    choose,
+    runs,
+    setRuns,
+    request,
+    ready,
+    error,
+    plan,
+    metadata,
+  }
+}
+
+// The chart stays mounted, including its zoom range and unsaved selections.
+// Transfers are only available after leaving this read-only preview and
+// reviewing the current manifest on the destination page.
+export function ArchiveEstimate() {
+  const { modal, close, go } = useApp()
+  const { include, mode, roles, setRoles, selected, runs, ready, error, plan } = useArchivePlan(modal)
+  return (
+    <Modal title="Backup preview" close={close} wide>
+      <div className="row spread wrap">
+        <div className="grow">
+          <h3>
+            {selected.length} {selected.length === 1 ? 'checkpoint' : 'checkpoints'} · {runs.length}{' '}
+            {runs.length === 1 ? 'run' : 'runs'}
+          </h3>
+          <p className="muted small">Estimate only. No transfer has started.</p>
+        </div>
+        <ArchiveMode {...{ include, mode, roles, setRoles }} />
+      </div>
+      {!!selected.length && (
+        <div className="row wrap">
+          {selected.slice(0, 8).map((id) => (
+            <span key={id} className="tag">
+              {id}
+            </span>
+          ))}
+          {selected.length > 8 && <small>and {selected.length - 8} more</small>}
+        </div>
+      )}
+      {!ready ? (
+        <Empty>No checkpoints in this selection. Choose a report or metadata.</Empty>
+      ) : error ? (
+        <div className="warn">{error}</div>
+      ) : !plan ? (
+        <Empty>Preparing preview…</Empty>
+      ) : (
+        <Review plan={plan} />
+      )}
+      <div className="row end wrap">
+        <Btn onClick={close}>Close preview</Btn>
+        <Btn
+          icon={ArrowRight}
+          tone="primary"
+          disabled={!ready || !!error || !plan}
+          onClick={() => go('Drive backups', { include, roles, checkpoints: selected, runs })}
+        >
+          Continue to Drive backups
+        </Btn>
+      </div>
+    </Modal>
+  )
+}
+
+export function Backups() {
+  const { p, param, call, act, form, go } = useApp()
+  const [account, setAccount] = useState()
+  const {
+    allCP,
+    include,
+    mode,
+    roles,
+    setRoles,
+    selected,
+    choose,
+    runs,
+    setRuns,
+    request,
+    ready,
+    error,
+    plan,
+    metadata,
+  } = useArchivePlan(param)
+  useEffect(() => {
+    call('drive.status').then(setAccount)
+  }, [JSON.stringify(p.drive), p.archives.length])
   const m = metric(p)
   function selectCP(c, r) {
     const ids = toggle(selected, c.id)
@@ -1118,21 +1228,7 @@ export function Backups() {
           }
         >
           <div className="stack">
-            <Select
-              options={modes}
-              value={include}
-              onChange={(e) => mode(e.target.value)}
-              aria-label="Archive content"
-            />
-            {include === 'custom' && (
-              <div className="row wrap">
-                {['weights', 'state', 'config', 'tokenizer', 'source', 'data', 'log', 'other'].map((r) => (
-                  <CheckBox key={r} checked={roles.includes(r)} change={() => setRoles(toggle(roles, r))}>
-                    {label(r)}
-                  </CheckBox>
-                ))}
-              </div>
-            )}
+            <ArchiveMode {...{ include, mode, roles, setRoles }} />
             <div className="baScroll baSelection">
               {p.runs.map((r) => (
                 <div className="baRun" key={r.id}>

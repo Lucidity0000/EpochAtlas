@@ -3,6 +3,7 @@ from pathlib import Path
 from subprocess import Popen, PIPE
 from tempfile import TemporaryDirectory
 import csv
+import json
 import os
 
 from playwright.sync_api import sync_playwright
@@ -53,11 +54,44 @@ def check(page, folder):
     assert "+1.2 percentage points" in html and "dropout" in html and "Run the recorded baseline" in html
     assert "<script" not in html and "https://" not in html
     click("Advanced charts")
+    page.context.grant_permissions(["clipboard-read", "clipboard-write"])
     for kind in ["Heatmap", "Radar", "Parallel coordinates", "Pareto frontier"]:
         page.locator(".advanced select").first.select_option(kind)
         page.locator(".advanced-canvas svg").wait_for()
-        assert "R006" in exported("CSV").read_text()
-        assert "<svg" in exported("SVG").read_text()
+        records = list(csv.DictReader(exported("CSV").read_text().splitlines()))
+        assert any(r["run"] == "R006" and r["unit"] == "%" for r in records)
+        assert any(r["checkpoint"] == "R006-E75" and r["plotted"] == "true" for r in records)
+        svg = exported("SVG").read_text()
+        assert "<svg" in svg and "var(--" not in svg
+        assert exported("PNG").read_bytes().startswith(b"\x89PNG")
+        assert exported("PDF").read_bytes().startswith(b"%PDF")
+        click("Copy")
+        page.get_by_text("Copied plot", exact=True).wait_for()
+        assert page.evaluate("async () => (await navigator.clipboard.read())[0].types.includes('image/png')")
+        click("Pin")
+        dialog.get_by_label("Plot name").fill("Review " + kind)
+        dialog.get_by_text("Freeze source values and definitions", exact=True).click()
+        dialog.get_by_role("button",name="Save",exact=True).click()
+        click("Review " + kind + " · Frozen")
+        assert page.locator(".advanced select").first.is_disabled()
+        assert page.locator(".advanced select").first.input_value() == kind
+        assert list(csv.DictReader(exported("CSV").read_text().splitlines())) == records
+        click("Open live version")
+        assert page.locator(".advanced select").first.is_enabled()
+    page.locator("nav").get_by_text("Overview", exact=True).click()
+    click("Review Radar")
+    assert page.locator(".advanced select").first.input_value() == "Radar"
+    click("Open live version")
+    click("Training charts")
+    page.locator(".plot-chart svg").first.wait_for()
+    page.locator(".plot-rows").get_by_role("button", name="76", exact=True).first.click()
+    dialog.locator("textarea").fill("Annotate this early value")
+    click("Save note")
+    page.get_by_text("Note saved", exact=True).wait_for()
+    page.locator("nav").get_by_text("Research journal", exact=True).click()
+    page.locator("button.ref").filter(has_text="R004 · Epoch 0").first.click()
+    evidence = json.loads(dialog.locator("pre").text_content())
+    assert evidence["value"] == 76 and evidence["observationIndex"] == 0
 
 
 def main():

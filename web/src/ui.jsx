@@ -83,9 +83,9 @@ export function Title({ name, subtitle, children }) {
     </div>
   )
 }
-export function Card({ title, children, actions, className = '' }) {
+export function Card({ title, children, actions, className = '', ...props }) {
   return (
-    <section className={'card ' + className}>
+    <section className={'card ' + className} {...props}>
       {(title || actions) && (
         <div className="cardHead row">
           <h2 className="grow">{title}</h2>
@@ -155,7 +155,7 @@ export function Tabs({ values, value, set }) {
     </div>
   )
 }
-export function Modal({ title, close, children, wide = false }) {
+export function Modal({ title, close, children, wide = false, className = '' }) {
   const ref = useRef()
   useEffect(() => {
     let el = ref.current
@@ -163,7 +163,7 @@ export function Modal({ title, close, children, wide = false }) {
     return () => el.close()
   }, [])
   return (
-    <dialog className={wide ? 'wide' : ''} ref={ref} onCancel={close}>
+    <dialog className={wide ? 'wide' : className} ref={ref} onCancel={close}>
       <div className="row modalHead">
         <h2 className="grow">{title}</h2>
         <IconBtn title="Close" icon={X} onClick={close} />

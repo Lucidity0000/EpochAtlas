@@ -14,10 +14,12 @@ const help = [
   '  mlm context --project transformer --format markdown',
   '  mlm search "dropout" --project transformer',
   '  mlm compare R005 R006 --baseline R005 --format json',
+  '  mlm compare --checkpoints R006-E75,R006-E100 --baseline R006-E75',
   '  mlm plot --runs R005,R006 --metrics val_accuracy,val_loss --x epoch --format csv',
   '  mlm drive preview --run R006 --epochs 75,100 --include weights',
   '  mlm storage plan --free 100GB --protect published,active,starred',
   '  mlm run --human --project ID --experiment trial -- python train.py',
+  '  mlm run --human --detach --project ID -- python train.py',
   '  mlm scan --human /absolute/path --project ID',
   '  mlm call ACTION JSON --project ID   (use - for JSON from stdin)',
   '  mlm skill install --tool codex|claude|both --human',
@@ -34,6 +36,7 @@ function parse(tokens) {
   let command = []
   const flags = new Set([
     'human',
+    'detach',
     'help',
     'freeze',
     'watch',
@@ -155,12 +158,7 @@ function install(tool) {
   if (!['codex', 'claude', 'both'].includes(tool)) throw Error('Choose --tool codex, claude or both')
   const selected = tool === 'both' ? ['codex', 'claude'] : [tool]
   return selected.map((client) => {
-    const folder = path.join(
-      os.homedir(),
-      client === 'codex' ? '.agents' : '.claude',
-      'skills',
-      'epochatlas',
-    )
+    const folder = path.join(os.homedir(), client === 'codex' ? '.agents' : '.claude', 'skills', 'epochatlas')
     const src = path.join(import.meta.dirname, 'skills', 'epochatlas', 'SKILL.md')
     const dest = path.join(folder, 'SKILL.md')
     fs.mkdirSync(folder, { recursive: true, mode: 0o700 })
@@ -209,7 +207,7 @@ async function perform(ctx, words, command, opts) {
     if (command.length) args.command = command
   } else if (action === 'compare' && rest.length) args.runs = rest
   else if (action === 'search' && rest.length) args.query = rest.join(' ')
-  if (action === 'run.launch' || action === 'queue.start') args.wait = true
+  if (action === 'run.launch' || action === 'queue.start') args.wait = !args.detach
   if (action === 'run.launch' || action === 'queue.enqueue') args.cwd ||= process.cwd()
   if (action === 'scan.import') await waitForScan(ctx, args.id)
   const result = await ctx.dispatch(action, args)

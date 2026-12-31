@@ -1,12 +1,24 @@
 # EpochAtlas
 
-An offline desktop catalog for existing training folders, new attempts, experiment comparisons and reviewed backups. **Version 1.0.0-rc.1** is an unsigned release candidate for x64. Use a separate backup of valuable training data. See [verification and limitations](STATUS.md) before using the storage tools.
+An offline desktop catalog for existing training folders, new attempts, experiment comparisons and reviewed backups. **Version 1.0.0-rc.2** is an unsigned release candidate for x64. Keep a separate backup of valuable training data. See [verification and limitations](STATUS.md) before using the storage tools.
 
 The desktop, CLI and Python SDK now use the EpochAtlas name. Existing `mlm` scripts, `MLM_*` variables, the `mlm-wsl` bridge and local catalogs remain compatible. The original project specification retains its working title.
+
+Moving from the Python ML Experiment Manager 0.1 build? [Compare the builds](STATUS.md#comparing-the-two-builds) and [preview an import](STORAGE.md#bring-over-an-ml-experiment-manager-01-project) without changing the original database.
 
 [Download the Windows and Linux builds](https://github.com/Lucidity0000/EpochAtlas/releases) · [Native installer checks](https://github.com/Lucidity0000/EpochAtlas/actions/workflows/native-install.yml)
 
 ![EpochAtlas showing the Transformer Lab example project](docs/EpochAtlas-overview.png)
+
+## What changed in RC2
+
+- Find runs, checkpoints, files, notes, plots and metrics across projects with **Ctrl+K**. Return to your last view when switching projects.
+- Follow a result from the overview to its exact checkpoint. Open **GPU time** for per-run costs and **Projects** for local storage by volume.
+- Compare selected checkpoints, switch archive modes and review estimated bytes without losing a chart selection. Annotate a specific measurement even when several share the same epoch.
+- Save, pin, freeze and export all four advanced charts. Keep original scores, units and eligibility decisions in a frozen figure.
+- Approved local commands keep recording when their launching client exits. Use `mlm run --human --detach` to return immediately. An explicit cancellation still stops the command.
+
+**Upgrading from EpochAtlas RC1** uses the existing catalog. Finish or cancel active work, save a catalog snapshot in Settings, close all clients and install the new release. Keep your earlier backup if you plan to go back to RC1, which cannot interpret all RC2 figures. The Python ML Experiment Manager uses a different format and has a separate [reviewed import](STORAGE.md#bring-over-an-ml-experiment-manager-01-project).
 
 ## Start the desktop
 
@@ -47,7 +59,9 @@ Some Linux installations restrict Chromium user namespaces for unpackaged apps. 
 4. In **Settings**, select Macro F1 as the primary metric. The best checkpoint moves to epoch 100. In **Research journal**, revise a finding or link an observation to a question. Older revisions remain available.
 5. Click **Projects → New project** to create your own workspace. Choose **Scan folders**, set the root, depth and exclusions, inspect the proposals and confirm the selected records. Set a baseline and preferred metric in **Settings**. Numeric values stay on the source scale. For example, the built-in accuracy definition expects 94.8 for 94.8%. For fractions, define a calculated metric such as `accuracy_fraction * 100` with unit `%`.
 
-Use **Ctrl+K** to search, **Tab** to move through controls, **Escape** to dismiss a dialog and the moon or sun icon to switch themes. The navigation button at the top left toggles the sidebar. Charts have tabular data.
+Press **Ctrl+K** to search across projects. Try `R006-E75`, `weights.safetensors` or `learning_rate=0.005`. Filter by result type and use the arrow keys and Enter to open a record. File matches highlight the row without opening the underlying file. Switching projects remembers each workspace's last page and run.
+
+Use **Tab** to move through controls, **Escape** to dismiss a dialog and the moon or sun icon to switch themes. The navigation button at the top left toggles the sidebar. Charts have tabular data.
 
 ## Record a real CPU training run
 
@@ -67,7 +81,9 @@ For Windows PowerShell use
 .\mlm.cmd run --human --project PROJECT_ID --cwd "$PWD\sdk" --experiment linear --seed 42 -- python example.py
 ```
 
-Unchanged commands capture their launch context, console output, process state and exit. Use the [Python SDK](sdk/README.md) or scan their output for metrics and checkpoint links. Commands run with your own account permissions. Inspect them and configure output paths before launch. Use `{output}` in an argument or the `MLM_OUTPUT` environment variable to use a new folder. Keep the window or wrapper open during execution.
+Unchanged commands capture their launch context, console output, process state and exit. Use the [Python SDK](sdk/README.md) or scan their output for metrics and checkpoint links. Commands run with your own account permissions. Inspect them and configure output paths before launch. Use `{output}` in an argument or the `MLM_OUTPUT` environment variable to use a new folder.
+
+Once a local managed command starts, a separate recorder can keep collecting logs and writing its exit status after the window closes. The CLI waits by default. Add `--detach` before `--` for an immediate run record. [Follow or cancel a command](AGENTS-GUIDE.md#record-new-work) from the same catalog. Keep the app or local server running for new batch starts, folder watches, transfers and scheduled checks.
 
 ## Working guides
 

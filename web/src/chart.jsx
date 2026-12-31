@@ -1,9 +1,17 @@
 import React, { useEffect, useState, useRef, useId, useMemo } from 'react'
 import { Report } from './Report.jsx'
-import { plotRows, downsample, bound, displayDefinition, conversions } from '../../core/plotData.mjs'
+import {
+  axisTicks,
+  plotRows,
+  downsample,
+  bound,
+  displayDefinition,
+  conversions,
+} from '../../core/plotData.mjs'
 import './chart.css'
+import { exportImage } from './exportImage.mjs'
 import { Advanced } from './Advanced.jsx'
-import { Maximize2, Download, Pin, CloudUpload, Save, Check, Copy } from 'lucide-react'
+import { ArrowRight, Download, Pin, CloudUpload, Save, Copy, GitCompare } from 'lucide-react'
 import {
   useApp,
   Tabs,
@@ -11,7 +19,6 @@ import {
   Card,
   Empty,
   Select,
-  IconBtn,
   CheckBox,
   Title,
   Table,
@@ -19,9 +26,17 @@ import {
   download,
   label,
   RunLink,
-  Modal,
 } from './ui.jsx'
-import { rowsFor, metric, format, finite, best, latest, csv } from '../../core/analytics.mjs'
+import {
+  observationEvidence,
+  rowsFor,
+  metric,
+  format,
+  finite,
+  best,
+  latest,
+  csv,
+} from '../../core/analytics.mjs'
 export const colors = ['#8562db', '#159d92', '#3374f4', '#ee8a3b', '#d3497c', '#307fac']
 const color = (p, id, custom) =>
   (/^#[0-9a-f]{6}$/i.test(custom?.[id]) ? custom[id] : null) ||
@@ -183,7 +198,9 @@ export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) 
   const countX = x0 === x1 || isBar ? 0 : Math.max(2, Math.min(10, Math.floor((r - l) / (isDate ? 115 : 65))))
   const xTicks = isBar
     ? []
-    : Array.from({ length: countX + 1 }, (_, i) => x0 + (i * (x1 - x0)) / (countX || 1))
+    : isDate || logX
+      ? Array.from({ length: countX + 1 }, (_, i) => x0 + (i * (x1 - x0)) / (countX || 1))
+      : axisTicks(x0, x1, countX, ['epoch', 'step'].includes(x) && all.every((d) => Number.isInteger(d.x)))
   const xLabel = (n) =>
     isDate
       ? new Date(n).toLocaleString(undefined, {
@@ -257,7 +274,7 @@ export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) 
         style={{ display: 'block', width: '100%' }}
         fontFamily="Inter, sans-serif"
         fontSize="11"
-        fill="#748197"
+        fill="var(--muted)"
         onPointerDown={start}
         onPointerMove={move}
         onPointerUp={finish}
@@ -516,7 +533,7 @@ export function Legend({ p, ids, selected, set, custom, groups, disabled }) {
   )
 }
 export function OverviewPlot() {
-  const { p, plot, openCP } = useApp(),
+  const { p, plot, openCP, go } = useApp(),
     [selected, set] = useState(null),
     [key, setKey] = useState('')
   const q = basePlot(p),
@@ -535,7 +552,6 @@ export function OverviewPlot() {
             onChange={(e) => setKey(e.target.value)}
             options={p.metrics.map((m) => [m.key, m.name])}
           />
-          <IconBtn title="Open Quick Plot" icon={Maximize2} onClick={() => plot(q)} />
         </>
       }
     >
@@ -547,8 +563,23 @@ export function OverviewPlot() {
         rows={rowsFor(p, q)}
         query={q}
         compact
-        onPoint={(d) => (d.checkpoint ? openCP(d.run, d.checkpoint) : plot(q))}
+        onPoint={(d) => (d.checkpoint ? openCP(d.run, d.checkpoint, d.metric) : plot(q))}
       />
+      <div className="row chartFooter">
+        {p.baseline ? (
+          <>
+            Baseline <RunLink id={p.baseline} />
+          </>
+        ) : (
+          <button className="link" onClick={() => go('Compare')}>
+            Choose baseline
+          </button>
+        )}
+        <div className="grow" />
+        <button className="link row" title="Open Quick Plot" onClick={() => plot(q)}>
+          Quick Plot <ArrowRight size={14} />
+        </button>
+      </div>
     </Card>
   )
 }
@@ -599,6 +630,7 @@ function combineSVG(ref, p, q) {
       { width: w, height: h } = chart.viewBox.baseVal
     text(chart.querySelector('title').textContent, offset + 15)
     clone.removeAttribute('style')
+    attr(clone, 'fill', '#52657d')
     attr(clone, 'x', 20)
     attr(clone, 'y', offset + 24)
     attr(clone, 'width', w)
@@ -610,30 +642,6 @@ function combineSVG(ref, p, q) {
   attr(root, 'height', offset)
   attr(root, 'viewBox', '0 0 ' + width + ' ' + offset)
   return new XMLSerializer().serializeToString(root)
-}
-async function exportImage(svg, type) {
-  if (type === 'SVG') return download('plot.svg', svg, 'image/svg+xml')
-  const img = new Image()
-  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
-  await img.decode()
-  const canvas = document.createElement('canvas')
-  canvas.width = img.width * 2
-  canvas.height = img.height * 2
-  canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height)
-  if (type === 'PDF') {
-    const { jsPDF } = await import('jspdf')
-    const pdf = new jsPDF({
-      orientation: img.width > img.height ? 'landscape' : 'portrait',
-      unit: 'pt',
-      format: [img.width, img.height],
-    })
-    pdf.addImage(canvas.toDataURL(), 'PNG', 0, 0, img.width, img.height)
-    pdf.save('plot.pdf')
-    return
-  }
-  const blob = await new Promise((resolve) => canvas.toBlob(resolve))
-  if (type === 'Copy') return navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
-  download('plot.png', blob, 'image/png')
 }
 function AxisControls({ q, update, fields }) {
   const axis = q.x || 'epoch',
@@ -816,7 +824,7 @@ function SourceData({ rows, frozen, point }) {
           d.step,
           d.metric,
           <button className="link" onClick={() => point(d)}>
-            {d.value ?? 'Missing'}
+            {d.state === 'stale' ? 'Stale' : (d.value ?? 'Missing')}
           </button>,
           d.unit,
           d.x,
@@ -845,10 +853,25 @@ function SourceData({ rows, frozen, point }) {
 
 export function QuickPlot() {
   const { p, param, show, openCP, backup, form, act, message } = useApp(),
-    [query, set] = useState(param || basePlot(p)),
+    [query, set] = useState(() => {
+      if (param?.plotId) return p.plots.find((q) => q.id === param.plotId) || basePlot(p)
+      if (param?.metricKey) return { ...basePlot(p), metrics: [param.metricKey] }
+      return param || basePlot(p)
+    }),
     [report, preview] = useState(null),
     ref = useRef()
-  const [tab, mode] = useState('Training charts')
+  const [tab, mode] = useState(query.gallery ? 'Advanced charts' : 'Training charts')
+  const [openCount, reopen] = useState(0)
+  function openFigure(figure) {
+    set(figure)
+    mode(figure.gallery ? 'Advanced charts' : 'Training charts')
+    reopen((n) => n + 1)
+  }
+  function chooseTab(tab) {
+    if (tab === 'Training charts' && query.gallery) set({ ...basePlot(p), runs: query.runs })
+    mode(tab)
+  }
+
   const drafted = useRef(false)
   useEffect(() => {
     if (query.reportDraft && ref.current && !drafted.current && rows.length) {
@@ -866,7 +889,7 @@ export function QuickPlot() {
     update = (change) => set({ ...query, ...change }),
     runs = p.runs.filter((r) => q.runs.includes(r.id)),
     m = metric(p, q.metrics[0])
-  const rows = useMemo(() => q.frozen || plotRows(p, q), [p, q])
+  const rows = useMemo(() => (tab === 'Advanced charts' ? [] : q.frozen || plotRows(p, q)), [p, q, tab])
   const fields = q.definitions || p.metrics
   const markers = useMemo(
     () => Object.fromEntries(runs.map((r) => [r.id, { best: best(r, m)?.id, latest: latest(r)?.id }])),
@@ -900,29 +923,29 @@ export function QuickPlot() {
       ],
       async (d) => act('plot.save', { ...savedQuery(), ...d }, 'Plot saved'),
     )
-  const point = (d) =>
-    q.frozen
-      ? show({
-          type: 'json',
-          title: 'Frozen observation',
-          data: { recorded: q.created, observation: d, definition: fields.find((f) => f.key === d.metric) },
-        })
-      : d.checkpoint
-        ? openCP(d.run, d.checkpoint)
-        : form(
-            'Annotate observation',
-            [['text', 'Note', 'text']],
-            async (a) =>
-              act('note', {
-                ...a,
-                subject: d.run,
-                evidence: [{ run_id: d.run, metric: d.metric, epoch: d.epoch }],
-              }),
-            'Save note',
-            <div>
-              {d.run} · {d.metric} · {d.raw ?? d.value} {d.unit} · {q.x} {d.x}
-            </div>,
-          )
+  function point(d) {
+    if (q.frozen)
+      return show({
+        type: 'json',
+        title: 'Frozen observation',
+        data: { recorded: q.created, observation: d, definition: fields.find((f) => f.key === d.metric) },
+      })
+    if (d.checkpoint) return openCP(d.run, d.checkpoint, d.metric)
+    const value = d.raw ?? d.value
+    if (!finite(value)) return show({ type: 'json', title: 'Observation · ' + label(d.state), data: d })
+    const run = p.runs.find((r) => r.id === d.run)
+    const evidence = observationEvidence(run, metric(p, d.metric), d.index)
+    if (evidence.reviewed.value !== value) return message('The observation changed. Select the point again.')
+    form(
+      'Annotate observation',
+      [['text', 'Note', 'text']],
+      (data) => act('note', { ...data, subject: d.run, evidence: [evidence] }, 'Note saved'),
+      'Save note',
+      <div>
+        {d.run} · {d.metric} · {value} {d.unit} · {q.x} {d.x}
+      </div>,
+    )
+  }
   return (
     <>
       <Title
@@ -942,9 +965,28 @@ export function QuickPlot() {
               Pin
             </Btn>
             <Btn
+              icon={GitCompare}
+              disabled={
+                !!q.frozen ||
+                (backupTargets ? !backupTargets.length : !runs.some((r) => r.checkpoints.length))
+              }
+              onClick={() =>
+                show({
+                  type: 'compareCheckpoints',
+                  checkpoints: backupTargets,
+                  metric: q.metrics[0],
+                  runs: q.runs,
+                })
+              }
+            >
+              Compare checkpoints
+            </Btn>
+            <Btn
               tone="primary"
               icon={CloudUpload}
-              disabled={!q.runs.length || !rows.length || (withinRange && !backupTargets.length)}
+              disabled={
+                !q.runs.length || !rows.length || (withinRange && !backupTargets.length) || !!q.frozen
+              }
               onClick={() => backup(backupTargets, q.runs)}
             >
               Backup preview
@@ -952,38 +994,46 @@ export function QuickPlot() {
           </>
         )}
       </Title>
-      {!q.frozen && <Tabs values={['Training charts', 'Advanced charts']} value={tab} set={mode} />}
+      {!q.frozen && <Tabs values={['Training charts', 'Advanced charts']} value={tab} set={chooseTab} />}
+      {p.plots.length > 0 && (
+        <div className="row wrap">
+          Saved figures{' '}
+          {p.plots.map((pl) => (
+            <Btn key={pl.id} onClick={() => openFigure(pl)}>
+              {pl.name}
+              {pl.frozen ? ' · Frozen' : ''}
+            </Btn>
+          ))}
+        </div>
+      )}
       {tab === 'Advanced charts' ? (
         <div className="stack">
-          <Card>
-            <div className="row wrap">
-              <b>Runs</b>
-              {p.runs.map((r) => (
-                <CheckBox
-                  key={r.id}
-                  checked={q.runs.includes(r.id)}
-                  change={() => update({ runs: toggle(q.runs, r.id), checkpoints: undefined })}
-                >
-                  {r.id}
-                </CheckBox>
-              ))}
-            </div>
-          </Card>
-          <Advanced p={p} runs={runs} />
+          {!q.frozen && (
+            <Card>
+              <div className="row wrap">
+                <b>Runs</b>
+                {p.runs.map((r) => (
+                  <CheckBox
+                    key={r.id}
+                    checked={q.runs.includes(r.id)}
+                    change={() => update({ runs: toggle(q.runs, r.id), checkpoints: undefined })}
+                  >
+                    {r.id}
+                  </CheckBox>
+                ))}
+              </div>
+            </Card>
+          )}
+          <Advanced
+            key={openCount}
+            p={p}
+            runs={runs}
+            plot={q}
+            openLive={() => openFigure({ ...q, frozen: null, definitions: null })}
+          />
         </div>
       ) : (
         <>
-          {p.plots.length > 0 && (
-            <div className="row wrap">
-              Saved figures{' '}
-              {p.plots.map((pl) => (
-                <Btn key={pl.id} onClick={() => set(pl)}>
-                  {pl.name}
-                  {pl.frozen ? ' · Frozen' : ''}
-                </Btn>
-              ))}
-            </div>
-          )}
           <div className="plotLayout">
             <Card className="stack">
               {q.frozen ? (

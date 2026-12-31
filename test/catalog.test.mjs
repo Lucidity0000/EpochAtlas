@@ -8,13 +8,17 @@ import {
   best,
   calculate,
   compare,
+  compareCheckpoints,
+  evidenceCheckpoint,
   exact,
   latest,
   metric,
   predictions,
   rank,
   rowsFor,
+  resultCheckpoint,
   score,
+  storageUsage,
   statistics,
   trials,
   csv,
@@ -29,6 +33,56 @@ function fixture(t) {
   })
   return { catalog, home, ctx: catalog.context('transformer') }
 }
+
+test('UI-01 · location totals count physical copies only once and preserve unknown sizes', async (t) => {
+  const { ctx } = fixture(t)
+  const [summary] = await ctx.dispatch('list', { volumes: true })
+  assert.deepEqual(summary.volumes, [
+    { name: 'Windows', bytes: 19.2e9 },
+    { name: 'WSL Ubuntu', bytes: 57.6e9 },
+  ])
+  assert.equal(summary.bytes, 76.8e9)
+  const file = { identity: '1:1', status: 'local', size: 12, allocated: 16, volume: '/mnt/d' }
+  const runs = [
+    { files: [file, { ...file, identity: '1:2', status: 'offline' }], checkpoints: [] },
+    {
+      files: [{ ...file, identity: '1:3', volume: '/mnt/c' }],
+      checkpoints: [{ files: [{ ...file, path: 'alias' }] }],
+    },
+  ]
+  assert.deepEqual(storageUsage(runs), {
+    bytes: 32,
+    volumes: [
+      { name: '/mnt/d', bytes: 16 },
+      { name: '/mnt/c', bytes: 16 },
+    ],
+  })
+  runs[1].files.push({ id: 'x', volume: '/mnt/c', status: 'local' })
+  assert.deepEqual(storageUsage(runs), {
+    bytes: null,
+    volumes: [
+      { name: '/mnt/d', bytes: 16 },
+      { name: '/mnt/c', bytes: null },
+    ],
+  })
+})
+
+test('UI-02 · dashboard links refer to exact observations and rank ties by run ID', () => {
+  const p = example(),
+    r = p.runs[2],
+    m = metric(p),
+    e = p.notes[0].evidence[1]
+  assert.equal(resultCheckpoint(r, m).id, 'R006-E75')
+  assert.equal(resultCheckpoint(r, { ...m, aggregation: 'mean' }), undefined)
+  assert.equal(evidenceCheckpoint(p, r, e).id, 'R006-E75')
+  for (const mismatch of [{ epoch: 76 }, { step: 100 }, { value: 94.7 }, { version: 4 }])
+    assert.equal(evidenceCheckpoint(p, r, { ...e, ...mismatch }), undefined)
+  r.points.push({ ...r.points.find((pt) => pt.epoch === 75), values: { val_accuracy: 94.6 } })
+  assert.equal(evidenceCheckpoint(p, r, e), undefined)
+  assert.equal(resultCheckpoint(r, m), undefined)
+  p.runs.push({ ...r, id: 'R001' })
+  assert.equal(rank(p)[0].id, 'R001')
+})
 test('A03 · change the preferred measure and search the interpretation with persistent view state', async (t) => {
   const { ctx, home } = fixture(t)
   const search = await ctx.dispatch('search', { query: 'extending training' })
@@ -71,6 +125,50 @@ test('A04 · comparison, zero baseline, unknowns and incompatible evaluation pro
   assert.equal(check().comparable, false)
   for (const pt of p.runs[1].points) pt.values.val_accuracy = 0
   assert.equal(check().relative, null)
+})
+test('MET-03 · compare the selected checkpoints, including two states of one run', async (t) => {
+  const { ctx } = fixture(t),
+    checkpoints = ['R006-E75', 'R006-E100']
+  const rows = await ctx.dispatch('compare', { checkpoints })
+  assert.equal(rows[0].value, 94.8)
+  assert.equal(rows[1].value, 94.5)
+  assert.equal(rows[1].change, '-0.3 percentage points')
+  assert.equal(rows[1].checkpoint, 'R006-E100')
+  assert.equal(rows[1].run, 'R006')
+  const switched = await ctx.dispatch('compare', {
+    checkpoints,
+    baseline: 'R006-E100',
+    metric: 'val_macro_f1',
+  })
+  assert.equal(switched[0].delta, -0.4)
+  assert.equal(switched[0].unit, '%')
+  await assert.rejects(ctx.dispatch('compare', { checkpoints, runs: ['R006'] }), /either run IDs/)
+  await assert.rejects(ctx.dispatch('compare', { checkpoints, baseline: 'R006' }), /Unknown checkpoint/)
+})
+test('MET-02, MET-03 · disambiguate exact points and preserve missing, stale and non-finite states', () => {
+  const p = example(),
+    r = p.runs[2],
+    cp = r.checkpoints[2]
+  r.checkpoints.push({ ...cp, id: 'other' })
+  const compare = (id) => compareCheckpoints(p, [id], 'R006-E75')[0]
+  r.points.push({ step: cp.step, epoch: 75, values: { val_accuracy: 100 } })
+  assert.equal(compare('other').state, 'missing')
+  r.points.push({ checkpoint: 'other', values: { val_accuracy: 11 }, stale: true })
+  assert.equal(compare('other').state, 'stale')
+  r.points.push({ checkpoint: 'other', values: { val_accuracy: 'NaN' } })
+  assert.equal(compare('other').state, 'non-finite')
+  const obs = (value) => ({ checkpoint: 'other', values: { val_accuracy: value } })
+  r.points.push(obs(90), obs(96))
+  p.metrics[0].aggregation = 'mean'
+  const result = compare('other')
+  assert.equal(result.value, 93)
+  assert.equal(result.observations, 2)
+  assert.equal(result.comparable, true)
+  r.points.push({ ...obs(80), split: 'test' })
+  assert.equal(compare('other').comparable, false)
+  assert.ok(compare('other').warnings.includes('observation split mismatch'))
+  p.runs[0].checkpoints.push({ ...cp, id: 'other' })
+  assert.throws(() => compare('other'), /Ambiguous/)
 })
 test('A05, A10 · offline chart selection uses exact checkpoint IDs, immutable figures and safe CSV', async (t) => {
   const { ctx } = fixture(t),

@@ -6,7 +6,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { identifyFile, digest, sanitized, scrub } from './recorder.mjs'
+import { identifyFile, digest, scrub } from './recorder.mjs'
 const execute = promisify(execFile)
 const now = () => new Date().toISOString()
 const need = (ok, reason) => {

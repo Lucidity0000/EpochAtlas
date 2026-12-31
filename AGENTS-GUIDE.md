@@ -12,12 +12,17 @@ mlm list --human
 mlm context --project transformer --format markdown
 mlm search dropout --project transformer
 mlm compare R005 R006 --baseline R005 --format json
+mlm compare --checkpoints R006-E75,R006-E100 --baseline R006-E75 --metric val_macro_f1
 mlm plot --runs R005,R006 --metrics val_accuracy,val_loss --x epoch --format csv
 mlm drive preview --run R006 --epochs 75,100 --include weights
 mlm storage plan --project transformer --free 100GB --protect published,active,starred
 ```
 
 The fictional example project uses ID `transformer`. Add `--project ID` to address your own workspace. Run `mlm list --human` to find its ID. The default output is JSON. Plot output contains underlying rows with checkpoint IDs and units. Use the desktop to style a figure or export an image.
+
+`mlm search` includes a `matches` section for project metadata, runs, checkpoints, files, journal entries, saved figures and metrics. Search stays inside the selected project. Add `--kind Checkpoint` or `--kind File` to narrow the typed matches. The desktop's cross-project search is reserved for the researcher. Private journal revisions stay out of agent handoffs and search. A private correction keeps an earlier public finding in history.
+
+Agent responses omit raw command lines, console logs and log excerpts. Recognizable credential, prompt and sample fields are redacted, including historical corrections. Use the desktop for local inspection. An agent with annotation access and no read access gets a write acknowledgment with available identifiers and status. Keep sensitive data out of free text, IDs and filenames, which can still be visible.
 
 The CLI uses project agent permissions by default. The researcher may supply `--human` for a trusted local operation. An agent should never use it. The flag is an explicit declaration by a trusted caller. It is not an authentication mechanism. Only an authorized human may start a queued job. Configure agent read and annotation access from the desktop before sending observations. A launch request from an agent with launch permission creates a proposal for human review.
 
@@ -31,6 +36,16 @@ mlm run --human --project ID --cwd /home/me/research --experiment seed-check --s
 ```
 
 The wrapper waits for completion and returns a run record with the exit status. To follow live progress open that run in the desktop. The wrapper also records unsuccessful attempts. Give the script a fresh destination via `{output}` or set it to use the `MLM_OUTPUT` environment variable. A managed command can still write to other locations under your account. Review commands before launching them.
+
+For a background command, use `--detach` on `run` or `queue start`. Use the returned run ID to follow its progress from another client using the same catalog.
+
+```shell
+mlm run --human --detach --project ID --experiment longer-training -- python train.py
+mlm run status --human --project ID --run RUN_ID
+mlm run cancel --human --project ID --run RUN_ID
+```
+
+An independent local recorder owns the command's log streams, heartbeat and exit status. Closing the UI or losing the CLI after launch leaves the recorder running. Ctrl+C in an attached CLI requests an interruption. A cancellation request is handled by the recorder on its next check. Check the final status, especially if the command creates its own workers or ignores termination. Keep the computer awake and the user session active. A forced shutdown, session teardown or lost recorder can interrupt capture. Reopen the catalog to reconcile process identities before starting replacement work. Finish managed commands before updating the application.
 
 Use `mlm scan --human /path/to/training --project ID` to inspect a selected root without indexing it. After reviewing the result use `mlm scan import --human --id SCAN_ID --runs RUN_ID --project ID`. An import in a new process reads the directory again and checks the requested run IDs. Use the desktop for interactive corrections and exclusions.
 

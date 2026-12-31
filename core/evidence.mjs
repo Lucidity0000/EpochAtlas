@@ -1,4 +1,4 @@
-import { files, matchedSeeds, metric, score, points } from './analytics.mjs'
+import { files, matchedSeeds, metric, score, points, canonical, observationEvidence } from './analytics.mjs'
 import { scrub, sanitized } from './recorder.mjs'
 export function cite(p, e) {
   const r = p.runs.find((r) => r.id === e.run_id)
@@ -70,6 +70,20 @@ export function cite(p, e) {
   if (e.epoch != null) candidates = candidates.filter((pt) => pt.epoch === e.epoch)
   if (e.checkpoint) candidates = candidates.filter((pt) => pt.checkpoint === e.checkpoint)
   if (e.observation) candidates = candidates.filter((pt) => pt.id === e.observation)
+  if (e.observationIndex != null) {
+    if (!Number.isSafeInteger(e.observationIndex) || !e.reviewed)
+      throw Error('Review the selected observation again')
+    candidates = candidates.filter((pt) => pt === r.points[e.observationIndex])
+  }
+  if (e.reviewed) {
+    const [pt] = candidates
+    if (
+      candidates.length !== 1 ||
+      canonical(observationEvidence(r, m, r.points.indexOf(pt)).reviewed) !== canonical(e.reviewed)
+    )
+      throw Error('The selected observation changed. Review the latest data before saving.')
+  }
+  if (e.observation && candidates.length > 1) throw Error('Ambiguous observation ID')
   if (e.epoch != null && candidates.length > 1) throw Error('Select an individual observation for this epoch')
   const value = score({ ...r, points: candidates }, { ...m, aggregation: selection })
   if (!Number.isFinite(value)) throw Error('Evidence not found for ' + e.metric)
@@ -85,10 +99,11 @@ export function cite(p, e) {
     selection,
     value,
     unit: m.unit,
-    version: m.version,
+    version: single?.versions?.[m.key] ?? m.version,
     epoch: e.epoch ?? single?.epoch,
     step: single?.step,
     observation: single?.id,
+    observationIndex: single && !single.id ? e.observationIndex : undefined,
     time: single?.time,
     checkpoint: single?.checkpoint,
   }

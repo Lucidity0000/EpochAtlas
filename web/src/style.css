@@ -14,7 +14,7 @@
   --card: #fff;
   --ink: #172237;
   --text: #37465c;
-  --muted: #6e7d95;
+  --muted: #607089;
   --border: #e1e6ef;
   --soft: #f7f9fc;
   --brand: #2463e5;
@@ -673,6 +673,22 @@ header b {
 .overviewChart .chart {
   margin: auto 0;
 }
+.chartFooter {
+  border-top: 1px solid var(--border);
+  margin-top: 10px;
+  padding-top: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.chartFooter .link {
+  font-size: 12.5px;
+}
+.evidenceLinks {
+  gap: 6px;
+}
+button.ref:hover {
+  box-shadow: 0 0 0 1px var(--brand);
+}
 .legend {
   gap: 19px;
   margin: 3px 0 13px;
@@ -790,6 +806,45 @@ td > .best,
 .runName {
   font-weight: 540;
   color: var(--ink);
+}
+.recentTable td {
+  padding-block: 10px;
+}
+.recentTable .seriesDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.recentTable .runName {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  max-width: clamp(170px, calc(100vw - 948px), 480px);
+}
+.recentTable .runName:hover,
+.resultLink:hover {
+  color: var(--brand);
+}
+.recentTable .runName span,
+.recentTable small {
+  display: block;
+  max-width: 100%;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.recentTable .runName svg {
+  vertical-align: -1px;
+  margin-left: 7px;
+}
+.recentTable small {
+  color: var(--muted);
+  font-weight: 440;
+  font-size: 11.5px;
+}
+.resultLink {
+  gap: 7px;
 }
 .location {
   gap: 6px;
@@ -1107,7 +1162,7 @@ details[open] > summary {
     flex-wrap: wrap;
   }
   .overviewChart .cardHead .select {
-    max-width: 128px;
+    max-width: min(200px, 100%);
   }
 }
 .plotLayout {

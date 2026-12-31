@@ -1,9 +1,9 @@
 import { tensorBoardExport } from '../../core/interchange.mjs'
 import { Artifact } from './Artifact.jsx'
-import React, { useState } from 'react'
+import { Differences } from './Comparison.jsx'
+import React, { useState, useRef, useEffect } from 'react'
 import {
   Star,
-  Search,
   Plus,
   FolderSearch,
   GitCompare,
@@ -16,7 +16,6 @@ import {
   CloudUpload,
   Pin,
   Pencil,
-  Check,
   Repeat2,
   Download,
 } from 'lucide-react'
@@ -74,9 +73,11 @@ const star = (r, act, c) => (
 )
 const filters = ['status', 'experiment', 'dataset', 'source', 'environment', 'author', 'location']
 export function Runs() {
-  const { p, go, plot, show, act, form, openCP } = useApp()
+  const { p, go, plot, show, act, form, openCP, param } = useApp()
   const [view, set] = useState({
       q: '',
+      status: param?.status,
+      warnings: param?.warnings,
       sort: 'created',
       asc: false,
       group: '',
@@ -85,7 +86,7 @@ export function Runs() {
     }),
     [selected, select] = useState([]),
     [expanded, expand] = useState([]),
-    [panel, tune] = useState(false),
+    [panel, tune] = useState(!!param?.status),
     [page, turn] = useState(0)
   const update = (d) => {
       turn(0)
@@ -98,6 +99,7 @@ export function Runs() {
     .filter(
       (r) =>
         (!view.star || r.starred) &&
+        (!view.warnings || ['failed', 'interrupted'].includes(r.status)) &&
         filters.every((k) => !view[k] || r[k] === view[k]) &&
         (!view.threshold ||
           (finite(score(r, m)) &&
@@ -179,6 +181,7 @@ export function Runs() {
           <Btn icon={SlidersHorizontal} onClick={() => tune(!panel)}>
             Filters & columns
           </Btn>
+          {view.warnings && <Btn onClick={() => update({ warnings: false })}>Failed or interrupted ×</Btn>}
           <Btn icon={Save} onClick={save}>
             Save view
           </Btn>
@@ -497,16 +500,22 @@ function Checks({ r, c }) {
     </>
   )
 }
-function FileTable({ list }) {
+function FileTable({ list, selected }) {
   const { call } = useApp(),
+    match = useRef(),
     [preview, set] = useState(null)
+  useEffect(() => {
+    match.current?.focus({ preventScroll: true })
+    match.current?.scrollIntoView({ block: 'center' })
+  }, [selected])
   return (
     <>
       <Table
         headers={['File', 'Role', 'Size', 'State', 'Identity']}
         rows={list.map((f) => [
           <button
-            className="link description"
+            className={'link description' + (selected === f.id ? ' hitFile' : '')}
+            ref={selected === f.id ? match : undefined}
             style={{ display: 'block', textAlign: 'left', overflowWrap: 'anywhere' }}
             title={f.path}
             onClick={async () => set(await call('file.preview', { id: f.id }))}
@@ -539,7 +548,7 @@ function FileTable({ list }) {
   )
 }
 export function Checkpoints({ run }) {
-  const { p, act, openCP, plot, backup } = useApp(),
+  const { p, act, openCP, plot, backup, show } = useApp(),
     [key, set] = useState(p.metric),
     [selected, select] = useState([]),
     m = metric(p, key)
@@ -552,6 +561,13 @@ export function Checkpoints({ run }) {
         onChange={(e) => set(e.target.value)}
         options={p.metrics.map((m) => [m.key, m.name])}
       />
+      <Btn
+        icon={GitCompare}
+        disabled={!selected.length}
+        onClick={() => show({ type: 'compareCheckpoints', checkpoints: selected, metric: key })}
+      >
+        Compare
+      </Btn>
       <Btn
         icon={ChartSpline}
         disabled={!selected.length}
@@ -624,7 +640,7 @@ export function Checkpoints({ run }) {
             <CheckBox checked={selected.includes(c.id)} change={() => select(toggle(selected, c.id))} />,
             <RunLink id={r.id} />,
             <>
-              <button className="link" title={c.id} onClick={() => openCP(r.id, c.id)}>
+              <button className="link" title={c.id} onClick={() => openCP(r.id, c.id, key)}>
                 {c.epoch != null ? 'Epoch ' + c.epoch : c.step != null ? 'Step ' + c.step : c.id}
               </button>
               {star(r, act, c)}
@@ -668,7 +684,7 @@ export function CheckpointView() {
   const [near, allow] = useState(false)
   const { p, modal, show, close, go, plot, backup, act, form } = useApp(),
     r = p.runs.find((r) => r.id === modal.run),
-    c = r.checkpoints.find((c) => c.id === modal.id)
+    c = r?.checkpoints.find((c) => c.id === modal.id)
   if (!c)
     return (
       <Modal title="Checkpoint unavailable" close={close}>
@@ -697,9 +713,19 @@ export function CheckpointView() {
           Edit note
         </Btn>
         <Btn onClick={() => go('Run', r.id)}>Inspect run</Btn>
-        <Btn onClick={() => go('Compare', [...new Set([r.id, p.baseline].filter(Boolean))])}>Compare</Btn>
+        <Btn
+          icon={GitCompare}
+          onClick={() => show({ type: 'compareCheckpoints', checkpoints: [c.id], metric: modal.metric })}
+        >
+          Compare
+        </Btn>
       </div>
       {c.brief && <p>{c.brief}</p>}
+      <p className="muted small">
+        {[...new Set(c.files.map((f) => f.volume || r.location).filter(Boolean))].join(' · ') ||
+          r.location ||
+          'Location unknown'}
+      </p>
       <div className="row wrap">
         {p.metrics.map((m) => (
           <span className="tag" key={m.key}>
@@ -763,8 +789,8 @@ export function CheckpointView() {
 }
 export function RunDetail() {
   const { p, param, show, act, form, plot, backup, go, call } = useApp(),
-    r = p.runs.find((r) => r.id === param),
-    [tab, set] = useState('Metrics'),
+    r = p.runs.find((r) => r.id === (param?.id || param)),
+    [tab, set] = useState(param?.tab || 'Metrics'),
     [key, change] = useState(p.metric)
   if (!r) return <Empty>Run unavailable</Empty>
   const parent = p.runs.find((x) => x.id === r.parent),
@@ -847,6 +873,13 @@ export function RunDetail() {
             .join(' · ')}
         </div>
         {r.error && <div className="warn">{r.error}</div>}
+        {r.recorder && r.status === 'running' && (
+          <div className="muted small">
+            Recorder PID {r.recorder.pid} · Training PID {r.pid || 'unknown'} · Last heartbeat{' '}
+            {date(r.heartbeat)}
+            {r.cancelRequested && ' · Cancellation requested'}
+          </div>
+        )}
         {r.status === 'running' && (
           <div className="row wrap">
             <Btn
@@ -865,7 +898,10 @@ export function RunDetail() {
               Record observation
             </Btn>
             {!r.job && <Btn onClick={() => act('run.finalize', { run: r.id })}>Mark complete</Btn>}
-            <Btn onClick={() => act(r.job ? 'run.cancel' : 'run.interrupt', { run: r.id })}>
+            <Btn
+              disabled={!!r.cancelRequested}
+              onClick={() => act(r.job ? 'run.cancel' : 'run.interrupt', { run: r.id })}
+            >
               {r.job ? 'Cancel command' : 'Mark interrupted'}
             </Btn>
           </div>
@@ -994,7 +1030,7 @@ export function RunDetail() {
       )}
       {tab === 'Files' && (
         <Card title="Indexed files">
-          <FileTable list={files(r)} />
+          <FileTable list={files(r)} selected={param?.file} />
         </Card>
       )}
       {tab === 'Console' && <Json data={r.logs || r.error || 'No console captured'} />}
@@ -1292,7 +1328,7 @@ export function Compare() {
   const allowed = (id) => {
     if (!constraint || ceiling === '') return true
     const r = runs.find((r) => r.id === id)
-    const measured = constraint === 'disk' ? totals([r]) / 1e9 : r[constraint]
+    const measured = constraint === 'disk' ? (totals([r]) ?? NaN) / 1e9 : r[constraint]
     return finite(measured) && measured <= Number(ceiling)
   }
   const top = result
@@ -1303,29 +1339,17 @@ export function Compare() {
         (!threshold || (m.direction === 'min' ? x.value <= +threshold : x.value >= +threshold)),
     )
     .sort((a, b) => (a.value - b.value) * (m.direction === 'min' ? 1 : -1) || a.id.localeCompare(b.id))[0]
-  const fields = [
-    'dataset',
-    'split',
-    'preprocessing',
-    'evaluation',
-    'environment',
-    'hardware',
-    'precision',
-    'protocol',
-    'revision',
-    'seed',
-    'host',
-    'status',
-    'duration',
-    'gpuHours',
-    'vram',
-    'disk',
-    ...new Set(runs.flatMap((r) => Object.keys(r.config || {}).map((k) => 'config.' + k))),
-  ]
   const groups = tab === 'Repeated seeds' ? matchedSeeds(runs, m) : []
   return (
     <>
       <Title name="Compare runs" subtitle="Incompatible or unknown protocols are excluded from the ranking.">
+        <Btn
+          icon={GitCompare}
+          disabled={!runs.some((r) => r.checkpoints.length)}
+          onClick={() => show({ type: 'compareCheckpoints', runs: ids, metric: key })}
+        >
+          Compare checkpoints
+        </Btn>
         <Btn icon={ChartSpline} tone="primary" onClick={() => plot({ runs: ids, metrics: [key] })}>
           Quick Plot
         </Btn>
@@ -1478,31 +1502,7 @@ export function Compare() {
               ])}
             />
           </Card>
-          <Card title="Configuration, source and resource differences" className="flush">
-            <Table
-              headers={['Field', ...runs.map((r) => <RunLink id={r.id} />)]}
-              rows={fields.map((k) => {
-                const values = runs.map((r) =>
-                  k.startsWith('config.')
-                    ? r.config?.[k.slice(7)]
-                    : k === 'disk'
-                      ? bytes(totals([r]))
-                      : k === 'duration'
-                        ? duration(r.duration)
-                        : r[k],
-                )
-                const changed = new Set(values.map((v) => JSON.stringify(v))).size > 1
-                return [
-                  label(k),
-                  ...values.map((v) => (
-                    <span className={changed ? 'ref' : ''}>
-                      {v == null ? '—' : typeof v === 'object' ? JSON.stringify(v) : String(v)}
-                    </span>
-                  )),
-                ]
-              })}
-            />
-          </Card>
+          <Differences entries={runs.map((r) => ({ r }))} />
         </>
       )}
       {tab === 'Repeated seeds' && (

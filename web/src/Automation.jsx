@@ -1,10 +1,8 @@
 import React, { useEffect, useState } from 'react'
 import {
-  Activity,
   ArrowUpRight,
   Bot,
   Cpu,
-  Filter,
   HardDrive,
   History,
   MemoryStick,

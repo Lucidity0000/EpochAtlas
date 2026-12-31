@@ -1,7 +1,26 @@
-import { tCritical } from './analytics.mjs'
 // Shared by the catalog, CLI, desktop rendering, exports and frozen figures.
 // A displayed value never replaces the raw measurement or source unit.
-import { rowsFor, metric, finite } from './analytics.mjs'
+import { rowsFor, metric, finite, tCritical } from './analytics.mjs'
+
+// Align interior ticks to readable increments, while retaining both ends
+// of the selected range. Bound the iteration for huge or tiny coordinates.
+export function axisTicks(start, end, count, integer = false) {
+  if (!finite(start) || !finite(end) || start > end) return []
+  if (start === end) return [start]
+  const target = (end - start) / Math.max(1, Math.min(20, count))
+  const unit = 10 ** Math.floor(Math.log10(target))
+  let step = ([1, 2, 2.5, 5, 10].find((v) => v * unit >= target) || 10) * unit
+  if (integer && step < 1) step = 1
+  if (integer && step === 2.5) step = 5
+  const ticks = [start]
+  const first = Math.ceil(start / step)
+  for (let i = 0; i <= 20; i++) {
+    const tick = Number(((first + i) * step).toPrecision(14))
+    if (tick >= end) break
+    if (tick - ticks.at(-1) >= target * 0.78 && end - tick >= target * 0.78) ticks.push(tick)
+  }
+  return [...ticks, end]
+}
 
 export const conversions = {
   percent: { source: ['', 'fraction', 'ratio'], factor: 100, unit: '%' },

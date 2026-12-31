@@ -2,7 +2,9 @@
 from pathlib import Path
 from subprocess import Popen, PIPE
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 import csv
+import json
 import os
 from playwright.sync_api import sync_playwright
 
@@ -24,6 +26,31 @@ def check(page, tmp):
         assert dest.stat().st_size > 100
         return dest
     wait("94.8%")
+    # The project summary links back to the exact records behind each number.
+    wait("Trained from scratch for 100 epochs. Accuracy peaked at epoch 75.")
+    axis = page.locator(".overviewChart svg text").all_text_contents()
+    assert all(str(tick) in axis for tick in range(0,101,20))
+    page.get_by_role("button", name="GPU time").click()
+    wait("GPU time by run")
+    page.locator("dialog").get_by_text("R006",exact=True).click()
+    wait("Checkpoint growth estimate")
+    nav("Overview")
+    page.locator(".evidenceLinks").get_by_text("R006 · E100").click()
+    wait("R006 · R006-E100")
+    page.keyboard.press("Escape")
+    page.locator(".recentTable").get_by_text("94.8%",exact=True).click()
+    wait("R006 · R006-E75")
+    page.keyboard.press("Escape")
+    page.locator(".chartFooter").get_by_text("R005",exact=True).click()
+    wait("R005 · AdamW optimizer")
+    page.locator(".brand").click()
+    wait("WSL Ubuntu · 57.6 GB")
+    page.get_by_title("Failed and interrupted runs").first.click()
+    wait("Failed or interrupted ×")
+    assert not page.locator("table").get_by_text("R006",exact=True).count()
+    button("Failed or interrupted ×")
+    page.locator("table").get_by_text("R006",exact=True).first.wait_for()
+    nav("Overview")
     page.locator("table").get_by_text("R007",exact=True).click()
     wait("No matching values. Check the selected axis and measurements.")
     nav("Overview")
@@ -62,6 +89,27 @@ def check(page, tmp):
     wait("Plot saved")
     button("Backup preview")
     wait("4.8 GB")
+    page.get_by_label("Archive content").select_option("full")
+    wait("19.2 GB")
+    assert page.get_by_role("button",name="Start backup").count()==0
+    button("Close preview")
+    wait("Source data · 6")
+    button("Compare checkpoints")
+    comparison=page.get_by_role("dialog")
+    comparison.get_by_text("-0.3 percentage points",exact=True).wait_for()
+    comparison.get_by_label("Checkpoint comparison metric").select_option("val_macro_f1")
+    comparison.get_by_text("+0.4 percentage points",exact=True).wait_for()
+    comparison.get_by_label("Baseline checkpoint").select_option("R006-E100")
+    comparison.get_by_text("-0.4 percentage points",exact=True).wait_for()
+    with page.expect_download() as captured:
+        comparison.get_by_role("button",name="CSV",exact=True).click()
+    path=tmp/"comparison.csv"
+    captured.value.save_as(path)
+    records=list(csv.DictReader(path.open()))
+    assert {row["checkpoint"] for row in records}=={"R006-E75","R006-E100"}
+    assert {row["metric"] for row in records}=={"val_macro_f1"}
+    page.keyboard.press("Escape")
+    wait("Source data · 6")
     nav("Settings")
     page.locator("label").filter(has_text="Preferred metric").locator("select").select_option("val_macro_f1")
     page.wait_for_timeout(300)
@@ -86,6 +134,50 @@ def check(page, tmp):
         page.wait_for_timeout(150)
         assert page.locator("h1").count() > 0
         assert page.locator("body").evaluate("(e)=>e.scrollWidth<=window.innerWidth")
+    exported = tmp / "earlier catalog.json"
+    source = {
+        "id":"transformer", "name":"Earlier study", "metric":"val_accuracy", "baseline":"attempt",
+        "metrics":[{"key":"val_accuracy","unit":"%","precision":1}], "files":[],
+        "runs":[{"id":"attempt","experiment":"Legacy run","status":"completed",
+                 "dataset":"d","split":"A","evaluation":"acc","preprocessing":"p",
+                 "observations":[{"metric":"val_accuracy","epoch":5,"value":71.2}]}]
+    }
+    exported.write_text(json.dumps({"schema":1,"project":source,"revision":1}))
+    button("Import earlier catalog")
+    page.get_by_label("Source file").fill(str(exported))
+    button("Preview import")
+    wait("Earlier study")
+    button("Import as new project")
+    wait("71.2%")
+    page.locator("table").get_by_text("attempt", exact=True).click()
+    page.get_by_role("heading",name="Legacy run").first.wait_for()
+    # Switch projects by opening a checkpoint. Resume the other project's
+    # run from the switcher and verify exact file and journal destinations.
+    def search(text, kind):
+        page.keyboard.press("Control+k")
+        box = page.get_by_role("combobox",name="Search catalog")
+        box.fill(text)
+        page.locator('[role="option"][aria-selected="true"]').filter(has_text=kind).wait_for()
+        box.press("Enter")
+    search("r006-e75", "Checkpoint")
+    wait("R006 · R006-E75")
+    page.keyboard.press("Escape")
+    page.get_by_role("button",name="Switch project").click()
+    page.get_by_role("dialog").get_by_text("Earlier study",exact=True).click()
+    page.get_by_role("heading",name="Legacy run").first.wait_for()
+    search("R006-E100-weights", "File")
+    assert page.locator(".hitFile").inner_text() == "weights.safetensors"
+    search("Protocol correction", "Journal")
+    page.locator(".hitTarget").get_by_text("Protocol correction, see epoch 75", exact=True).wait_for()
+    search("val_loss", "Metric")
+    page.get_by_role("heading", name="Quick Plot",exact=True).wait_for()
+    page.keyboard.press("Control+k")
+    page.get_by_role("combobox",name="Search catalog").fill("weights.safetensors")
+    hits = page.locator('[role="option"]')
+    hits.first.wait_for()
+    page.keyboard.press("ArrowDown")
+    assert hits.nth(1).get_attribute("aria-selected") == "true"
+    page.keyboard.press("Escape")
 
 def main():
     with TemporaryDirectory() as tmp, sync_playwright() as runner:
@@ -95,10 +187,23 @@ def main():
             browser=runner.chromium.launch(executable_path=os.environ.get("CHROMIUM","/usr/bin/chromium"))
             page=browser.new_context(viewport={"width":1260,"height":850}).new_page()
             errors=[]
+            # A10. Only the desktop's own loopback server is reachable.
+            origin = urlsplit(url)
+            def local_only(route):
+                target = urlsplit(route.request.url)
+                if (target.scheme, target.netloc) == (origin.scheme, origin.netloc):
+                    route.continue_()
+                else:
+                    errors.append("External request during offline workflow")
+                    route.abort()
+            page.context.route("**/*", local_only)
             page.on("pageerror",lambda err:errors.append(str(err)))
             page.on("console",lambda msg:print(msg.text[:240]) if msg.type in ["warning","error"] else None)
             # Add a private sample and dummy credential to a local run. Neither may enter the report.
             from subprocess import run
+            permissions = {"read": False, "annotate": False, "transfer": False, "launch": False}
+            run(["node", "cli.mjs", "call", "project.update", json.dumps({"settings":{"permissions":permissions}}),
+                 "--human"], cwd=ROOT, env={**os.environ,"MLM_HOME":tmp},check=True,stdout=PIPE)
             run(["node","cli.mjs","call","correct",'{"run":"R006","config":{"prompt":"private-sample-003","token":"demo-secret-value"}}',"--human"],cwd=ROOT,env={**os.environ,"MLM_HOME":tmp},check=True,stdout=PIPE)
             page.goto(url)
             try:

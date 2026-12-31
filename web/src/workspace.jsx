@@ -1,5 +1,5 @@
-import React, { useState } from 'react'
-import { Plus, Lightbulb, Pencil, Save, ArrowUpRight, History } from 'lucide-react'
+import React, { useState, useRef, useEffect } from 'react'
+import { Plus, Lightbulb, Pencil, ArrowUpRight, History } from 'lucide-react'
 import {
   useApp,
   Btn,
@@ -17,7 +17,16 @@ import {
   label,
   opts,
 } from './ui.jsx'
-import { metric, format, score, calculate, files, trials } from '../../core/analytics.mjs'
+import {
+  metric,
+  format,
+  score,
+  calculate,
+  files,
+  trials,
+  observationEvidence,
+  evidenceCheckpoint,
+} from '../../core/analytics.mjs'
 import { Roots } from './Scan.jsx'
 import { BudgetSettings } from './Automation.jsx'
 export function NoteForm() {
@@ -46,7 +55,12 @@ export function NoteForm() {
       prior?.verdict,
     ],
     ['next', 'Next experiment', 'text', prior?.next || ''],
-    ['private', 'Keep this revision out of shared reports and metadata sync', 'check', prior?.private],
+    [
+      'private',
+      'Keep this revision out of agent handoffs, shared reports and metadata sync',
+      'check',
+      prior?.private,
+    ],
     ['featured', 'Show as project brief', 'check', !!featured || (!!prior && prior?.id === p.featured)],
   ]
   const add = () =>
@@ -85,9 +99,14 @@ export function NoteForm() {
           figure: p.plots.filter((q) => q.frozen?.some((d) => d.run === r?.id)).map((q) => [q.id, q.name]),
         }
         const matches =
-          r?.points.filter(
-            (pt) => e.epoch != null && pt.epoch === e.epoch && Number.isFinite(pt.values[e.metric]),
-          ) || []
+          e.epoch == null
+            ? []
+            : r?.points.flatMap((pt, index) =>
+                !pt.stale && pt.epoch === e.epoch && Number.isFinite(pt.values[e.metric])
+                  ? [{ pt, index }]
+                  : [],
+              ) || []
+        const basic = { run_id: e.run_id, metric: e.metric, selection: e.selection, epoch: e.epoch }
         const replace = (d) => set(evidence.map((t, j) => (i === j ? d : t)))
         const change = (d) => set(evidence.map((t, j) => (j === i ? { ...e, ...d } : t)))
         return (
@@ -125,7 +144,7 @@ export function NoteForm() {
                     <Select
                       value={e.selection || 'best'}
                       options={['best', 'last', 'mean', 'p95', 'min', 'max']}
-                      onChange={(ev) => change({ selection: ev.target.value, observation: undefined })}
+                      onChange={(ev) => replace({ ...basic, selection: ev.target.value })}
                     />
                     <input
                       style={{ width: 128 }}
@@ -133,20 +152,37 @@ export function NoteForm() {
                       type="number"
                       value={e.epoch ?? ''}
                       onChange={(ev) =>
-                        change({
-                          epoch: ev.target.value === '' ? undefined : +ev.target.value,
-                          observation: undefined,
-                        })
+                        replace({ ...basic, epoch: ev.target.value === '' ? undefined : +ev.target.value })
                       }
                     />
                     {matches.length > 1 && (
                       <Select
+                        aria-label="Observation"
                         placeholder="Observation"
-                        value={e.observation || ''}
-                        options={matches
-                          .filter((t) => t.id)
-                          .map((pt) => [pt.id, (pt.step ?? pt.time ?? pt.id) + ' · ' + pt.values[e.metric]])}
-                        onChange={(ev) => change({ observation: ev.target.value })}
+                        value={
+                          e.observation
+                            ? (matches.find(({ pt }) => pt.id === e.observation)?.index ?? '')
+                            : (e.observationIndex ?? '')
+                        }
+                        options={matches.map(({ pt, index }) => [
+                          index,
+                          '#' +
+                            (index + 1) +
+                            ' · ' +
+                            (pt.step ?? pt.time ?? 'Epoch ' + pt.epoch) +
+                            ' · ' +
+                            pt.values[e.metric],
+                        ])}
+                        onChange={(ev) =>
+                          replace(
+                            ev.target.value === ''
+                              ? basic
+                              : {
+                                  ...basic,
+                                  ...observationEvidence(r, metric(p, e.metric), +ev.target.value),
+                                },
+                          )
+                        }
                       />
                     )}
                   </>
@@ -300,9 +336,15 @@ function Matrix() {
   )
 }
 export function Journal() {
-  const { p, show, plot, go } = useApp(),
+  const { p, show, plot, go, param } = useApp(),
+    match = useRef(),
     [q, search] = useState(''),
     [tab, set] = useState('Journal')
+  useEffect(() => {
+    if (!match.current) return
+    match.current.focus({ preventScroll: true })
+    match.current.scrollIntoView({ block: 'center' })
+  }, [param?.note])
   const notes = p.notes
     .filter(
       (n) =>
@@ -335,7 +377,7 @@ export function Journal() {
               </button>,
               date(f.created),
               f.frozen ? 'Frozen' : 'Live',
-              f.metrics.join(', '),
+              f.gallery?.kind || f.metrics.join(', '),
             ])}
           />
         </Card>
@@ -360,6 +402,7 @@ export function Journal() {
           {notes.map((n) => (
             <Card
               key={n.id}
+              {...(n.id === param?.note ? { ref: match, tabIndex: -1, className: 'hitTarget' } : {})}
               title={label(n.kind || 'Finding')}
               actions={
                 <>
@@ -408,6 +451,11 @@ export function Journal() {
                         if (e.kind === 'checkpoint')
                           return show({ type: 'checkpoint', run: e.run_id, id: e.id })
                         if (e.kind) return show({ type: 'json', title: label(e.kind) + ' evidence', data: e })
+                        const run = p.runs.find((r) => r.id === e.run_id)
+                        const cp = run && evidenceCheckpoint(p, run, e)
+                        if (cp) return show({ type: 'checkpoint', run: run.id, id: cp.id, metric: e.metric })
+                        if (e.metric)
+                          return show({ type: 'json', title: 'Recorded metric evidence', data: e })
                         go('Run', e.run_id)
                       }}
                     >
@@ -419,7 +467,13 @@ export function Journal() {
                       {e.run_id}
                       {e.epoch != null ? ' · Epoch ' + e.epoch : ''}
                       {e.metric
-                        ? ' · ' + metric(p, e.metric).name + ' ' + format(e.value, metric(p, e.metric))
+                        ? ' · ' +
+                          metric(p, e.metric).name +
+                          ' ' +
+                          format(e.value, {
+                            ...metric(p, e.metric),
+                            unit: e.unit ?? metric(p, e.metric).unit,
+                          })
                         : ''}
                       <ArrowUpRight size={12} />
                     </button>
@@ -445,7 +499,7 @@ export function Journal() {
   )
 }
 export function SettingsPage() {
-  const { p, act, form, show } = useApp()
+  const { p, act, form, show, location } = useApp()
   function editMetric(current = {}) {
     function preview(data, node) {
       const output = node.querySelector('output')
@@ -617,6 +671,7 @@ export function SettingsPage() {
       <Roots />
       <BudgetSettings />
       <Card title="Catalog maintenance">
+        <p style={{ overflowWrap: 'anywhere' }}>{location.filename}</p>
         <p className="muted">
           Check all projects or save a verified SQLite copy in the local backups folder. Model files and
           private evaluation inputs are stored separately.
@@ -630,6 +685,7 @@ export function SettingsPage() {
               {title}
             </Btn>
           ))}
+          <Btn onClick={() => show({ type: 'managerImport' })}>Import earlier catalog</Btn>
         </div>
       </Card>
     </>

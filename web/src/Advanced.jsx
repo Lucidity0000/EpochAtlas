@@ -1,22 +1,21 @@
 import React, { useRef, useState } from 'react'
-import { Download } from 'lucide-react'
-import { Btn, Card, CheckBox, Empty, RunLink, Select, Table, download, opts, toggle } from './ui.jsx'
+import { exportImage } from './exportImage.mjs'
+import { Download, Copy, Save, Pin } from 'lucide-react'
+import { Btn, Card, CheckBox, Empty, RunLink, Select, Table, download, useApp, opts, toggle } from './ui.jsx'
 import { csv, finite, format } from '../../core/analytics.mjs'
-import { axes, eligible, frontier, scale } from '../../core/advanced.mjs'
+import { galleryModel, diagrams, scale } from '../../core/advanced.mjs'
 import './advanced.css'
 
-const colors = ['#8562db', '#159d92', '#3374f4', '#ee8a3b', '#d3497c', '#307fac', '#ba539e']
 const signature = (a) => a.name + (a.unit ? ' (' + a.unit + ')' : '')
 const short = (s, n = 23) => (String(s).length > n ? String(s).slice(0, n - 1) + '…' : String(s))
 const valueOf = (v, a) => (a.kind === 'factor' ? String(v ?? '—') : format(v, a))
 const raw = (r, a) => r.values[a.id]
 const hint = (r, dims) => r.run.id + ' · ' + dims.map((a) => a.name + ' ' + valueOf(raw(r, a), a)).join(' · ')
 const options = (axes) => axes.map((a) => [a.id, signature(a)])
-const selected = (axes, id) => axes.find((a) => a.id === id)
 const compact = (n) => +n.toPrecision(4)
 function figure(ref, legend) {
   const node = ref.current.querySelector('svg')
-  if (!node) return
+  if (!node) throw Error('No figure to export')
   const svg = node.cloneNode(true)
   const style = getComputedStyle(node)
   for (const element of [svg, ...svg.querySelectorAll('*')]) {
@@ -49,7 +48,7 @@ function figure(ref, legend) {
   svg.setAttribute('width', width)
   svg.setAttribute('height', h)
   svg.setAttribute('viewBox', '0 0 ' + width + ' ' + h)
-  download('figure.svg', new XMLSerializer().serializeToString(svg), 'image/svg+xml')
+  return new XMLSerializer().serializeToString(svg)
 }
 function Canvas({ title, w = 840, h = 360, children }) {
   return (
@@ -349,66 +348,77 @@ function Pareto({ rows, x, y }) {
   )
 }
 
-export function Advanced({ p, runs }) {
-  const { outcomes, factors } = axes(p, runs)
-  const [kind, setKind] = useState('Heatmap')
-  const [params, change] = useState({})
+export function Advanced({ p, runs: live, plot, openLive }) {
+  const { message, act, form } = useApp()
+  const [kind, setKind] = useState(plot.gallery?.kind || diagrams[0])
+  const [params, change] = useState(() => (plot.gallery ? { [plot.gallery.kind]: plot.gallery } : {}))
   const [limit, more] = useState(60)
   const ref = useRef()
-  if (!runs.length || !outcomes.length)
+  const snapshot = plot.frozen ? plot : null
+  const q = params[kind] || {}
+  const update = (d) => change({ ...params, [kind]: { ...q, ...d } })
+  const model = galleryModel(p, live, { ...q, kind }, snapshot)
+  if (!model)
     return (
       <Card>
         <Empty>Select runs with recorded measurements to use the gallery.</Empty>
       </Card>
     )
-  const heat = kind === 'Heatmap',
-    radar = kind === 'Radar',
-    pareto = kind === 'Pareto frontier',
-    profile = !heat && !pareto
-  const q = params[kind] || {}
-  const update = (d) => change({ ...params, [kind]: { ...q, ...d } })
-  const anchor =
-    runs.find((r) => r.id === (q.base || p.baseline)) || runs.find((r) => r.status === 'completed') || runs[0]
-  const outcome = selected(outcomes, q.outcome) || selected(outcomes, 'metric:' + p.metric) || outcomes[0]
-  const xOptions = heat ? factors : outcomes.filter((a) => a !== outcome)
-  const x = selected(xOptions, q.x) || (!heat && selected(xOptions, 'resource:gpuHours')) || xOptions[0]
-  const yOptions = factors.filter((a) => a !== x)
-  const y = heat ? selected(yOptions, q.y) || yOptions[0] : outcome
-  const profileOptions = radar ? outcomes : [...outcomes, ...factors.filter((f) => f.numeric)]
-  const coverage = (a) => runs.filter((r) => r.status === 'completed' && finite(a.value(r))).length
-  const preferred = profileOptions.toSorted((a, b) => coverage(b) - coverage(a))
-  const active =
-    q.active ??
-    preferred
-      .slice(
-        0,
-        Math.min(6, Math.max(3, preferred.filter((a) => coverage(a) === coverage(preferred[0])).length)),
-      )
-      .map((a) => a.id)
-  const dims = profile
-    ? profileOptions.filter((a) => active.includes(a.id))
-    : pareto
-      ? [x, y].filter(Boolean)
-      : [outcome]
-  const rawRows = eligible(p, runs, dims, anchor).map((r, i) => ({ ...r, color: colors[i % colors.length] }))
-  const constraints = Object.fromEntries(dims.map((a) => [a.id, q[a.id] ? Number(q[a.id]) : null]))
-  const weight = q.weight ?? 50
-  const rows = pareto && x ? frontier(rawRows, x, y, constraints, weight / 100) : rawRows
-  const plotted = rows.filter((r) => !r.issues.length)
-  const shown = !pareto && q.showRaw ? rows.filter((r) => dims.every((a) => finite(raw(r, a)))) : plotted
-  const displayable =
-    shown.length &&
-    (profile
-      ? dims.length >= (radar ? 3 : 2)
-      : heat
-        ? x && y && x.values.length * y.values.length <= 1000
-        : x)
-  const tableAxes = heat ? [x, y, outcome].filter(Boolean) : dims
+  const {
+    runs,
+    heat,
+    radar,
+    pareto,
+    profile,
+    anchor,
+    outcomes,
+    outcome,
+    xOptions,
+    x,
+    yOptions,
+    y,
+    profileOptions,
+    active,
+    dims,
+    weight,
+    rows,
+    plotted,
+    shown,
+    displayable,
+    tableAxes,
+    options: settings,
+    changed,
+  } = model
+  const save = (pinned) =>
+    form(
+      'Save plot',
+      [
+        [
+          'name',
+          'Plot name',
+          'input',
+          plot.gallery?.kind === kind ? plot.name : kind + ' · ' + anchor.id,
+          '',
+          true,
+        ],
+        ['freeze', 'Freeze source values and definitions', 'check', !!snapshot],
+        ['pinned', 'Pin to overview', 'check', pinned],
+      ],
+      async (data) =>
+        act(
+          'plot.save',
+          { ...data, gallery: settings, runs: runs.map((r) => r.id), copyFrom: snapshot?.id },
+          'Plot saved',
+        ),
+    )
+  const visible = new Set(shown.map((r) => r.run.id))
   const csvRows = rows.flatMap((r) =>
     tableAxes.map((a) => ({
       run: r.run.id,
+      checkpoint: r.checkpoints[a.id] || '',
       axis: a.id,
-      value: a.value(r.run),
+      value: raw(r, a),
+      plotted: visible.has(r.run.id),
       unit: a.unit,
       eligibility: r.issues.join(', ') || 'Comparable',
       ...(pareto ? { frontier: r.dominated == null ? '' : !r.dominated, weighted: r.weighted } : {}),
@@ -424,77 +434,91 @@ export function Advanced({ p, runs }) {
     <>
       <Card className="stack advanced">
         <div className="row wrap">
-          <label>
-            Diagram
-            <Select
-              value={kind}
-              onChange={(e) => setKind(e.target.value)}
-              options={['Heatmap', 'Radar', 'Parallel coordinates', 'Pareto frontier']}
-            />
-          </label>
-          <label>
-            Reference run
-            <Select
-              options={opts(runs)}
-              value={anchor.id}
-              onChange={(e) => update({ base: e.target.value })}
-            />
-          </label>
-          {!profile &&
-            picker(heat ? 'Outcome' : 'Y objective', outcomes, outcome, (value) =>
-              update({ outcome: value }),
-            )}
-          {!profile &&
-            x &&
-            picker(heat ? 'Columns' : 'X objective', xOptions, x, (value) => update({ x: value }))}
-          {heat && y && picker('Rows', yOptions, y, (value) => update({ y: value }))}
+          <h2 className="grow">{plot.gallery?.kind === kind ? plot.name : kind}</h2>
+          {snapshot && <Btn onClick={openLive}>Open live version</Btn>}
+          <Btn icon={Save} disabled={!displayable} onClick={() => save(false)}>
+            Save preset
+          </Btn>
+          <Btn icon={Pin} disabled={!displayable} onClick={() => save(true)}>
+            Pin
+          </Btn>
         </div>
-        {profile && (
-          <div className="row wrap">
-            {profileOptions.map((a) => (
-              <CheckBox
-                key={a.id}
-                checked={active.includes(a.id)}
-                change={() => update({ active: toggle(active, a.id) })}
-              >
-                {signature(a)}
-              </CheckBox>
-            ))}
-          </div>
+        {changed && (
+          <p className="warn">
+            A saved axis or reference run is unavailable. Review the current selection before saving a new
+            preset.
+          </p>
         )}
-        {pareto && x && (
+        <fieldset className="galleryControls stack" disabled={!!snapshot}>
           <div className="row wrap">
-            {dims.map((a) => (
-              <label key={a.id}>
-                {a.direction === 'min' ? 'Maximum ' : 'Minimum '}
-                {signature(a)}
-                <input
-                  type="number"
-                  step="any"
-                  placeholder="No limit"
-                  value={q[a.id] ?? ''}
-                  onChange={(e) => update({ [a.id]: e.target.value })}
-                />
-              </label>
-            ))}
             <label>
-              X weight · {weight}%
-              <input
-                type="range"
-                min={0}
-                max={100}
-                step={5}
-                value={weight}
-                onChange={(e) => update({ weight: +e.target.value })}
+              Diagram
+              <Select value={kind} onChange={(e) => setKind(e.target.value)} options={diagrams} />
+            </label>
+            <label>
+              Reference run
+              <Select
+                options={opts(runs)}
+                value={anchor.id}
+                onChange={(e) => update({ base: e.target.value })}
               />
             </label>
+            {!profile &&
+              picker(heat ? 'Outcome' : 'Y objective', outcomes, outcome, (value) =>
+                update({ outcome: value }),
+              )}
+            {!profile &&
+              x &&
+              picker(heat ? 'Columns' : 'X objective', xOptions, x, (value) => update({ x: value }))}
+            {heat && y && picker('Rows', yOptions, y, (value) => update({ y: value }))}
           </div>
-        )}
+          {profile && (
+            <div className="row wrap">
+              {profileOptions.map((a) => (
+                <CheckBox
+                  key={a.id}
+                  checked={active.includes(a.id)}
+                  change={() => update({ active: toggle(active, a.id) })}
+                >
+                  {signature(a)}
+                </CheckBox>
+              ))}
+            </div>
+          )}
+          {pareto && x && (
+            <div className="row wrap">
+              {dims.map((a) => (
+                <label key={a.id}>
+                  {a.direction === 'min' ? 'Maximum ' : 'Minimum '}
+                  {signature(a)}
+                  <input
+                    type="number"
+                    step="any"
+                    placeholder="No limit"
+                    value={q[a.id] ?? ''}
+                    onChange={(e) => update({ [a.id]: e.target.value })}
+                  />
+                </label>
+              ))}
+              <label>
+                X weight · {weight}%
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={weight}
+                  onChange={(e) => update({ weight: +e.target.value })}
+                />
+              </label>
+            </div>
+          )}
+        </fieldset>
         <div className="row wrap">
           <div className="grow muted small">
             {plotted.length} of {runs.length} runs comparable with {anchor.id}
           </div>
-          {!pareto && plotted.length < rows.length && (
+          {!snapshot && !pareto && plotted.length < rows.length && (
             <CheckBox checked={!!q.showRaw} change={(e) => update({ showRaw: e.target.checked })}>
               Include unranked measurements
             </CheckBox>
@@ -506,14 +530,20 @@ export function Advanced({ p, runs }) {
           >
             CSV
           </Btn>
-          <Btn
-            className="small"
-            icon={Download}
-            disabled={!displayable}
-            onClick={() => figure(ref, heat ? [] : shown)}
-          >
-            SVG
-          </Btn>
+          {['SVG', 'PNG', 'PDF', 'Copy'].map((type) => (
+            <Btn
+              key={type}
+              className="small"
+              icon={type === 'Copy' ? Copy : Download}
+              disabled={!displayable}
+              onClick={async () => {
+                await exportImage(figure(ref, heat ? [] : shown), type, 'figure')
+                message(type === 'Copy' ? 'Copied plot' : 'Figure exported')
+              }}
+            >
+              {type}
+            </Btn>
+          ))}
         </div>
         {shown.length > plotted.length && (
           <p className="warn">
@@ -576,9 +606,9 @@ export function Advanced({ p, runs }) {
           rows={rows
             .slice(0, limit)
             .map((r) => [
-              <RunLink id={r.run.id} />,
+              snapshot ? r.run.id : <RunLink id={r.run.id} />,
               ...tableAxes.map((a) => (
-                <span title={String(a.value(r.run) ?? '')}>{valueOf(a.value(r.run), a)}</span>
+                <span title={r.checkpoints[a.id] || String(raw(r, a) ?? '')}>{valueOf(raw(r, a), a)}</span>
               )),
               ...(pareto ? [finite(r.weighted) ? r.weighted.toFixed(3) : '—'] : []),
               r.issues.join(', ') ||

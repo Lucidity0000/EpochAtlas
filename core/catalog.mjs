@@ -1,11 +1,23 @@
 import { cite } from './evidence.mjs'
 import { saveMetric } from './formulas.mjs'
 import { connect } from './store.mjs'
+import { findRecords } from './search.mjs'
+import { agentData, prepareAgentSearch } from './agent-data.mjs'
+import { sanitized } from './recorder.mjs'
 import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
 import { example, project, now, id } from './example.mjs'
-import { best, compare, metric, rank, rowsFor, score, canonical, files, totals } from './analytics.mjs'
+import {
+  best,
+  compare,
+  compareCheckpoints,
+  metric,
+  rank,
+  canonical,
+  files,
+  storageUsage,
+} from './analytics.mjs'
 
 const defaults = { read: true, annotate: false, launch: false, transfer: false, share: false, remove: false }
 const readable = [
@@ -29,7 +41,7 @@ function summarize(p) {
     ),
     count: p.runs.length,
     running: p.runs.filter((r) => r.status === 'running').length,
-    bytes: totals(p.runs),
+    ...storageUsage(p.runs),
     warnings: p.runs.filter((r) => ['failed', 'interrupted'].includes(r.status)).length,
     locations: [...new Set(p.runs.map((r) => r.location).filter(Boolean))],
   }
@@ -37,6 +49,7 @@ function summarize(p) {
 export function open(home = defaultHome(), desktop) {
   const store = connect(home, summarize)
   const { db, list, insert, workloads } = store
+  const legacyUsage = new Map()
   store.seed(example)
   function context(key, human = true, actor = human ? 'Researcher' : 'Agent', client = 'desktop') {
     const read = () => store.read(key)
@@ -61,11 +74,16 @@ export function open(home = defaultHome(), desktop) {
           'run.system',
           'scan.status',
           'scan.formats',
+          'catalog.location',
+          'catalog.search',
+          'catalog.previewImport',
           'file.preview',
         ].includes(action)
       try {
+        let canRead = human
         if (!human) {
           const policy = { ...defaults, ...read().settings.permissions }
+          canRead = !!policy.read
           const scope = readable.includes(action)
             ? 'read'
             : [
@@ -94,6 +112,14 @@ export function open(home = defaultHome(), desktop) {
         }
         const result = await perform(ctx, action, args)
         if (record) audit('ok', result?.id)
+        if (!canRead) return { ok: true, ...pick(result || {}, ['id', 'status', 'created']) }
+        if (
+          !human &&
+          (action.startsWith('run.') ||
+            action.startsWith('queue.') ||
+            ['note', 'context', 'search'].includes(action))
+        )
+          return agentData(result ?? { ok: true })
         return result ?? { ok: true }
       } catch (e) {
         if (record) audit('error')
@@ -121,13 +147,39 @@ export function open(home = defaultHome(), desktop) {
     if (action === 'readiness.check') return (await import('./readiness.mjs')).checkReadiness(ctx, a)
     if (action === 'catalog.check') return store.check()
     if (action === 'catalog.backup') return store.backup()
-    if (action === 'list') return list()
+    if (action === 'catalog.location') return store.location
+    if (action === 'catalog.search') {
+      function* metadata() {
+        for (const item of list()) yield store.read(item.id, true)
+      }
+      return findRecords(metadata(), a)
+    }
+    if (action === 'catalog.previewImport' || action === 'catalog.import')
+      return (await import('./manager-import.mjs')).managerImport(store, a, action === 'catalog.import')
+    if (action === 'list') {
+      const items = list()
+      // Older schema-2 summaries gain per-volume totals on their next edit.
+      if (a.volumes)
+        for (const item of items) {
+          if (item.volumes) continue
+          if (!legacyUsage.has(item.id) || legacyUsage.get(item.id).revision !== item.revision) {
+            legacyUsage.set(item.id, {
+              revision: item.revision,
+              usage: storageUsage(store.read(item.id, true).runs),
+            })
+          }
+          Object.assign(item, legacyUsage.get(item.id).usage)
+        }
+      return items
+    }
     if (action === 'preferences') {
-      if (a.view)
-        db.prepare('INSERT OR REPLACE INTO preferences VALUES(1,?)').run(
-          JSON.stringify(pick(a, ['view', 'current', 'dark', 'run'])),
-        )
-      return JSON.parse(db.prepare('SELECT data FROM preferences WHERE id=1').get()?.data || '{}')
+      const saved = JSON.parse(db.prepare('SELECT data FROM preferences WHERE id=1').get()?.data || '{}')
+      if (!a.view) return saved
+      const recent = saved.recent || {}
+      if (a.current && a.view !== 'Projects') recent[a.current] = pick(a, ['view', 'run'])
+      const next = { ...pick(a, ['view', 'current', 'dark', 'run']), recent }
+      db.prepare('INSERT OR REPLACE INTO preferences VALUES(1,?)').run(JSON.stringify(next))
+      return next
     }
     if (action === 'create') return insert(a.example ? example(id()) : project(a.name, a.objective))
     if (action === 'get') return read()
@@ -194,6 +246,9 @@ export function open(home = defaultHome(), desktop) {
                 'hardware',
               ],
         )
+        for (const field of ['config', 'observed']) {
+          if (Object.hasOwn(change, field)) change[field] = sanitized(change[field])
+        }
         if (change.parent) {
           const visited = new Set([r.id])
           let ancestor = change.parent
@@ -276,7 +331,9 @@ export function open(home = defaultHome(), desktop) {
           throw Error('Human corrections are protected')
         const evidence = (a.evidence ?? prior?.evidence ?? []).map((e) => {
           const existing = prior?.evidence?.find((ref) => canonical(ref) === canonical(e))
-          return existing || cite(p, e)
+          if (existing) return existing
+          const reference = cite(p, e)
+          return ctx.human ? reference : agentData(reference)
         })
         const entry = {
           ...pick(a, ['method', 'verdict', 'supersedes', 'kind', 'reproduce_from', 'baseline_run_id']),
@@ -330,6 +387,7 @@ export function open(home = defaultHome(), desktop) {
       if (a.copyFrom && action === 'plot.save' && a.freeze) {
         const prior = p.plots.find((q) => q.id === a.copyFrom && q.frozen)
         if (!prior) throw Error('Frozen source not found')
+        if (prior.gallery && !ctx.human) throw Error('Use the desktop to copy an advanced figure')
         const copy = {
           ...prior,
           id: id(),
@@ -341,6 +399,22 @@ export function open(home = defaultHome(), desktop) {
         return edit((q) => {
           q.plots.push(copy)
           return copy
+        })
+      }
+      if (a.gallery) {
+        if (action !== 'plot.save' || !ctx.human) throw Error('Use the desktop to save an advanced figure')
+        const { galleryPreset } = await import('./advanced.mjs')
+        return edit((project) => {
+          const plot = {
+            ...galleryPreset(project, a),
+            id: id(),
+            name: a.name?.trim() || a.gallery.kind,
+            pinned: !!a.pinned,
+            created: now(),
+            author: ctx.actor,
+          }
+          project.plots.push(plot)
+          return plot
         })
       }
       query.metrics ??= [p.metric]
@@ -373,31 +447,41 @@ export function open(home = defaultHome(), desktop) {
     }
     if (action === 'compare') {
       const p = read()
+      if (a.checkpoints) {
+        if (a.runs?.length) throw Error('Choose either run IDs or checkpoint IDs for a comparison')
+        return compareCheckpoints(p, a.checkpoints, a.baseline, a.metric, a.window)
+      }
       return compare(p, a.runs || p.runs.map((r) => r.id), a.baseline, a.metric, a.window)
     }
     if (action === 'context' || action === 'search') {
-      let p = read(),
-        q = (a.query || '').toLowerCase()
+      const p = read(),
+        q = String(a.query || '').toLowerCase()
+      const superseded = new Set(p.notes.map((n) => n.supersedes).filter(Boolean))
+      if (!ctx.human) prepareAgentSearch(p)
+      const matches = action === 'search' ? findRecords([p], a, superseded) : null
+      const hits = new Set(matches?.items.map((item) => item.run || item.subject))
       const attempts = p.runs
-        .filter((r) =>
-          JSON.stringify([
-            r.id,
-            r.name,
-            r.brief,
-            r.experiment,
-            r.error,
-            r.tags,
-            r.config,
-            r.dataset,
-            r.seed,
-            r.revision,
-            r.evaluation,
-            r.observed,
-            r.corrections,
-            p.notes.filter((n) => n.subject === r.id),
-          ])
-            .toLowerCase()
-            .includes(q),
+        .filter(
+          (r) =>
+            hits.has(r.id) ||
+            JSON.stringify([
+              r.id,
+              r.name,
+              r.brief,
+              r.experiment,
+              r.error,
+              r.tags,
+              r.config,
+              r.dataset,
+              r.seed,
+              r.revision,
+              r.evaluation,
+              r.observed,
+              r.corrections,
+              p.notes.filter((n) => n.subject === r.id),
+            ])
+              .toLowerCase()
+              .includes(q),
         )
         .map((r) => {
           const differences = ['revision', 'dataset', 'seed', 'evaluation', 'config'].filter(
@@ -446,12 +530,11 @@ export function open(home = defaultHome(), desktop) {
         baseline: p.baseline,
         metric: p.metric,
         ranking: rank(p),
+        ...(matches ? { matches } : {}),
         attempts,
-        notes: p.notes.filter((n) => !p.notes.some((o) => o.supersedes === n.id)),
-        history: p.notes.filter((n) => p.notes.some((o) => o.supersedes === n.id)),
-        questions: p.notes.filter(
-          (n) => n.kind === 'question' && !p.notes.some((x) => x.supersedes === n.id),
-        ),
+        notes: p.notes.filter((n) => !superseded.has(n.id)),
+        history: p.notes.filter((n) => superseded.has(n.id)),
+        questions: p.notes.filter((n) => n.kind === 'question' && !superseded.has(n.id)),
         reserved: (p.reservations || [])
           .filter((r) => !r.released)
           .map((r) => pick(r, ['run', 'actor', 'gpuHours', 'bytes', 'expires'])),

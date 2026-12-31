@@ -43,8 +43,11 @@ def compare(portable, installed):
         for name, sha in manifest(ROOT / source).items():
             if "__pycache__" not in name:
                 assert left[f"resources/app/{source}/{name}"] == sha, name
-    for source in ("server.mjs", "desktop.cjs", "cli.mjs", "package.json", "STATUS.md", "README.md"):
+    for source in ("server.mjs", "desktop.cjs", "cli.mjs", "package.json"):
         assert left["resources/app/" + source] == digest(ROOT / source), source
+    for guide in ("README.md", "AGENTS-GUIDE.md", "STORAGE.md", "STATUS.md", "SPEC.md",
+                  "CHARTS.md", "RESEARCH.md", "DISCOVERY.md", "docs/EpochAtlas-overview.png"):
+        assert left[guide] == left["resources/app/" + guide] == digest(ROOT / guide), guide
     print(len(left), "portable files verified against installer and current source", version)
 
 

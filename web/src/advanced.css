@@ -1,6 +1,12 @@
 .advanced label:not(.check) {
   max-width: min(240px, 100%);
 }
+.galleryControls {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
 .advanced label input[type='range'] {
   accent-color: var(--brand);
 }

@@ -1,5 +1,15 @@
 # Storage and recovery
 
+## Bring over an ML Experiment Manager 0.1 project
+
+**Settings → Catalog maintenance** shows the active database. Existing EpochAtlas installations continue to use `catalog.sqlite` in `MLM_HOME` (by default `~/.mlm`). If the Python ML Experiment Manager already owns that filename, EpochAtlas uses `epochatlas.sqlite` alongside it. The two applications have separate schemas. Back up each catalog separately before moving either one.
+
+1. Choose **Projects → Review earlier catalog**, or **Settings → Import earlier catalog** to select another local SQLite file or a version 1 portable JSON revision. Use a trusted source. Projects up to 64 MiB each are supported.
+2. Choose **Preview import**, select a source project and review its counts, warnings and destination ID. If that ID is taken, EpochAtlas proposes a separate ID. The preview must match the source at import time.
+3. Choose **Import as new project**. Importing the same revision again offers to open the existing copy. Later revisions create separate copies. This is a one-time transfer, with no automatic synchronization.
+
+EpochAtlas preserves run and checkpoint IDs, parent links, observations, selected scalar settings, questions, journal revisions, resolvable evidence and line, bar and scatter plots. Frozen plots retain their stored measurements. Original commands, logs, private records, approvals and backup credentials stay in the source. Open attempts are historical snapshots. Imported files are offline and cannot be used to resume a job. Scan the original data folders separately to verify files. Keep the source for separate evaluations, unsupported plots and other omitted records. Check free text, filenames and metric definitions before enabling agent access or sharing.
+
 ## Make a verified backup
 
 1. Open **Drive backups**. Select a run or individual checkpoints. A preview does not write files. The sample project uses fictional model files. Select **Report only** to try a real backup of its measurements.

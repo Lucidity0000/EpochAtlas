@@ -10,6 +10,12 @@ Select runs, checkpoints or comparison results, then choose **Quick Plot**. Use 
 4. Set per-panel vertical bounds or change display units. Conversion is explicit. For example, choosing percent for a fraction multiplies the display by 100. The source values and catalog definitions stay unchanged.
 5. Hover over a point for its source value, or select a checkpoint marker for its files, evidence and actions. The source table also offers keyboard-accessible observation links and pagination. Offline checkpoints retain their recorded values.
 
+**Compare checkpoints** opens a comparison over the selected states. Change the baseline checkpoint or metric, add another state, inspect configuration and resource differences or export the comparison as CSV. Only measurements linked by ID or an unambiguous exact position are eligible. Repeated exact measurements use the metric's aggregation. With a single state, EpochAtlas offers the project's best baseline checkpoint or another state from the same run for comparison.
+
+**Backup preview** keeps the current Quick Plot open. Review the included checkpoints, switch between weights, full state and report modes, then close the preview to return to your selection. **Continue to Drive backups** carries the selection forward for a separate transfer review. Open the live version of a frozen figure to work with current files.
+
+Select a measurement without a checkpoint to annotate that particular observation. A citation records the raw value even when display units or smoothing are active. If the observation changes during editing, select it again before saving. In the journal, choose the individual observation when a run records several measurements at the same epoch.
+
 Nonpositive values are omitted on logarithmic axes and reported in the panel. Missing observations retain gaps. Rolling means use the selected number of contiguous observations, restart after gaps and retain exact checkpoint values. Large line charts reduce rendered points while preserving local extrema, boundaries, gaps and checkpoint markers. The source table and CSV use the selected source records before display reduction.
 
 ## Repeat uncertainty
@@ -29,11 +35,13 @@ The **Advanced charts** tab uses recorded outcomes and resolved parameters from 
 
 The source table and CSV retain original units. Where available, **Include unranked measurements** adds records with protocol warnings for exploratory charts. The frontier always excludes ineligible runs.
 
+**Save preset** or **Pin** remembers the reference run, axes, limits and weighting. Freeze a figure to keep the selected axis definitions, raw scores, exact checkpoint links and eligibility decisions at that time. **Open live version** runs the selection again on current records. Advanced figures stay in the local catalog and its database backups. The portable Drive metadata format only carries training chart presets.
+
 ## Save or export
 
 **Save preset** stores a live query. Select **Freeze source values and definitions** for a timestamped snapshot that remains readable after the original records change. A frozen observation opens its stored data. **Open live version** returns to current catalog values. **Pin** saves the figure for access from Overview.
 
-Image exports support SVG, PNG, PDF and clipboard copy. CSV keeps the run and checkpoint IDs, source and displayed values, units and selected coordinates. A bar chart without an explicit checkpoint selection exports the selected best value for each run and metric. The advanced gallery has separate SVG and CSV controls.
+Training charts and the advanced gallery export SVG, PNG, PDF and CSV. **Copy** places a PNG on the clipboard. Training CSV keeps run and checkpoint IDs, source and displayed values, units and selected coordinates. A bar chart without an explicit checkpoint selection exports the selected best value for each run and metric. Gallery CSV records the original values on each axis, their units and the eligibility decision for each run.
 
 ## Review an offline report
 

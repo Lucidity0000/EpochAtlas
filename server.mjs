@@ -78,7 +78,7 @@ export async function serve({ port = 0, picker, notify, desktop } = {}) {
         }
         const ctx = catalog.context(project || 'transformer')
         const result = await ctx.dispatch(action, args)
-        if (action === 'create') await start(result.id)
+        if (action === 'create' || action === 'catalog.import') await start(result.id)
         if (notify && action === 'get' && result.settings.notifications) notify(result)
         return json(result)
       }

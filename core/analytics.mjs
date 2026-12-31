@@ -27,17 +27,59 @@ export const metric = (p, key = p.metric) =>
     precision: 3,
   }
 export const files = (r) => [...r.files, ...r.checkpoints.flatMap((c) => c.files)]
-export function totals(runs) {
-  const seen = new Map()
-  for (let r of runs)
-    for (let f of files(r))
-      if (f.status === 'local' && !seen.has(f.identity || f.path || f.id))
-        seen.set(f.identity || f.path || f.id, f.allocated ?? f.size)
-  return [...seen.values()].reduce((a, b) => a + b, 0)
+export function storageUsage(runs) {
+  const seen = new Set(),
+    volumes = new Map()
+  let total = 0
+  for (const r of runs) {
+    for (const f of files(r)) {
+      const key = f.identity || f.path || f.id
+      if (f.status !== 'local' || seen.has(key)) continue
+      seen.add(key)
+      const volume = f.volume || r.location || 'Unknown location'
+      const amount = f.allocated ?? f.size
+      const value = finite(amount) && amount >= 0 ? amount : NaN
+      total += value
+      volumes.set(volume, (volumes.get(volume) ?? 0) + value)
+    }
+  }
+  return {
+    bytes: finite(total) ? total : null,
+    volumes: [...volumes].map(([name, bytes]) => ({ name, bytes: finite(bytes) ? bytes : null })),
+  }
 }
+export const totals = (runs) => storageUsage(runs).bytes
 export function points(r, m) {
   if (m.group && m.group !== r.experiment) return []
   return r.points.filter((p) => !p.stale && finite(p.values[m.key]))
+}
+
+// New recordings have stable observation IDs. Older series and file imports
+// may only have a row position, so also check the reviewed coordinates and
+// raw measurement when committing a citation after a refresh or rescan.
+export function observationEvidence(r, m, index) {
+  const pt = r.points[index]
+  if (!pt || pt.stale || !finite(pt.values[m.key])) throw Error('Review a current measurement first')
+  return {
+    run_id: r.id,
+    metric: m.key,
+    epoch: pt.epoch,
+    observation: pt.id,
+    observationIndex: pt.id ? undefined : index,
+    reviewed: {
+      value: pt.values[m.key],
+      version: pt.versions?.[m.key] ?? m.version,
+      unit: m.unit,
+      epoch: pt.epoch,
+      step: pt.step,
+      time: pt.time,
+      elapsed: pt.elapsed,
+      checkpoint: pt.checkpoint,
+      dataset: pt.dataset,
+      split: pt.split,
+      evaluation: pt.evaluation,
+    },
+  }
 }
 // A nearby step, a different epoch at the same step, or an ambiguous group
 // cannot establish a checkpoint observation. Explicit identifiers win.
@@ -113,6 +155,32 @@ export function best(r, m) {
   }
   return selected
 }
+// A run aggregate only identifies a checkpoint if the same observation
+// produced that result. Do not match a nearby epoch or a repeated scalar.
+export function resultCheckpoint(r, m, value = score(r, m)) {
+  if (!finite(value) || (m.aggregation && m.aggregation !== 'best')) return
+  const root = points(r, m).find((pt) => pt.values[m.key] === value)
+  const c = root && locator(r)(root)
+  if (c && exact(r, c, m.key) === value) return c
+}
+export function evidenceCheckpoint(p, r, e) {
+  const cp = e.kind === 'checkpoint' ? e.id : e.checkpoint
+  if (!e.metric) return cp && r.checkpoints.find((c) => c.id === cp)
+  if (!finite(e.value) || (e.version != null && metric(p, e.metric).version !== e.version)) return
+  const candidates = r.checkpoints.filter((c) =>
+    cp ? c.id === cp : e.step != null ? c.step === e.step : e.epoch != null && c.epoch === e.epoch,
+  )
+  if (candidates.length !== 1) return
+  const [c] = candidates
+  if (e.observation || e.observationIndex != null) {
+    const point = e.observation
+      ? r.points.find((pt) => pt.id === e.observation)
+      : r.points[e.observationIndex]
+    if (!point || point.stale || point.values[e.metric] !== e.value || locator(r)(point) !== c) return
+  }
+  if ((e.step != null && e.step !== c.step) || (e.epoch != null && e.epoch !== c.epoch)) return
+  if (exact(r, c, e.metric) === e.value) return c
+}
 export function score(r, m, window = 0) {
   let ps = points(r, m)
     .slice(-window)
@@ -153,13 +221,17 @@ export function compare(p, ids, baseline = p.baseline, key = p.metric, window = 
     for (const field of ['dataset', 'split', 'evaluation']) {
       if (
         [base, r].some((t) =>
-          t?.points.some((pt) => finite(pt.values[key]) && pt[field] != null && pt[field] !== t[field]),
+          t?.points.some(
+            (pt) => !pt.stale && finite(pt.values[key]) && pt[field] != null && pt[field] !== t[field],
+          ),
         )
       )
         warnings.push('observation ' + field + ' mismatch')
     }
     if ((r.metricVersions?.[key] ?? 1) !== (base?.metricVersions?.[key] ?? 1))
       warnings.push('metric version mismatch')
+    if (r.mixedMetrics?.includes(key) || base?.mixedMetrics?.includes(key))
+      warnings.push('mixed metric definitions')
     if (base && base.status !== 'completed' && r !== base) warnings.push('baseline incomplete')
     if (m.group && r.experiment !== m.group) warnings.push('different experiment group')
     if (base && !finite(ref) && r !== base) warnings.push('baseline unavailable')
@@ -190,7 +262,63 @@ export function rank(p, key = p.metric) {
   )
   return rows
     .filter((x) => x.comparable)
-    .sort((a, b) => (metric(p, key).direction === 'min' ? 1 : -1) * (a.value - b.value))
+    .sort(
+      (a, b) =>
+        (metric(p, key).direction === 'min' ? 1 : -1) * (a.value - b.value) || a.id.localeCompare(b.id),
+    )
+}
+
+// A checkpoint can have repeated observations. Scope the existing comparison
+// to exactly those points before applying the metric's aggregation or window.
+// Use the same locator as charts so ambiguous or nearby steps stay missing.
+export function compareCheckpoints(p, ids, baseline, key = p.metric, window = 0) {
+  if (!Array.isArray(ids) || !ids.length) throw Error('Select at least one checkpoint')
+  baseline ??= ids[0]
+  const wanted = new Set([baseline, ...ids])
+  const owners = new Map()
+  for (const r of p.runs) {
+    const selected = r.checkpoints.filter((c) => wanted.has(c.id))
+    if (!selected.length) continue
+    for (const c of selected) {
+      if (owners.has(c.id)) throw Error('Ambiguous checkpoint ID ' + c.id)
+      owners.set(c.id, { r, c, points: [] })
+    }
+    const match = locator(r)
+    for (const point of r.points) {
+      const cp = match(point)
+      if (cp && wanted.has(cp.id)) owners.get(cp.id).points.push(point)
+    }
+  }
+  const m = metric(p, key)
+  const runs = [...wanted].map((id) => {
+    const item = owners.get(id)
+    if (!item) throw Error('Unknown checkpoint ' + id)
+    const { r, points } = item
+    return { ...r, id, points }
+  })
+  return compare({ ...p, runs }, [...new Set(ids)], baseline, key, window).map((row) => {
+    const { r, c, points: raw } = owners.get(row.id)
+    const count = raw.filter((pt) => !pt.stale && finite(pt.values[key])).length
+    const state = finite(row.value)
+      ? 'measured'
+      : raw.some((pt) => !pt.stale && pt.values[key] != null && !finite(pt.values[key]))
+        ? 'non-finite'
+        : raw.some((pt) => pt.stale && pt.values[key] != null)
+          ? 'stale'
+          : 'missing'
+    return {
+      ...row,
+      run: r.id,
+      checkpoint: c.id,
+      epoch: c.epoch,
+      step: c.step,
+      metric: key,
+      unit: m.unit || '',
+      observations: count,
+      aggregation: m.aggregation || 'best',
+      state,
+    }
+  })
 }
 export function canonical(value) {
   return JSON.stringify(value, (_, v) =>
@@ -252,6 +380,10 @@ export function matchedSeeds(runs, m) {
       bySeed = new Map()
     for (const r of group) {
       if (r.status !== 'completed') continue
+      if (r.mixedMetrics?.includes(m.key)) {
+        warnings.add('Mixed metric definitions')
+        continue
+      }
       if (
         !r.dataset ||
         !r.split ||

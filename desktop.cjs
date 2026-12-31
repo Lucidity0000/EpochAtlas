@@ -81,14 +81,29 @@ else {
       window.webContents.on('will-redirect', (event) => event.preventDefault())
       window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
       window.webContents.on('will-navigate', (e) => e.preventDefault())
-      window.webContents.session.setPermissionRequestHandler((_web, _permission, callback) => callback(false))
+      // Allow the local app to copy a chart or command, never to read the
+      // clipboard. The report preview and embedded files receive no access.
+      const origin = new URL(server.url).origin
+      const mayCopy = (web, permission, details) =>
+        permission === 'clipboard-sanitized-write' &&
+        web === window?.webContents &&
+        details.isMainFrame &&
+        URL.canParse(details.requestingUrl) &&
+        new URL(details.requestingUrl).origin === origin
+      window.webContents.session.setPermissionCheckHandler((web, permission, _origin, details) =>
+        mayCopy(web, permission, details),
+      )
+      window.webContents.session.setPermissionRequestHandler((web, permission, callback, details) =>
+        callback(mayCopy(web, permission, details)),
+      )
       window.on('close', (e) => {
         if (!server) return
         if (
           server.busy?.() &&
           dialog.showMessageBoxSync(window, {
             type: 'warning',
-            message: 'Closing may interrupt running work. Keep the manager open?',
+            message:
+              'Managed commands keep running. Closing pauses new queue starts and can interrupt transfers. Keep EpochAtlas open?',
             buttons: ['Keep open', 'Exit'],
             defaultId: 0,
           }) === 0
