@@ -17,6 +17,7 @@ import {
   machine,
   processStamp,
   processState,
+  recentRecorder,
   safeArgv,
   sample,
   sanitized,
@@ -876,6 +877,7 @@ function monitor(ctx, j, child, started, interrupt, log) {
           : ctx.appendMetrics(id, (p) => {
               const r = run(p, id)
               heartbeat(p, r, { logs: pending, telemetry })
+              r.recorder.heartbeat = r.heartbeat
               const proc = telemetry?.processes.find((g) => g.pid === child.pid)
               if (proc?.used != null) {
                 r.vram = Math.max(r.vram || 0, proc.used / 1024)
@@ -1148,6 +1150,7 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batch
       })
       if (wsl) r.location = 'WSL ' + (command[command.indexOf('--distribution') + 1] || '')
       heartbeat(p, r, { telemetry })
+      r.recorder.heartbeat = r.heartbeat
       return r
     })
     const completed = monitor(ctx, j, child, started, interrupt, log)
@@ -1190,13 +1193,16 @@ function reconcile(ctx, known) {
   // A normal heartbeat with a live recorder needs no write, no history,
   // and no new revision. Recheck any suspect state under the write lock.
   const info = known ?? ctx.metadata()
+  // Avoid launching PowerShell on the desktop thread every 15 seconds
+  // while the recorder is actively reporting. Manual checks, cancellation
+  // and any change to a reservation still require the full process identity.
+  const recording = (recorder) =>
+    recorder &&
+    ((known && process.platform === 'win32' && recentRecorder(recorder)) ||
+      processState(recorder) === 'alive')
   if (
     !info.jobs.some((j) => j.status === 'starting') &&
-    info.runs.every(
-      (r) =>
-        r.status !== 'running' ||
-        (!stalled(info, r) && (!r.job || (r.recorder && processState(r.recorder) === 'alive'))),
-    )
+    info.runs.every((r) => r.status !== 'running' || (!stalled(info, r) && (!r.job || recording(r.recorder))))
   )
     return { changed: [] }
   return ctx.edit((p) => {
