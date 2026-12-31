@@ -847,6 +847,13 @@ export function RunDetail() {
             .join(' · ')}
         </div>
         {r.error && <div className="warn">{r.error}</div>}
+        {r.recorder && r.status === 'running' && (
+          <div className="muted small">
+            Recorder PID {r.recorder.pid} · Training PID {r.pid || 'unknown'} · Last heartbeat{' '}
+            {date(r.heartbeat)}
+            {r.cancelRequested && ' · Cancellation requested'}
+          </div>
+        )}
         {r.status === 'running' && (
           <div className="row wrap">
             <Btn
@@ -865,7 +872,10 @@ export function RunDetail() {
               Record observation
             </Btn>
             {!r.job && <Btn onClick={() => act('run.finalize', { run: r.id })}>Mark complete</Btn>}
-            <Btn onClick={() => act(r.job ? 'run.cancel' : 'run.interrupt', { run: r.id })}>
+            <Btn
+              disabled={!!r.cancelRequested}
+              onClick={() => act(r.job ? 'run.cancel' : 'run.interrupt', { run: r.id })}
+            >
               {r.job ? 'Cancel command' : 'Mark interrupted'}
             </Btn>
           </div>

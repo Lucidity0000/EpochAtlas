@@ -5,7 +5,7 @@ import { score, metric as definition } from './analytics.mjs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
-import { spawn } from 'node:child_process'
+import { fork, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import {
@@ -24,7 +24,6 @@ import {
 } from './recorder.mjs'
 
 const now = () => new Date().toISOString()
-const live = new Map()
 const unused = () => {}
 const own = (object, keys) =>
   Object.fromEntries(keys.filter((k) => object[k] != null).map((k) => [k, object[k]]))
@@ -750,14 +749,13 @@ function cancel(ctx, id) {
       if (r.remote) throw Error('Use the remote scheduler to cancel and report the outcome')
       finish(p, r, 'canceled')
     } else if (r.status === 'running') {
-      if (!live.has(id) && processState(r) !== 'alive')
-        throw Error('Unknown process identity. Reconcile it before canceling.')
+      if (processState(r.recorder || r) !== 'alive')
+        throw Error('The recorder could not be identified. Reconcile the attempt before canceling.')
       r.cancelRequested = now()
     }
     return r
   })
-  // Only the owner has a child handle. Another client posts a request for its monitor.
-  if (r.cancelRequested) live.get(id)?.stop('canceled', 'Canceled by researcher')
+  // Only the recorder has a child handle. Clients leave a request for it.
   return r
 }
 
@@ -779,7 +777,7 @@ function tee(stream, onText) {
   })
 }
 
-function monitor(ctx, j, child, started, wait, log) {
+function monitor(ctx, j, child, started, interrupt, log) {
   const id = j.run
   let failure,
     reason,
@@ -803,9 +801,9 @@ function monitor(ctx, j, child, started, wait, log) {
     reason = error
     child.kill('SIGTERM')
   }
-  live.set(id, { stop })
   const interrupted = () => stop('interrupted', 'Interrupted by terminal')
-  if (wait) process.once('SIGINT', interrupted)
+  if (interrupt.aborted) interrupted()
+  else interrupt.addEventListener('abort', interrupted, { once: true })
   let nextSample = 0
   const interval = setInterval(async () => {
     if (ticking || closed) return
@@ -851,8 +849,7 @@ function monitor(ctx, j, child, started, wait, log) {
     child.once('close', (exit, signal) => {
       closed = true
       clearInterval(interval)
-      live.delete(id)
-      if (wait) process.off('SIGINT', interrupted)
+      interrupt.removeEventListener('abort', interrupted)
       try {
         fs.closeSync(log)
         const result = ctx.edit((p) => {
@@ -898,17 +895,83 @@ function monitor(ctx, j, child, started, wait, log) {
 
 async function launch(ctx, id, wait, rawCommand) {
   requireHuman(ctx)
+  const p = ctx.metadata()
+  const j = job(p, id)
+  if (j.direct && !rawCommand)
+    throw Error('A direct command must be launched from a trusted terminal or the desktop')
+  return new Promise((resolve, reject) => {
+    // Detached stdio is essential: a waiting CLI or Electron window can
+    // disappear without closing the recorder's log pipes or process group.
+    const worker = fork(path.join(import.meta.dirname, 'run-worker.mjs'), [], {
+      detached: true,
+      windowsHide: true,
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      execArgv: [],
+      env: process.versions.electron ? { ...process.env, ELECTRON_RUN_AS_NODE: '1' } : process.env,
+    })
+    let settled = false
+    const interrupt = () => {
+      if (worker.connected) worker.send('interrupt', unused)
+    }
+    function done(error, result) {
+      if (settled) return
+      settled = true
+      if (wait) process.off('SIGINT', interrupt)
+      if (worker.connected) worker.disconnect()
+      worker.unref()
+      if (error) reject(error)
+      else resolve(result)
+    }
+    worker.on('error', done)
+    worker.once('exit', () => done(Error('Recorder disconnected. Check the attempt before trying again.')))
+    worker.once('message', ({ error, run: rid, check }) => {
+      if (error) return done(Error(error))
+      try {
+        if (rid !== j.run) throw Error('Unexpected recorder response')
+        const result = run(ctx.read(), rid)
+        if (check) result.check = check
+        done(null, result)
+      } catch (e) {
+        done(e)
+      }
+    })
+    if (wait) process.once('SIGINT', interrupt)
+    // A trusted direct command may include sensitive arguments. Keep the
+    // original argv off the recorder's command line and out of the catalog.
+    worker.send(
+      {
+        home: path.resolve(ctx.home),
+        project: p.id,
+        actor: ctx.actor,
+        client: ctx.client,
+        id: j.id,
+        wait,
+        command: rawCommand,
+      },
+      (error) => {
+        if (error) done(error)
+      },
+    )
+  })
+}
+
+// The recorder owns this transaction and revalidates the approval itself.
+// Competing clients can never claim the same job twice.
+export async function recordCommand(ctx, id, rawCommand, interrupt, ready) {
+  requireHuman(ctx)
+  const recorder = { host: os.hostname(), pid: process.pid, processStamp: processStamp(process.pid) }
   const j = ctx.edit((p) => {
     if (sharedProjects(ctx, p).some((x) => x.wslOperations?.some((item) => item.status === 'running')))
       throw Error('Wait for host maintenance to finish')
     const j = job(p, id)
-    if (!j.direct && j.approvalHash && j.approvalHash !== jobFingerprint(j))
+    if (j.approvalHash && j.approvalHash !== jobFingerprint(j))
       throw Error('The approved launch has changed. Review it again.')
     if (!['queued', 'paused'].includes(j.status)) throw Error('Only approved queued jobs can start')
-    if (j.direct && !rawCommand)
-      throw Error('A direct command must be launched from a trusted terminal or the desktop')
+    if (!!j.direct !== !!rawCommand || (rawCommand && signature(safeArgv(rawCommand)) !== signature(j.argv)))
+      throw Error('Command does not match the reviewed job')
     freeSlot(p)
     j.status = 'starting'
+    j.recorder = recorder
     j.launchRequested = now()
     return j
   })
@@ -966,6 +1029,7 @@ async function launch(ctx, id, wait, rawCommand) {
         throw Error('Queue approval was withdrawn')
       if (p.executionPaused && j.batchId) throw Error('Queue paused before launch')
       if (current.status !== 'starting') throw Error('Job was canceled')
+      if (interrupt.aborted) throw Error('Interrupted before launch')
       current.status = 'running'
       const r = run(p, j.run)
       child = spawn(command[0], command.slice(1), {
@@ -978,6 +1042,7 @@ async function launch(ctx, id, wait, rawCommand) {
       Object.assign(r, {
         started: now(),
         status: 'running',
+        recorder,
         root: cwd,
         pid: child.pid,
         processStamp: processStamp(child.pid),
@@ -1000,10 +1065,9 @@ async function launch(ctx, id, wait, rawCommand) {
       heartbeat(p, r, { telemetry })
       return r
     })
-    const completed = monitor(ctx, j, child, started, wait, log)
-    if (wait) return await completed
-    completed.catch((e) => console.error('Run monitor failed:', text(e.message)))
-    return started
+    const completed = monitor(ctx, j, child, started, interrupt, log)
+    ready(started.id)
+    return await completed
   } catch (e) {
     if (child && child.exitCode === null && child.signalCode === null) {
       child.once('error', unused)
@@ -1017,7 +1081,9 @@ async function launch(ctx, id, wait, rawCommand) {
       const current = job(p, j.id)
       const r = run(p, j.run)
       if (current.status !== 'starting' && current.status !== 'running') return
-      if (!j.direct && !child) {
+      if (interrupt.aborted && !child) {
+        finish(p, r, 'interrupted', { error: 'Interrupted before launch' })
+      } else if (!j.direct && !child) {
         current.status = 'paused'
         current.error = text(e.message)
         warn(p, r, 'paused', 'Launch paused. ' + text(e.message))
@@ -1036,8 +1102,11 @@ function reconcile(ctx) {
       const stale =
         Date.now() - Date.parse(r.heartbeat || r.started || r.created) >
         (p.settings.stallSeconds ?? 300) * 1000
-      if (r.job && !live.has(r.id)) {
-        const state = processState(r)
+      if (r.job) {
+        const owner = r.recorder && processState(r.recorder)
+        const state = owner === 'alive' ? 'recording' : processState(r)
+        // The child may have already exited while its recorder is still
+        // draining stdout and committing the exit status.
         if (state === 'gone' || state === 'reused') {
           finish(p, r, 'interrupted', {
             error: 'Recorder disconnected. The original process is no longer present.',
@@ -1045,6 +1114,13 @@ function reconcile(ctx) {
           changed.push(r.id)
           continue
         }
+        if (owner === 'gone' || owner === 'reused')
+          warn(
+            p,
+            r,
+            'recorder',
+            'Recorder disconnected. Check the training process before releasing capacity.',
+          )
       }
       if (stale)
         warn(
@@ -1054,11 +1130,23 @@ function reconcile(ctx) {
           'No recent heartbeat. Verify the job on ' + r.host + ' before releasing its reservation.',
         )
     }
-    for (const j of p.jobs)
-      if (j.status === 'starting' && Date.now() - Date.parse(j.launchRequested || j.created) > 3600_000) {
+    for (const j of p.jobs) {
+      if (j.status !== 'starting') continue
+      const owner = j.recorder && processState(j.recorder)
+      if (owner === 'alive') continue
+      const expired = Date.now() - Date.parse(j.launchRequested || j.created) > 3600_000
+      if (expired || owner === 'gone' || owner === 'reused') {
+        if (j.direct) {
+          finish(p, run(p, j.run), 'interrupted', {
+            error: 'Recorder disconnected before launch was confirmed.',
+          })
+          changed.push(j.run)
+          continue
+        }
         j.status = 'paused'
         j.error = 'Launch could not be confirmed. Review before starting again.'
       }
+    }
     return { changed }
   })
 }
@@ -1120,7 +1208,17 @@ export async function handle(ctx, action, a = {}) {
       return cancel(ctx, key)
     case 'run.launch': {
       const j = await prepare(ctx, a, true)
-      return launch(ctx, j.id, !!a.wait, argv(a.command))
+      try {
+        return await launch(ctx, j.id, !!a.wait, argv(a.command))
+      } catch (error) {
+        // A failed handoff cannot be retried with the redacted command.
+        // Never release a reservation for work another recorder has claimed.
+        ctx.edit((p) => {
+          if (job(p, j.id).status === 'queued')
+            finish(p, run(p, j.run), 'failed', { error: text(error.message) })
+        })
+        throw error
+      }
     }
     case 'queue.preview':
       return capacity(ctx.read(), ctx, { ...a, ignore: undefined })
@@ -1487,7 +1585,8 @@ export function startExecution(ctx) {
       }
       if (Date.now() - last > 15000) {
         last = Date.now()
-        if (p.runs.some((r) => r.status === 'running' && (!r.job || !live.has(r.id)))) reconcile(ctx)
+        if (p.runs.some((r) => r.status === 'running') || p.jobs.some((j) => j.status === 'starting'))
+          reconcile(ctx)
         const failures = p.transfers.filter(
           (t) => t.status === 'failed' && !p.alerts?.some((e) => e.transfer === t.id),
         )

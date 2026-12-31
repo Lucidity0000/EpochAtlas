@@ -32,6 +32,16 @@ mlm run --human --project ID --cwd /home/me/research --experiment seed-check --s
 
 The wrapper waits for completion and returns a run record with the exit status. To follow live progress open that run in the desktop. The wrapper also records unsuccessful attempts. Give the script a fresh destination via `{output}` or set it to use the `MLM_OUTPUT` environment variable. A managed command can still write to other locations under your account. Review commands before launching them.
 
+For a background command, use `--detach` on `run` or `queue start`. Use the returned run ID to follow its progress from another client using the same catalog.
+
+```shell
+mlm run --human --detach --project ID --experiment longer-training -- python train.py
+mlm run status --human --project ID --run RUN_ID
+mlm run cancel --human --project ID --run RUN_ID
+```
+
+An independent local recorder owns the command's log streams, heartbeat and exit status. Closing the UI or losing the CLI after launch leaves the recorder running. Ctrl+C in an attached CLI requests an interruption. A cancellation request is handled by the recorder on its next check. Check the final status, especially if the command creates its own workers or ignores termination. Keep the computer awake and the user session active. A forced shutdown, session teardown or lost recorder can interrupt capture. Reopen the catalog to reconcile process identities before starting replacement work. Finish managed commands before updating the application.
+
 Use `mlm scan --human /path/to/training --project ID` to inspect a selected root without indexing it. After reviewing the result use `mlm scan import --human --id SCAN_ID --runs RUN_ID --project ID`. An import in a new process reads the directory again and checks the requested run IDs. Use the desktop for interactive corrections and exclusions.
 
 The optional [Python recorder](sdk/README.md) adds metrics, checkpoints, observed configuration, batch attribution, remote job metadata and offline event replay. It needs only the Python standard library. A standalone recorder finalizes its own run. Let the wrapper finalize a managed command.

@@ -88,7 +88,8 @@ else {
           server.busy?.() &&
           dialog.showMessageBoxSync(window, {
             type: 'warning',
-            message: 'Closing may interrupt running work. Keep the manager open?',
+            message:
+              'Managed commands keep running. Closing pauses new queue starts and can interrupt transfers. Keep EpochAtlas open?',
             buttons: ['Keep open', 'Exit'],
             defaultId: 0,
           }) === 0

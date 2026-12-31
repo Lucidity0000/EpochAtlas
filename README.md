@@ -69,7 +69,9 @@ For Windows PowerShell use
 .\mlm.cmd run --human --project PROJECT_ID --cwd "$PWD\sdk" --experiment linear --seed 42 -- python example.py
 ```
 
-Unchanged commands capture their launch context, console output, process state and exit. Use the [Python SDK](sdk/README.md) or scan their output for metrics and checkpoint links. Commands run with your own account permissions. Inspect them and configure output paths before launch. Use `{output}` in an argument or the `MLM_OUTPUT` environment variable to use a new folder. Keep the window or wrapper open during execution.
+Unchanged commands capture their launch context, console output, process state and exit. Use the [Python SDK](sdk/README.md) or scan their output for metrics and checkpoint links. Commands run with your own account permissions. Inspect them and configure output paths before launch. Use `{output}` in an argument or the `MLM_OUTPUT` environment variable to use a new folder.
+
+Once a local managed command starts, a separate recorder can keep collecting logs and writing its exit status after the window closes. The CLI waits by default. Add `--detach` before `--` for an immediate run record. [Follow or cancel a command](AGENTS-GUIDE.md#record-new-work) from the same catalog. Keep the app or local server running for new batch starts, folder watches, transfers and scheduled checks.
 
 ## Working guides
 
