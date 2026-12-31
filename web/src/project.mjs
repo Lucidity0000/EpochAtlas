@@ -1,11 +1,34 @@
+// React retains the prior render until the following update. Narrow the
+// displayed copy immediately on navigation, while the last complete block
+// cache stays available for the in-flight read and for rapid navigation back.
+export function previewProject(previous, { metadataOnly, onlyRun }) {
+  if (!previous || previous.metadataOnly) return previous
+  if (!metadataOnly && (!onlyRun || previous.onlyRun === onlyRun)) return previous
+  // Moving directly between two runs needs a fresh set of measurements.
+  if (previous.onlyRun) {
+    metadataOnly = true
+    onlyRun = null
+  }
+  const runs = previous.project.runs.map((r) => {
+    if (r.id === onlyRun) return r
+    const { points, logs, telemetry, ...summary } = r
+    if (logs || telemetry?.length) summary.diagnosticsDeferred = true
+    return summary
+  })
+  return { project: { ...previous.project, runs }, metadataOnly, onlyRun }
+}
+
 // Retain only blocks referenced by the active snapshot. A failed or superseded
 // refresh must leave the displayed project and its cache intact.
-export function restoreProject({ project, revision, blocks, metadataOnly = false }, previous) {
+export function restoreProject(
+  { project, revision, blocks, metadataOnly = false, onlyRun = null },
+  previous,
+) {
   if (previous?.project.id !== project.id) previous = undefined
   const cache = new Map()
   const series = new Map()
   const discovered = new Set()
-  if (metadataOnly) return { project, revision, metadataOnly, cache, series, discovered }
+  if (metadataOnly) return { project, revision, metadataOnly, onlyRun: null, cache, series, discovered }
   function restore(owner, field) {
     const digests = owner[field]
     const key = JSON.stringify([field, owner.id])
@@ -38,7 +61,7 @@ export function restoreProject({ project, revision, blocks, metadataOnly = false
     owner[field] = rows
     series.set(key, { digests, rows })
   }
-  for (const run of project.runs) restore(run, 'points')
+  for (const run of project.runs) if (!onlyRun || run.id === onlyRun) restore(run, 'points')
   for (const plot of project.plots) if (plot.frozen) restore(plot, 'frozen')
-  return { project, revision, metadataOnly, cache, series, discovered }
+  return { project, revision, metadataOnly, onlyRun, cache, series, discovered }
 }

@@ -32,6 +32,39 @@ function fixture(t) {
 
 const readWire = (snapshot) => JSON.parse([...snapshot.json()].join(''))
 
+test('Run detail fetches one history, reuses its blocks and releases other runs until comparison', (t) => {
+  const { ctx, writer } = fixture(t)
+  writer.edit((p) => {
+    for (const r of p.runs) r.logs = 'log ' + r.id
+    p.runs[1].id = '第二 "run"'
+    p.runs[1].points = [{ step: 0, values: { unique: 0 } }]
+  })
+  const [first, second] = ctx.read().runs
+  const get = (onlyRun, previous) => {
+    const wire = readWire(ctx.snapshot(previous?.cache.keys() || [], { onlyRun, deferFigures: true }))
+    return { ...restoreProject(wire, previous), blocks: Object.values(wire.blocks) }
+  }
+  const initial = get(first.id)
+  assert.equal(initial.onlyRun, first.id)
+  assert.deepEqual(initial.project.runs[0], first)
+  assert.equal(initial.blocks.flat().length, first.points.length)
+  assert.ok(initial.project.runs.slice(1).every((r) => !('points' in r) && !('logs' in r)))
+  assert.equal(initial.discovered.has('unique'), false)
+  const comparison = get(null, initial)
+  assert.equal(comparison.project.runs[0].points, initial.project.runs[0].points)
+  assert.deepEqual(comparison.project.runs[1], second)
+  const next = get(second.id, comparison)
+  assert.deepEqual(next.blocks, [])
+  assert.equal(next.project.runs[1].points, comparison.project.runs[1].points)
+  assert.equal(next.cache.size, 1)
+  assert.equal(next.series.size, 1)
+  assert.deepEqual([...next.discovered], ['unique'])
+  const missing = get('missing', next)
+  assert.equal(missing.cache.size, 0)
+  assert.ok(missing.project.runs.every((r) => !('points' in r)))
+  assert.throws(() => get({ id: second.id }), /Invalid run selection/)
+})
+
 test('Queue skips histories, Run loads just its diagnostics, frozen plots stream one at a time', (t) => {
   const { ctx, writer, db } = fixture(t)
   writer.edit((p) => {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useEffectEvent, useRef } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   LayoutDashboard,
@@ -78,7 +78,7 @@ import { SearchView } from './Search.jsx'
 import { CheckpointComparison } from './Comparison.jsx'
 import { ManagerImport } from './ManagerImport.jsx'
 import { Backups, Storage, ArchiveEstimate } from './Backups.jsx'
-import { restoreProject } from './project.mjs'
+import { previewProject, restoreProject } from './project.mjs'
 import './style.css'
 const nav = [
   ['Workspace', ['Overview', LayoutDashboard], ['Research journal', NotebookText]],
@@ -115,6 +115,16 @@ const pages = {
   Queue,
   'Disk map': Storage,
   'Drive backups': Backups,
+}
+// Keep the interval and its cleanup independent of the render that started
+// them. That render can still hold the previous view's entire history.
+function watchCatalog(poll) {
+  const interval = setInterval(poll, 4000)
+  document.addEventListener('visibilitychange', poll)
+  return () => {
+    clearInterval(interval)
+    document.removeEventListener('visibilitychange', poll)
+  }
 }
 class ViewBoundary extends React.Component {
   static getDerivedStateFromError(error) {
@@ -154,16 +164,27 @@ function App({ prefs, location }) {
   const p = snapshot?.project
   const detailRun = view === 'Run' ? param?.id || param : null
   const metadataOnly = view === 'Projects' || view === 'Queue'
+  // Evidence pickers and comparisons can reference any run in the project.
+  const crossRun =
+    modal?.type === 'note' ||
+    modal?.type === 'compareCheckpoints' ||
+    (modal?.type === 'checkpoint' && modal.run !== detailRun)
+  const onlyRun = !crossRun && typeof detailRun === 'string' && detailRun ? detailRun : null
   const selection = useRef()
-  selection.current = { detailRun, metadataOnly }
+  selection.current = { detailRun, metadataOnly, onlyRun }
   function message(text) {
     toast(text)
     clearTimeout(timeout.current)
     timeout.current = setTimeout(() => toast(''), 4500)
   }
-  const call = (action, args) => api(current, action, args)
+  // Long-lived system samplers must not retain the project from their first render.
+  const call = api.bind(null, current)
   async function loadProject(request) {
-    const listing = await call('list', { volumes: true, ifVersion: catalog.current?.version ?? null })
+    const listing = await call(
+      'list',
+      { volumes: true, ifVersion: catalog.current?.version ?? null },
+      request.signal,
+    )
     if (currentRef.current !== current || request !== refreshing.current) return
     if (listing.items) catalog.current = listing
     const { items } = catalog.current
@@ -174,17 +195,22 @@ function App({ prefs, location }) {
     if (tick || listing.items) all(tick ? items.slice() : items)
     const revision = items.find((t) => t.id === current)?.revision
     const prior = loaded.current
-    const { detailRun, metadataOnly } = selection.current
+    const { detailRun, metadataOnly, onlyRun } = selection.current
     if (
       prior &&
       prior.project.id === current &&
       prior.revision === revision &&
       prior.metadataOnly === metadataOnly &&
+      prior.onlyRun === onlyRun &&
       !prior.project.runs.some((r) => r.id === detailRun && r.diagnosticsDeferred)
     )
       return
     const knownBlocks = !metadataOnly && prior?.project.id === current ? [...prior.cache.keys()] : []
-    const response = await call('get', { knownBlocks, deferFigures: true, detailRun, metadataOnly })
+    const response = await call(
+      'get',
+      { knownBlocks, deferFigures: true, detailRun, metadataOnly, onlyRun },
+      request.signal,
+    )
     if (currentRef.current !== current || request !== refreshing.current) return
     const snapshot = restoreProject(response, prior)
     const { project: data, discovered } = snapshot
@@ -196,10 +222,14 @@ function App({ prefs, location }) {
   }
   async function refresh() {
     if (currentRef.current !== current) return
-    const request = Symbol()
+    // Stop downloading a superseded read. Writes never share this signal.
+    refreshing.current?.abort()
+    const request = new AbortController()
     refreshing.current = request
     try {
       await loadProject(request)
+    } catch (e) {
+      if (!request.signal.aborted) throw e
     } finally {
       if (refreshing.current === request) refreshing.current = null
     }
@@ -236,24 +266,20 @@ function App({ prefs, location }) {
     const prior = recent.current.get(id)
     go(v || prior?.view || 'Overview', v ? arg : prior?.run)
   }
+  const poll = useEffectEvent(() => {
+    // Don't supersede a large project load on every polling tick.
+    if (!document.hidden && !refreshing.current) refresh().catch((e) => message(e.message))
+  })
   useEffect(() => {
+    update(previewProject(loaded.current, selection.current))
     refresh().catch(async (e) => {
       const list = await call('list')
       if (currentRef.current !== current) return
       if (list.length && !list.some((t) => t.id === current)) select(list[0].id)
       else message(e.message)
     })
-    const poll = () => {
-      // Don't supersede a large project load on every polling tick.
-      if (!document.hidden && !refreshing.current) refresh().catch((e) => message(e.message))
-    }
-    const interval = setInterval(poll, 4000)
-    document.addEventListener('visibilitychange', poll)
-    return () => {
-      clearInterval(interval)
-      document.removeEventListener('visibilitychange', poll)
-    }
-  }, [current, detailRun, metadataOnly])
+    return watchCatalog(poll)
+  }, [current, detailRun, metadataOnly, onlyRun])
   useEffect(() => {
     const reject = (e) => {
       e.preventDefault()
@@ -282,7 +308,9 @@ function App({ prefs, location }) {
   if (!p || p.id !== current) return <div className="empty">{alert || 'Opening local catalog…'}</div>
   const opening =
     (snapshot.metadataOnly && !metadataOnly) ||
+    (snapshot.onlyRun && !metadataOnly && snapshot.onlyRun !== detailRun) ||
     (detailRun && p.runs.some((r) => r.id === detailRun && r.diagnosticsDeferred))
+  const loadingEvidence = crossRun && snapshot.onlyRun
   const Page = pages[view] || Overview
   const close = () => show(null)
   const form = (title, fields, save, submit, children) =>
@@ -438,9 +466,14 @@ function App({ prefs, location }) {
       )}
       {modal?.type === 'search' && <SearchView />}
       {modal?.type === 'managerImport' && <ManagerImport />}
-      {modal?.type === 'note' && <NoteForm />}
-      {!opening && modal?.type === 'checkpoint' && <CheckpointView />}
-      {modal?.type === 'compareCheckpoints' && <CheckpointComparison />}
+      {loadingEvidence && (
+        <Modal title="Opening evidence" close={close}>
+          <Empty>{alert || 'Opening measurements…'}</Empty>
+        </Modal>
+      )}
+      {!loadingEvidence && modal?.type === 'note' && <NoteForm />}
+      {!opening && !loadingEvidence && modal?.type === 'checkpoint' && <CheckpointView />}
+      {!loadingEvidence && modal?.type === 'compareCheckpoints' && <CheckpointComparison />}
       {modal?.type === 'archiveEstimate' && <ArchiveEstimate />}
       {modal?.type === 'newrun' && <RunForm />}
       {modal?.type === 'scan' && <Scan />}

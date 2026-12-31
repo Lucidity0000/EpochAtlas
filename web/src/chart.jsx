@@ -63,7 +63,7 @@ export function curveMetric(p, runs) {
   return fallback || p.metric
 }
 export function basePlot(p) {
-  const runs = p.runs.filter((r) => r.status === 'completed' || r.status === 'running')
+  const runs = p.runs.filter((r) => r.points && (r.status === 'completed' || r.status === 'running'))
   return {
     runs: runs.map((r) => r.id),
     metrics: [curveMetric(p, runs)],
@@ -118,15 +118,21 @@ function bandPoints(data, valid, scaleX, scaleY, log) {
     )
   })
 }
-export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) {
-  const ref = useRef(),
-    [w, width] = useState(620),
-    uid = useId().replace(/[^a-zA-Z0-9]/g, '')
+// The observer lives as long as the chart. Keep its closures independent of
+// the initial rows so changing runs or refreshing a live plot can release them.
+function useChartWidth(ref) {
+  const [w, width] = useState(620)
   useEffect(() => {
     const ro = new ResizeObserver(([e]) => width(Math.max(260, Math.round(e.contentRect.width))))
     ro.observe(ref.current)
     return () => ro.disconnect()
-  }, [])
+  }, [ref])
+  return w
+}
+export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) {
+  const ref = useRef(),
+    w = useChartWidth(ref),
+    uid = useId().replace(/[^a-zA-Z0-9]/g, '')
   const { kind = 'line', log, x = 'epoch' } = query
   const isBar = kind === 'bar',
     isScatter = kind === 'scatter',

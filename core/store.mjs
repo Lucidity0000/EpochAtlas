@@ -246,13 +246,17 @@ export function connect(home, summarize) {
   // Pin metadata and compressed blocks in one read transaction. The caller
   // can then stream the JSON without holding a SQLite snapshot open or
   // expanding a second copy of the whole project in the server.
-  const snapshot = (key, known, { deferFigures, detailRun, metadataOnly } = {}) =>
+  const snapshot = (key, known, { deferFigures, detailRun, metadataOnly, onlyRun } = {}) =>
     transact(() => {
+      if (onlyRun != null && (typeof onlyRun !== 'string' || !onlyRun)) throw Error('Invalid run selection')
+      if (metadataOnly || onlyRun) {
+        deferFigures = true
+        detailRun = metadataOnly ? null : onlyRun
+      }
       const { project, revision } = record(key)
       const streams = new Map()
       const missing = new Map()
       const cached = new Set(known)
-      if (metadataOnly) deferFigures = true
       function add(kind, owner, field) {
         const digests = (owner[field] = [])
         streams.set(streamKey(kind, owner.id), { digests, remaining: owner[field + 'Length'] })
@@ -269,7 +273,7 @@ export function connect(home, summarize) {
           } else hydrate(r, field, recordingBlocks(key, r, field))
           delete r[field + 'Length']
         }
-        if (metadataOnly) delete r.pointsLength
+        if (metadataOnly || (onlyRun && r.id !== onlyRun)) delete r.pointsLength
         else add('run', r, 'points')
       }
       for (const q of project.plots) {
@@ -293,14 +297,17 @@ export function connect(home, summarize) {
           },
         }
       const content = db.prepare('SELECT content FROM series WHERE project=? AND stream=? AND block=?')
-      const where = deferFigures
-        ? ` AND stream LIKE '["run",%'`
-        : ` AND (stream LIKE '["run",%' OR stream LIKE '["plot",%')`
+      const where = onlyRun
+        ? ' AND stream=?'
+        : deferFigures
+          ? ` AND stream LIKE '["run",%'`
+          : ` AND (stream LIKE '["run",%' OR stream LIKE '["plot",%')`
+      const params = onlyRun ? [key, streamKey('run', onlyRun)] : [key]
       for (const b of db
         .prepare(
           'SELECT stream,block,count,digest FROM series WHERE project=?' + where + ' ORDER BY stream,block',
         )
-        .iterate(key)) {
+        .iterate(...params)) {
         const stream = streams.get(b.stream)
         if (!stream || stream.digests.length !== b.block) throw Error('Missing catalog data block')
         stream.digests.push(b.digest)
@@ -311,7 +318,7 @@ export function connect(home, summarize) {
       for (const stream of streams.values())
         if (stream.remaining !== 0) throw Error('Missing catalog measurements')
       function* json() {
-        yield '{"project":' + JSON.stringify(project) + ',"revision":' + revision + ',"blocks":{'
+        yield JSON.stringify({ project, revision, onlyRun }).slice(0, -1) + ',"blocks":{'
         let separator = ''
         for (const [digest, content] of missing) {
           yield separator + JSON.stringify(digest) + ':'
