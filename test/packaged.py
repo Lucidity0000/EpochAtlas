@@ -26,7 +26,42 @@ def packaged_cli(root, home):
     return call
 
 
-def verify_detached(call, root, project):
+def check_windows_monitor(root, env, project):
+    # Observe the real process checks while the detached command is alive.
+    script = """
+import assert from 'node:assert/strict'
+import cp from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
+import { open } from './core/catalog.mjs'
+import { executionService } from './core/execution.mjs'
+const db = open()
+const ctx = db.context(process.argv[1])
+const live = ctx.metadata().runs.find((r) => r.status === 'running')
+assert.ok(live.recorder.heartbeat)
+let checks = 0
+const exec = cp.execFileSync
+cp.execFileSync = (file, ...args) => {
+  if (file.toLowerCase().endsWith('powershell.exe')) checks++
+  return exec(file, ...args)
+}
+syncBuiltinESMExports()
+const service = executionService(ctx)
+await service.tick()
+service.close()
+assert.equal(checks, 0)
+assert.deepEqual(await ctx.dispatch('run.reconcile'), {changed: []})
+assert.equal(checks, 1)
+db.close()
+"""
+    subprocess.run(
+        [str(root / "EpochAtlas.exe"), "--input-type=module", "-e", script, project],
+        cwd=root / "resources/app", env=dict(env, ELECTRON_RUN_AS_NODE="1"),
+        timeout=20, check=True,
+    )
+    print("No PowerShell launch during background monitoring. Manual identity check passed.")
+
+
+def verify_detached(call, root, project, monitor_env=None):
     # The child waits for a signal from this test after the starting CLI exits.
     # A bounded wait makes even a failed smoke test self-terminating.
     script = '''
@@ -47,7 +82,11 @@ train()
     )
     assert started["status"] == "running"
     assert started["pid"] != started["recorder"]["pid"]
-    (Path(started["output"]) / "release").touch()
+    try:
+        if monitor_env:
+            check_windows_monitor(root, monitor_env, project)
+    finally:
+        (Path(started["output"]) / "release").touch()
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         result = call("run", "status", "--human", "--project", project, "--run", started["id"])
@@ -129,7 +168,7 @@ def verify(root, home, *, legacy=False, sdk_loop=True):
     if not legacy:
         checkpoints = call("compare", "--checkpoints", "R006-E75,R006-E100", "--baseline", "R006-E75")
         assert checkpoints[1]["change"] == "-0.3 percentage points"
-        verify_detached(call, root, project["id"])
+        verify_detached(call, root, project["id"], env if win and sdk_loop else None)
         if sdk_loop and (win or (sys.platform == "linux" and
                                  re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", Path(sys.executable).name))):
             verify_sdk_loop(call, root)
