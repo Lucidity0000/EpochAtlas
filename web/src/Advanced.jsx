@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react'
-import { Download } from 'lucide-react'
-import { Btn, Card, CheckBox, Empty, RunLink, Select, Table, download, opts, toggle } from './ui.jsx'
+import { exportImage } from './exportImage.mjs'
+import { Download, Copy } from 'lucide-react'
+import { Btn, Card, CheckBox, Empty, RunLink, Select, Table, download, useApp, opts, toggle } from './ui.jsx'
 import { csv, finite, format } from '../../core/analytics.mjs'
 import { axes, eligible, frontier, scale } from '../../core/advanced.mjs'
 import './advanced.css'
@@ -16,7 +17,7 @@ const selected = (axes, id) => axes.find((a) => a.id === id)
 const compact = (n) => +n.toPrecision(4)
 function figure(ref, legend) {
   const node = ref.current.querySelector('svg')
-  if (!node) return
+  if (!node) throw Error('No figure to export')
   const svg = node.cloneNode(true)
   const style = getComputedStyle(node)
   for (const element of [svg, ...svg.querySelectorAll('*')]) {
@@ -49,7 +50,7 @@ function figure(ref, legend) {
   svg.setAttribute('width', width)
   svg.setAttribute('height', h)
   svg.setAttribute('viewBox', '0 0 ' + width + ' ' + h)
-  download('figure.svg', new XMLSerializer().serializeToString(svg), 'image/svg+xml')
+  return new XMLSerializer().serializeToString(svg)
 }
 function Canvas({ title, w = 840, h = 360, children }) {
   return (
@@ -350,6 +351,7 @@ function Pareto({ rows, x, y }) {
 }
 
 export function Advanced({ p, runs }) {
+  const { message } = useApp()
   const { outcomes, factors } = axes(p, runs)
   const [kind, setKind] = useState('Heatmap')
   const [params, change] = useState({})
@@ -506,14 +508,20 @@ export function Advanced({ p, runs }) {
           >
             CSV
           </Btn>
-          <Btn
-            className="small"
-            icon={Download}
-            disabled={!displayable}
-            onClick={() => figure(ref, heat ? [] : shown)}
-          >
-            SVG
-          </Btn>
+          {['SVG', 'PNG', 'PDF', 'Copy'].map((type) => (
+            <Btn
+              key={type}
+              className="small"
+              icon={type === 'Copy' ? Copy : Download}
+              disabled={!displayable}
+              onClick={async () => {
+                await exportImage(figure(ref, heat ? [] : shown), type, 'figure')
+                message(type === 'Copy' ? 'Copied plot' : 'Figure exported')
+              }}
+            >
+              {type}
+            </Btn>
+          ))}
         </div>
         {shown.length > plotted.length && (
           <p className="warn">

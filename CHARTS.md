@@ -37,7 +37,7 @@ The source table and CSV retain original units. Where available, **Include unran
 
 **Save preset** stores a live query. Select **Freeze source values and definitions** for a timestamped snapshot that remains readable after the original records change. A frozen observation opens its stored data. **Open live version** returns to current catalog values. **Pin** saves the figure for access from Overview.
 
-Image exports support SVG, PNG, PDF and clipboard copy. CSV keeps the run and checkpoint IDs, source and displayed values, units and selected coordinates. A bar chart without an explicit checkpoint selection exports the selected best value for each run and metric. The advanced gallery has separate SVG and CSV controls.
+Training charts and the advanced gallery export SVG, PNG, PDF and CSV. **Copy** places a PNG on the clipboard. Training CSV keeps run and checkpoint IDs, source and displayed values, units and selected coordinates. A bar chart without an explicit checkpoint selection exports the selected best value for each run and metric. Gallery CSV records the original values on each axis, their units and the eligibility decision for each run.
 
 ## Review an offline report
 

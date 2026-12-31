@@ -53,11 +53,19 @@ def check(page, folder):
     assert "+1.2 percentage points" in html and "dropout" in html and "Run the recorded baseline" in html
     assert "<script" not in html and "https://" not in html
     click("Advanced charts")
+    page.context.grant_permissions(["clipboard-read", "clipboard-write"])
     for kind in ["Heatmap", "Radar", "Parallel coordinates", "Pareto frontier"]:
         page.locator(".advanced select").first.select_option(kind)
         page.locator(".advanced-canvas svg").wait_for()
-        assert "R006" in exported("CSV").read_text()
-        assert "<svg" in exported("SVG").read_text()
+        records = list(csv.DictReader(exported("CSV").read_text().splitlines()))
+        assert any(r["run"] == "R006" and r["unit"] == "%" for r in records)
+        svg = exported("SVG").read_text()
+        assert "<svg" in svg and "var(--" not in svg
+        assert exported("PNG").read_bytes().startswith(b"\x89PNG")
+        assert exported("PDF").read_bytes().startswith(b"%PDF")
+        click("Copy")
+        page.get_by_text("Copied plot", exact=True).wait_for()
+        assert page.evaluate("async () => (await navigator.clipboard.read())[0].types.includes('image/png')")
 
 
 def main():

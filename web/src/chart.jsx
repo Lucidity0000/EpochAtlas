@@ -9,6 +9,7 @@ import {
   conversions,
 } from '../../core/plotData.mjs'
 import './chart.css'
+import { exportImage } from './exportImage.mjs'
 import { Advanced } from './Advanced.jsx'
 import { ArrowRight, Download, Pin, CloudUpload, Save, Copy, GitCompare } from 'lucide-react'
 import {
@@ -632,30 +633,6 @@ function combineSVG(ref, p, q) {
   attr(root, 'height', offset)
   attr(root, 'viewBox', '0 0 ' + width + ' ' + offset)
   return new XMLSerializer().serializeToString(root)
-}
-async function exportImage(svg, type) {
-  if (type === 'SVG') return download('plot.svg', svg, 'image/svg+xml')
-  const img = new Image()
-  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
-  await img.decode()
-  const canvas = document.createElement('canvas')
-  canvas.width = img.width * 2
-  canvas.height = img.height * 2
-  canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height)
-  if (type === 'PDF') {
-    const { jsPDF } = await import('jspdf')
-    const pdf = new jsPDF({
-      orientation: img.width > img.height ? 'landscape' : 'portrait',
-      unit: 'pt',
-      format: [img.width, img.height],
-    })
-    pdf.addImage(canvas.toDataURL(), 'PNG', 0, 0, img.width, img.height)
-    pdf.save('plot.pdf')
-    return
-  }
-  const blob = await new Promise((resolve) => canvas.toBlob(resolve))
-  if (type === 'Copy') return navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
-  download('plot.png', blob, 'image/png')
 }
 function AxisControls({ q, update, fields }) {
   const axis = q.x || 'epoch',
