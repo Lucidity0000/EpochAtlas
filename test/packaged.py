@@ -62,25 +62,48 @@ train()
 def verify_sdk_loop(call, root):
     project = call("create", "--human", "--name", "SDK loop check")["id"]
     script = '''
-import sys
-from mlm import Run
+import json, sys, time
+import mlm
 calls = []
 def track(event, args):
     if event == "subprocess.Popen":
         calls.append(args[0])
-with Run(compact=True) as r:
+with mlm.Run(compact=True) as r:
     sys.addaudithook(track)
+    r.heartbeat(logs="Δ" * 90000)
+    start = time.perf_counter()
     for step in range(32):
         r.log({"val_loss": 1 / (step + 1)}, step=step)
+    print("32 committed SDK writes in %.1f ms" % ((time.perf_counter() - start) * 1000), flush=True)
+    try:
+        r.log({"val_loss": 1}, checkpoint="missing")
+    except RuntimeError as error:
+        assert "Unknown checkpoint" in str(error)
+    else:
+        raise AssertionError("Missing recorder validation")
     assert calls == [], calls
+    exchange = mlm._exchange
+    def lose_reply(frame):
+        answer = json.loads(exchange(frame))
+        assert answer["result"]["id"] == r.id
+        raise ConnectionError("Lost reply after commit")
+    mlm._exchange = lose_reply
+    r.log_many([{"values": {"val_loss": 0.02}, "step": 32}])
+    assert len(calls) == 1, calls
 '''
-    result = call(
-        "run", "--human", "--project", project, "--cwd", str(root / "sdk"),
-        "--experiment", "SDK loop", "--", sys.executable, "-c", script
-    )
+    try:
+        result = call(
+            "run", "--human", "--project", project, "--cwd", str(root / "sdk"),
+            "--experiment", "SDK loop", "--", sys.executable, "-c", script
+        )
+    except subprocess.CalledProcessError as error:
+        print(error.stdout[-2000:])
+        raise
     assert result["status"] == "completed", result.get("logs")
-    assert [pt["step"] for pt in result["points"]] == list(range(32))
-    print("Managed SDK recorded 32 measurements without starting extra CLI processes")
+    assert [pt["step"] for pt in result["points"]] == list(range(33))
+    assert result["logs"].startswith("Δ" * 90000)
+    assert len([e for e in result["receipts"] if e["action"] == "run.metric"]) == 33
+    print(result["logs"][90000:].strip(), "without extra CLI processes. Lost reply retried once.")
 
 
 def verify(root, home, *, legacy=False, sdk_loop=True):
@@ -106,7 +129,8 @@ def verify(root, home, *, legacy=False, sdk_loop=True):
         checkpoints = call("compare", "--checkpoints", "R006-E75,R006-E100", "--baseline", "R006-E75")
         assert checkpoints[1]["change"] == "-0.3 percentage points"
         verify_detached(call, root, project["id"])
-        if sdk_loop and sys.platform == "linux" and re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", Path(sys.executable).name):
+        if sdk_loop and (win or (sys.platform == "linux" and
+                                 re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", Path(sys.executable).name))):
             verify_sdk_loop(call, root)
     smoke = subprocess.run(
         [str(executable), *([] if win or os.getenv("DISPLAY") else ["--ozone-platform=headless"]), "--disable-gpu",

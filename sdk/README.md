@@ -25,9 +25,11 @@ For independent local work provide `Run(project="transformer", experiment="basel
 
 Use `Run(compact=True)` for long jobs. Each online `log` and `heartbeat` call returns the run ID, status, creation time and latest complete checkpoint ID when available. The catalog retains all measurements. Existing scripts using `Run()` still receive the full run.
 
-On Linux, a managed command launched directly with `python`, `python3` or a versioned Python interpreter can send compact measurements and heartbeats through a private pipe to the existing recorder. The SDK verifies the parent process and user, then waits for the catalog commit. The pipe uses file descriptor 3 and closes when the command exits. A missing pipe or lost reply triggers a CLI retry with the same event ID to avoid duplicate measurements. Validation errors go straight back to the caller.
+On Windows and Linux, start a managed command directly with `python`, `python3` or a versioned Python interpreter to send compact measurements and heartbeats through a private pipe to the existing recorder. Windows also accepts an absolute path to `python.exe`. Use the SDK shipped with this build, including any copy beside your training script. Python launchers, virtual environment redirectors and worker processes that change the parent process can fall back to the CLI.
 
-Full responses, checkpoints, messages over 1 MiB, standalone online jobs, Windows launches and the WSL bridge continue to use the CLI. For high-frequency logging on any platform, pass up to 128 observations to `log_many` in one call. Each dictionary uses the same arguments as `log`. For example, record a window of three steps inside a managed run.
+The pipe uses inherited file descriptor 3 and closes when the command exits. The SDK checks the parent process against the Windows pipe server or Linux peer credentials, then waits for the catalog commit. A missing pipe or lost reply triggers a CLI retry with the same event ID to avoid duplicate measurements. Validation errors go straight back to the caller.
+
+Full responses, checkpoints, messages over 1 MiB, standalone online jobs and the WSL bridge continue to use the CLI. For high-frequency logging on any platform, pass up to 128 observations to `log_many` in one call. Each dictionary uses the same arguments as `log`. For example, record a window of three steps inside a managed run.
 
 ```python
 with Run(compact=True) as run:

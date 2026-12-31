@@ -19,16 +19,81 @@ _pipe_lock = threading.Lock()
 _pipe_failed = False
 
 
-def _recorder_call(project, action, payload):
-    """Use the Linux recorder's inherited pipe for synchronous compact writes."""
-    global _pipe_failed
-    if (_pipe_failed or sys.platform != "linux" or os.getenv("MLM_SDK_PARENT") != str(os.getppid())
-            or os.getenv("MLM_WSL_BRIDGE") or project != os.getenv("MLM_PROJECT")
-            or action not in ("run.heartbeat", "run.metric") or payload.get("compact") is not True):
-        return None
+def _windows_exchange(frame):
+    """Use the duplex pipe inherited from Node, with bounded overlapped I/O."""
+    import _winapi
+    import ctypes
+    import msvcrt
+    from time import monotonic
+
+    # Pin the handle before checking the server. Another thread could close
+    # and reuse fd 3 while this call is in progress.
+    process = _winapi.GetCurrentProcess()
+    pipe = _winapi.DuplicateHandle(process, msvcrt.get_osfhandle(3), process,
+                                   0, False, _winapi.DUPLICATE_SAME_ACCESS)
+    try:
+        pid = ctypes.c_ulong()
+        if (not ctypes.windll.kernel32.GetNamedPipeServerProcessId(
+                ctypes.c_void_p(pipe), ctypes.byref(pid)) or pid.value != os.getppid()):
+            raise OSError("Unexpected recorder pipe")
+
+        deadline = monotonic() + 30
+
+        def complete(operation, status):
+            if status == _winapi.ERROR_IO_PENDING:
+                remaining = max(0, int((deadline - monotonic()) * 1000))
+                try:
+                    if _winapi.WaitForSingleObject(operation.event, remaining) != _winapi.WAIT_OBJECT_0:
+                        raise TimeoutError("Recorder did not respond")
+                except BaseException:
+                    operation.cancel()
+                    operation.GetOverlappedResult(True)
+                    raise
+            count, error = operation.GetOverlappedResult(True)
+            if error or not count:
+                raise OSError("Recorder disconnected")
+            return count
+
+        if complete(*_winapi.WriteFile(pipe, frame, overlapped=True)) != len(frame):
+            raise OSError("Incomplete recorder write")
+        reply = bytearray()
+        while len(reply) < 65536:
+            read, status = _winapi.ReadFile(pipe, min(4096, 65536 - len(reply)), overlapped=True)
+            complete(read, status)
+            reply.extend(read.getbuffer())
+            if reply.endswith(b"\n"):
+                return reply
+        raise ValueError("Oversized recorder reply")
+    finally:
+        _winapi.CloseHandle(pipe)
+
+
+def _exchange(frame):
+    if sys.platform == "win32":
+        return _windows_exchange(frame)
     import socket
     import struct
-    if not hasattr(socket, "SO_PEERCRED"):
+    # A fork, wrapper or user script can close or reuse descriptor 3.
+    # Verify the peer process and user before sending any metadata.
+    with socket.fromfd(3, socket.AF_UNIX, socket.SOCK_STREAM) as pipe:
+        peer = pipe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        pid, uid, _ = struct.unpack("iII", peer)
+        if pid != os.getppid() or uid != os.geteuid():
+            raise OSError("Unexpected recorder pipe")
+        pipe.settimeout(30)
+        pipe.sendall(frame)
+        with pipe.makefile("rb") as source:
+            return source.readline(65536)
+
+
+def _recorder_call(project, action, payload):
+    """Use the managed recorder's inherited pipe for synchronous compact writes."""
+    global _pipe_failed
+    if (_pipe_failed or sys.platform not in ("linux", "win32")
+            or os.getenv("MLM_SDK_PARENT") != str(os.getppid())
+            or os.getenv("MLM_WSL_BRIDGE") or project != os.getenv("MLM_PROJECT")
+            or payload.get("run") != os.getenv("MLM_RUN")
+            or action not in ("run.heartbeat", "run.metric") or payload.get("compact") is not True):
         return None
     request = {"project": project, "action": action, "payload": payload}
     frame = json.dumps(request, allow_nan=False).encode("ascii") + b"\n"
@@ -38,23 +103,13 @@ def _recorder_call(project, action, payload):
         if _pipe_failed:
             return None
         try:
-            # A fork, wrapper or user script can close or reuse descriptor 3.
-            # Verify the peer process and user before sending any metadata.
-            with socket.fromfd(3, socket.AF_UNIX, socket.SOCK_STREAM) as pipe:
-                peer = pipe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-                pid, uid, _ = struct.unpack("iII", peer)
-                if pid != os.getppid() or uid != os.geteuid():
-                    return None
-                pipe.settimeout(30)
-                pipe.sendall(frame)
-                with pipe.makefile("rb") as source:
-                    reply = json.loads(source.readline(65536))
+            reply = json.loads(_exchange(frame))
             if reply.get("eventId") != payload["eventId"]:
                 raise ValueError("Unexpected recorder reply")
             if "error" in reply:
                 raise RuntimeError(json.dumps({"error": reply["error"]}, separators=(",", ":")))
             return reply["result"]
-        except (OSError, ValueError, KeyError, AttributeError):
+        except (OSError, ValueError, KeyError, AttributeError, ImportError):
             # Do not reuse a channel after a lost acknowledgement. The CLI
             # retries this exact payload with its original event ID.
             _pipe_failed = True
@@ -101,7 +156,8 @@ def _call(project, action, payload, human):
     if cli:
         env["ELECTRON_RUN_AS_NODE"] = "1"
     p = subprocess.run(args, input=json.dumps(payload, allow_nan=False), text=True,
-                       capture_output=True, env=env, encoding="utf-8")
+                       capture_output=True, env=env, encoding="utf-8",
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if p.returncode:
         raise RuntimeError(p.stderr.strip() or "Experiment recorder unavailable")
     return json.loads(p.stdout)

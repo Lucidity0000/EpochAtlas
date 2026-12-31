@@ -1077,10 +1077,15 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batch
       MLM_CLI: path.resolve(import.meta.dirname, '../cli.mjs'),
     }
     const wsl = process.platform === 'win32' && command[0].toLowerCase() === 'wsl.exe'
-    // Linux provides peer credentials for inherited socket pairs. Other
-    // runtimes and non-Python commands keep the original three descriptors.
+    // The Windows child needs an overlapped handle so it can time out a
+    // blocked write as well as a missing reply. No listener or shared token.
+    const interpreter = path.basename(command[0])
     const sdkPipe =
-      process.platform === 'linux' && /^python(?:\d+(?:\.\d+)?)?$/.test(path.basename(command[0]))
+      process.platform === 'win32' && /^python(?:\d+(?:\.\d+)?)?(?:\.exe)?$/i.test(interpreter)
+        ? 'overlapped'
+        : process.platform === 'linux' && /^python(?:\d+(?:\.\d+)?)?$/.test(interpreter)
+          ? 'pipe'
+          : null
     if (sdkPipe) env.MLM_SDK_PARENT = String(process.pid)
     else delete env.MLM_SDK_PARENT
     if (wsl) {
@@ -1115,7 +1120,7 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batch
         env,
         shell: false,
         windowsHide: true,
-        stdio: sdkPipe ? ['ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
+        stdio: sdkPipe ? ['ignore', 'pipe', 'pipe', sdkPipe] : ['ignore', 'pipe', 'pipe'],
       })
       if (sdkPipe && child.stdio?.[3]) attachRecorderPipe(child, ctx, j.run)
       cleanup.move()
