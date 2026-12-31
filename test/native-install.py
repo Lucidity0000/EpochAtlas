@@ -9,7 +9,49 @@ import sys
 import tempfile
 import time
 
-from packaged import verify
+from packaged import packaged_cli, verify
+
+
+# Pin the public RC1 packages independently of the current build artifacts.
+PREVIOUS = "https://github.com/Lucidity0000/EpochAtlas/releases/download/v1.0.0-rc.1/"
+SHA256 = {
+    "EpochAtlas-Windows-x64-Setup.exe": "55754a1259c2364ba9ea83c91a4c9eecbfd48eb35c5147aa554db5fc14f2ce24",
+    "EpochAtlas-Ubuntu-amd64.deb": "6ab3bb6733693c423d22b6a96994e6c4cfcf5f24edf2ee41d933b14b3342efe8",
+}
+
+
+def previous_installer(folder, name):
+    folder.mkdir()
+    path = folder / name
+    invoke("curl.exe" if sys.platform == "win32" else "curl",
+           "--proto", "=https", "--proto-redir", "=https", "--fail", "--location",
+           "--silent", "--show-error", "--retry", "3", "-o", path, PREVIOUS + name)
+    if sha256(path.read_bytes()).hexdigest() != SHA256[name]:
+        raise RuntimeError("RC1 installer checksum mismatch")
+    return path.resolve()
+
+
+def verify_upgrade(root, home, install_new):
+    def version():
+        return json.loads((root / "resources/app/package.json").read_text(encoding="utf-8"))["version"]
+
+    assert version() == "1.0.0-rc.1"
+    project = verify(root, home, legacy=True)
+    call = packaged_cli(root, home)
+    figure = call("call", "plot.save", "--project", project, "--human",
+                  "--name", "Before upgrade", "--metrics", "val_loss", "--freeze", "--pinned")
+    assert len(figure["frozen"]) == 20
+    before = call("get", "--human", "--project", project)
+    check_catalog(home)
+    install_new()
+    expected = Path(__file__).resolve().parents[1] / "package.json"
+    assert version() == json.loads(expected.read_text(encoding="utf-8"))["version"]
+    after = call("get", "--human", "--project", project)
+    assert after["runs"] == before["runs"]
+    assert after["plots"] == before["plots"]
+    assert call("call", "catalog.check", "--human")["result"] == "ok"
+    check_catalog(home)
+    print("RC1 upgrade preserved CPU run, 20 observations, frozen chart and all checkpoints.")
 
 
 def checked_installer(folder, filename):
@@ -69,30 +111,47 @@ def main():
         raise SystemExit("Unsupported runner")
     if root.exists():
         raise RuntimeError("Refusing to replace an existing installation")
-    if win:
-        invoke(installer, "/S")
-    else:
-        invoke("sudo", "apt-get", "install", "--no-install-recommends", "-y", installer)
+    def install(path):
+        if win:
+            invoke(path, "/S")
+        else:
+            invoke("sudo", "apt-get", "install", "--no-install-recommends", "-y", path)
+
+    def remove():
+        if win:
+            invoke(uninstall, "/S")
+        else:
+            invoke("sudo", "apt-get", "remove", "-y", "epochatlas")
+        # NSIS launches an uninstaller copy from the temporary directory.
+        deadline = time.monotonic() + 90
+        while executable.exists() and time.monotonic() < deadline:
+            time.sleep(0.5)
+        if executable.exists():
+            raise RuntimeError("Uninstall left the application executable behind")
+
+    previous = previous_installer(package / "previous", installer.name)
     with tempfile.TemporaryDirectory(prefix="EpochAtlas test ") as tmp:
         home = Path(tmp).resolve()
+        upgraded = home / "upgrade Δ"
+        install(previous)
+        try:
+            verify_upgrade(root, upgraded, lambda: install(installer))
+        finally:
+            remove()
+        check_catalog(upgraded)
+
+        fresh = home / "fresh Δ"
+        install(installer)
         try:
             assert executable.is_file()
             assert (root / ("mlm.cmd" if win else "mlm")).is_file()
-            verify(root, home)
-            check_catalog(home)
+            verify(root, fresh)
+            check_catalog(fresh)
         finally:
-            if win:
-                invoke(uninstall, "/S")
-            else:
-                invoke("sudo", "apt-get", "remove", "-y", "epochatlas")
-            # NSIS launches an uninstaller copy from the temporary directory.
-            deadline = time.monotonic() + 90
-            while executable.exists() and time.monotonic() < deadline:
-                time.sleep(0.5)
-            if executable.exists():
-                raise RuntimeError("Uninstall left the application executable behind")
-        check_catalog(home)
-        print("Native installer passed. Catalog and all checkpoint files survived uninstall.")
+            remove()
+        check_catalog(fresh)
+        check_catalog(upgraded)
+        print("Native installer passed. Both catalogs and checkpoint files survived uninstall.")
 
 
 if __name__ == "__main__":

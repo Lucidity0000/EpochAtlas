@@ -5,9 +5,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 
 
-def verify(root, home):
+def packaged_cli(root, home):
     win = sys.platform == "win32"
     executable = root / ("EpochAtlas.exe" if win else "EpochAtlas")
     env = dict(os.environ, MLM_HOME=str(home / "catalog"), PYTHONDONTWRITEBYTECODE="1")
@@ -20,6 +21,48 @@ def verify(root, home):
             env=dict(env, ELECTRON_RUN_AS_NODE="1"), timeout=90, check=True, stdout=subprocess.PIPE
         )
         return json.loads(run.stdout)
+
+    return call
+
+
+def verify_detached(call, root, project):
+    # The child waits for a signal from this test after the starting CLI exits.
+    # A bounded wait makes even a failed smoke test self-terminating.
+    script = '''
+import os, time
+from pathlib import Path
+from example import train
+ready = Path(os.environ["MLM_OUTPUT"]) / "release"
+deadline = time.monotonic() + 45
+while not ready.exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit("CLI did not detach")
+    time.sleep(0.1)
+train()
+'''
+    started = call(
+        "run", "--human", "--detach", "--project", project, "--cwd", str(root / "sdk"),
+        "--experiment", "detached", "--seed", "43", "--", sys.executable, "-c", script
+    )
+    assert started["status"] == "running"
+    assert started["pid"] != started["recorder"]["pid"]
+    (Path(started["output"]) / "release").touch()
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        result = call("run", "status", "--human", "--project", project, "--run", started["id"])
+        if result["status"] != "running":
+            break
+        time.sleep(0.35)
+    assert result["status"] == "completed", result.get("error")
+    assert len(result["checkpoints"]) == 4 and len(result["points"]) == 20
+    print("Detached recorder completed CPU training after CLI exit")
+
+
+def verify(root, home, *, legacy=False):
+    win = sys.platform == "win32"
+    executable = root / ("EpochAtlas.exe" if win else "EpochAtlas")
+    env = dict(os.environ, MLM_HOME=str(home / "catalog"), PYTHONDONTWRITEBYTECODE="1")
+    call = packaged_cli(root, home)
 
     assert call("compare", "R005", "R006")[1]["change"] == "+1.2 percentage points"
     project = call("create", "--human", "--name", "CPU check")
@@ -34,6 +77,10 @@ def verify(root, home):
     print("Bundled CLI and SDK passed, last loss", result["points"][-1]["values"]["val_loss"])
     scan = call("scan", "--human", "--project", project["id"], str(result["output"]))
     assert scan["state"] == "ready"
+    if not legacy:
+        checkpoints = call("compare", "--checkpoints", "R006-E75,R006-E100", "--baseline", "R006-E75")
+        assert checkpoints[1]["change"] == "-0.3 percentage points"
+        verify_detached(call, root, project["id"])
     smoke = subprocess.run(
         [str(executable), *([] if win or os.getenv("DISPLAY") else ["--ozone-platform=headless"]), "--disable-gpu",
          "--user-data-dir=" + str(home / "profile"), "--smoke-test"],
@@ -41,6 +88,7 @@ def verify(root, home):
     )
     assert smoke.returncode == 0
     print("Packaged desktop opened successfully")
+    return project["id"]
 
 
 if __name__ == "__main__":

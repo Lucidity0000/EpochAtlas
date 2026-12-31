@@ -69,6 +69,7 @@ for (const platform of platforms) {
     'CHARTS.md',
     'RESEARCH.md',
     'SPEC.md',
+    'docs/EpochAtlas-overview.png',
   ]) {
     if (existsSync(file))
       cpSync(file, join(dir, file), { recursive: true, filter: (f) => !f.includes('__pycache__') })
@@ -83,6 +84,7 @@ for (const platform of platforms) {
     'CHARTS.md',
     'RESEARCH.md',
     'SPEC.md',
+    'docs/EpochAtlas-overview.png',
   ])
     if (existsSync(name)) cpSync(name, join(root, name))
   cpSync('dist/NOTICES.txt', join(root, 'NOTICES.txt'))
@@ -111,7 +113,6 @@ for (const platform of platforms) {
     const archive = join(stage, 'windows.zip')
     execFileSync('zip', ['-q', '-r', '-1', archive, 'EpochAtlas'], { cwd: stage })
     renameSync(archive, output)
-  } else
-    execFileSync('tar', ['-czf', output, 'EpochAtlas'], { cwd: stage, env: { ...process.env, GZIP: '-1' } })
+  } else execFileSync('tar', ['-I', 'gzip -1', '-cf', output, 'EpochAtlas'], { cwd: stage })
   console.log(sha(output), output)
 }

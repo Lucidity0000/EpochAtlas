@@ -1,6 +1,6 @@
 # EpochAtlas
 
-An offline desktop catalog for existing training folders, new attempts, experiment comparisons and reviewed backups. **Version 1.0.0-rc.1** is an unsigned release candidate for x64. Use a separate backup of valuable training data. See [verification and limitations](STATUS.md) before using the storage tools.
+An offline desktop catalog for existing training folders, new attempts, experiment comparisons and reviewed backups. **Version 1.0.0-rc.2** is an unsigned release candidate for x64. Keep a separate backup of valuable training data. See [verification and limitations](STATUS.md) before using the storage tools.
 
 The desktop, CLI and Python SDK now use the EpochAtlas name. Existing `mlm` scripts, `MLM_*` variables, the `mlm-wsl` bridge and local catalogs remain compatible. The original project specification retains its working title.
 
@@ -9,6 +9,16 @@ Moving from the Python ML Experiment Manager 0.1 build? [Preview and import an e
 [Download the Windows and Linux builds](https://github.com/Lucidity0000/EpochAtlas/releases) · [Native installer checks](https://github.com/Lucidity0000/EpochAtlas/actions/workflows/native-install.yml)
 
 ![EpochAtlas showing the Transformer Lab example project](docs/EpochAtlas-overview.png)
+
+## What changed in RC2
+
+- Find runs, checkpoints, files, notes, plots and metrics across projects with **Ctrl+K**. Return to your last view when switching projects.
+- Follow a result from the overview to its exact checkpoint. Open **GPU time** for per-run costs and **Projects** for local storage by volume.
+- Compare selected checkpoints, switch archive modes and review estimated bytes without losing a chart selection. Annotate a specific measurement even when several share the same epoch.
+- Save, pin, freeze and export all four advanced charts. Keep original scores, units and eligibility decisions in a frozen figure.
+- Approved local commands keep recording when their launching client exits. Use `mlm run --human --detach` to return immediately. An explicit cancellation still stops the command.
+
+**Upgrading from EpochAtlas RC1** uses the existing catalog. Finish or cancel active work, save a catalog snapshot in Settings, close all clients and install the new release. Keep your earlier backup if you plan to go back to RC1, which cannot interpret all RC2 figures. The Python ML Experiment Manager uses a different format and has a separate [reviewed import](STORAGE.md#bring-over-an-ml-experiment-manager-01-project).
 
 ## Start the desktop
 

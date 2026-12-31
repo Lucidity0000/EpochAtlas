@@ -6,7 +6,13 @@ import { NtExecutable, NtExecutableResource } from 'pe-library'
 import { Resource, Data } from 'resedit'
 
 const version = JSON.parse(fs.readFileSync('package.json')).version
-const numeric = version.split('-')[0].split('.').map(Number).concat(0)
+// Windows file properties compare four numeric fields. Order candidates
+// before the stable build of the same major, minor and patch release.
+const numeric = version
+  .split('-')[0]
+  .split('.')
+  .map(Number)
+  .concat(Number(version.match(/-rc\.(\d+)$/)?.[1] ?? 65535))
 const nsis = '3.0.4.1'
 const checksum = 'VKMiizYdmNdJOWpRGz4trl4lD++BvYP2irAXpMilheUP0pc93iKlWAoP843Vlraj8YG19CVn0j+dCo/hURz9+Q=='
 const icon = path.resolve('packaging/icon.ico')
