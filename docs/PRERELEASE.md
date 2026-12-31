@@ -7,6 +7,7 @@ EpochAtlas is a local desktop app for organizing training runs, comparing experi
 - Save live or frozen heatmaps, radar charts, parallel coordinates and Pareto frontiers. Export CSV, SVG, PNG or PDF, or copy the chart.
 - Keep approved local runs recording after the launching client closes. Use `--detach` to return immediately from the CLI.
 - Import an earlier Python ML Experiment Manager project into a separate catalog after reviewing the source and warnings.
+- Keep private revisions and sensitive settings out of agent searches and handoffs. Write-only clients receive limited acknowledgments.
 
 ## Download
 

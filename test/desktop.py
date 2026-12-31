@@ -2,6 +2,7 @@
 from pathlib import Path
 from subprocess import Popen, PIPE
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 import csv
 import json
 import os
@@ -186,10 +187,23 @@ def main():
             browser=runner.chromium.launch(executable_path=os.environ.get("CHROMIUM","/usr/bin/chromium"))
             page=browser.new_context(viewport={"width":1260,"height":850}).new_page()
             errors=[]
+            # A10. Only the desktop's own loopback server is reachable.
+            origin = urlsplit(url)
+            def local_only(route):
+                target = urlsplit(route.request.url)
+                if (target.scheme, target.netloc) == (origin.scheme, origin.netloc):
+                    route.continue_()
+                else:
+                    errors.append("External request during offline workflow")
+                    route.abort()
+            page.context.route("**/*", local_only)
             page.on("pageerror",lambda err:errors.append(str(err)))
             page.on("console",lambda msg:print(msg.text[:240]) if msg.type in ["warning","error"] else None)
             # Add a private sample and dummy credential to a local run. Neither may enter the report.
             from subprocess import run
+            permissions = {"read": False, "annotate": False, "transfer": False, "launch": False}
+            run(["node", "cli.mjs", "call", "project.update", json.dumps({"settings":{"permissions":permissions}}),
+                 "--human"], cwd=ROOT, env={**os.environ,"MLM_HOME":tmp},check=True,stdout=PIPE)
             run(["node","cli.mjs","call","correct",'{"run":"R006","config":{"prompt":"private-sample-003","token":"demo-secret-value"}}',"--human"],cwd=ROOT,env={**os.environ,"MLM_HOME":tmp},check=True,stdout=PIPE)
             page.goto(url)
             try:
