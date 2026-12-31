@@ -11,7 +11,7 @@ def train():
     train_rows = [(x, 2 * x + 1 + noise) for i, (x, noise) in enumerate(samples) if i % 5]
     valid = [(x, 2 * x + 1 + noise) for i, (x, noise) in enumerate(samples) if not i % 5]
     a, b, rate = 0.0, 0.0, 0.15
-    with Run() as run:
+    with Run(compact=True) as run:
         run.heartbeat(observed={"learning_rate": rate, "epochs": 20})
         for epoch in range(1, 21):
             errors = [(x, a * x + b - y) for x, y in train_rows]

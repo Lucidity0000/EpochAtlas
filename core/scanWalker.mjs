@@ -122,16 +122,18 @@ function same(a, b) {
     a.ctimeNs === b.ctimeNs
   )
 }
+function matchesRecord(f, st) {
+  return (
+    st.isFile() &&
+    physical(st) === f.identity &&
+    Number(st.size) === f.size &&
+    ms(st) === f.mtime &&
+    (f.changedNs == null || String(st.ctimeNs) === f.changedNs)
+  )
+}
 export async function unchanged(f) {
   try {
-    const st = await fs.lstat(f.path, { bigint: true })
-    return (
-      st.isFile() &&
-      physical(st) === f.identity &&
-      Number(st.size) === f.size &&
-      ms(st) === f.mtime &&
-      (f.changedNs == null || String(st.ctimeNs) === f.changedNs)
-    )
+    return matchesRecord(f, await fs.lstat(f.path, { bigint: true }))
   } catch {
     return false
   }
@@ -178,9 +180,12 @@ async function readRecord(job, entry, existing, buf) {
       ['config', 'log'].includes(role) ||
       job.opts.rules.some((r) => r.name === name)
     const limit = 8 * 1024 * 1024
-    const sample = inspect && (header || size <= limit) ? Buffer.alloc(Math.min(size, limit)) : null
     const stream =
-      inspect && !sample ? streamReader(filename, job.opts, (msg) => warning(job, name + ': ' + msg)) : null
+      inspect && !header
+        ? streamReader(filename, job.opts, (msg) => warning(job, name + ': ' + msg), size)
+        : null
+    const sample =
+      inspect && !stream && (header || size <= limit) ? Buffer.alloc(Math.min(size, limit)) : null
     if (inspect && !sample && !stream)
       warning(job, name + ' exceeds this format’s bounded sidecar limit. Metadata only.')
     const priorCount = job.observations
@@ -261,12 +266,6 @@ async function readRecord(job, entry, existing, buf) {
   }
 }
 export async function walk(job, project, home) {
-  const existing = new Map()
-  for (const run of project.runs)
-    for (const file of allFiles(run)) {
-      if (!file.demo && (!file.machine || file.machine === machine))
-        existing.set(file.identity ?? file.path, file)
-    }
   const queue = []
   const directories = new Set()
   const app = home ? path.resolve(home) : null
@@ -317,6 +316,31 @@ export async function walk(job, project, home) {
   job.phase = 'Finding files'
   await visit(job.root, 0)
   job.totalFiles = queue.length
+  // Reconciliation has already checked missing files. Avoid parsing the
+  // entire history each minute when every encountered file is unchanged.
+  if (job.background) {
+    const watched = new Map()
+    for (const run of project.runs)
+      if (run.scanRoot === job.root)
+        for (const file of allFiles(run))
+          if (!file.demo && (!file.machine || file.machine === machine)) watched.set(file.path, file)
+    if (
+      queue.every(({ filename, stat }) => {
+        const old = watched.get(filename)
+        return old?.identity && old.sha256 && old.changedNs != null && matchesRecord(old, stat)
+      })
+    )
+      return false
+  }
+  const existing = new Map()
+  for (const run of project.runs)
+    for (const file of allFiles(run)) {
+      if (file.demo) continue
+      if (!file.machine || file.machine === machine) existing.set(file.identity ?? file.path, file)
+      if (!file.sha256) continue
+      if (!job.oldByHash.has(file.sha256)) job.oldByHash.set(file.sha256, [])
+      job.oldByHash.get(file.sha256).push(file)
+    }
   // A second observation after a quiet interval catches incomplete writes that
   // were already active when enumeration reached the folder.
   await sleep(120)
@@ -324,13 +348,17 @@ export async function walk(job, project, home) {
   // the name carrying the format information for classification.
   queue.sort((a, b) => Number(roleFor(b.filename) === 'weights') - Number(roleFor(a.filename) === 'weights'))
   const buf = Buffer.alloc(256 * 1024)
-  for (const entry of queue) {
+  for (let i = 0; i < queue.length; i++) {
+    const entry = queue[i]
+    queue[i] = null
     await gate(job)
     job.phase = 'Checking files'
     job.current = slash(path.relative(job.root, entry.filename))
+    const observations = job.observations
     try {
       await readRecord(job, entry, existing, buf)
     } catch (e) {
+      job.observations = observations
       if (job.state === 'canceled') throw e
       warning(job, job.current + ' deferred · ' + (e.code ?? e.message))
     }
@@ -358,4 +386,5 @@ export async function walk(job, project, home) {
   }
   job.current = ''
   await gate(job)
+  return true
 }

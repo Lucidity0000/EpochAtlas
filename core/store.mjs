@@ -84,6 +84,18 @@ function databaseLocation(home) {
   return { filename: primary }
 }
 
+function unpack(block) {
+  const raw = inflateRawSync(block.content)
+  if (hash(raw) !== block.digest) throw Error('Catalog data failed its integrity check')
+  return raw
+}
+
+function decode(block) {
+  const rows = JSON.parse(unpack(block).toString('utf8'))
+  if (!Array.isArray(rows) || rows.length !== block.count) throw Error('Catalog block is incomplete')
+  return rows
+}
+
 function hydrate(object, field, blocks) {
   let rows
   const isPending = () => rows === undefined
@@ -96,18 +108,16 @@ function hydrate(object, field, blocks) {
         const loaded = []
         for (const [index, b] of blocks.entries()) {
           if (b.block !== index) throw Error('Missing catalog data block')
-          const raw = inflateRawSync(b.content)
-          if (hash(raw) !== b.digest) throw Error('Catalog data failed its integrity check')
-          const values = JSON.parse(raw.toString('utf8'))
-          if (values.length !== b.count) throw Error('Catalog block is incomplete')
-          for (const row of values) loaded.push(row)
+          for (const row of decode(b)) loaded.push(row)
         }
         rows = loaded
+        blocks = null
       }
       return rows
     },
     set(value) {
       rows = value
+      blocks = null
     },
   })
 }
@@ -173,11 +183,14 @@ export function connect(home, summarize) {
       copy.close()
     }
   }
+  function record(key) {
+    const row = db.prepare('SELECT data,revision FROM projects WHERE id=?').get(key)
+    if (!row) throw Error('Project not found')
+    return { project: JSON.parse(row.data), revision: row.revision }
+  }
   function read(key, metadataOnly = false) {
     return transact(() => {
-      const record = db.prepare('SELECT data FROM projects WHERE id=?').get(key)
-      if (!record) throw Error('Project not found')
-      const p = JSON.parse(record.data)
+      const { project: p } = record(key)
       const all = new Map()
       if (!metadataOnly) {
         for (const row of db
@@ -203,6 +216,125 @@ export function connect(home, summarize) {
       return p
     })
   }
+  // Pin metadata and compressed blocks in one read transaction. The caller
+  // can then stream the JSON without holding a SQLite snapshot open or
+  // expanding a second copy of the whole project in the server.
+  const snapshot = (key, known) =>
+    transact(() => {
+      const { project, revision } = record(key)
+      const streams = new Map()
+      const missing = new Map()
+      const cached = new Set(known)
+      function add(kind, owner, field) {
+        const digests = (owner[field] = [])
+        streams.set(streamKey(kind, owner.id), { digests, remaining: owner[field + 'Length'] })
+      }
+      for (const r of project.runs) {
+        delete r.receipts // Replay receipts are internal to the recorder.
+        add('run', r, 'points')
+      }
+      for (const q of project.plots) {
+        if (q.frozenSnapshot || q.frozenLength) add('plot', q, 'frozen')
+        delete q.frozenSnapshot
+        if (!q.frozen) delete q.frozenLength
+      }
+      const content = db.prepare('SELECT content FROM series WHERE project=? AND stream=? AND block=?')
+      for (const b of db
+        .prepare('SELECT stream,block,count,digest FROM series WHERE project=? ORDER BY stream,block')
+        .iterate(key)) {
+        const stream = streams.get(b.stream)
+        if (!stream || stream.digests.length !== b.block) throw Error('Missing catalog data block')
+        stream.digests.push(b.digest)
+        stream.remaining -= b.count
+        if (!cached.has(b.digest) && !missing.has(b.digest))
+          missing.set(b.digest, content.get(key, b.stream, b.block).content)
+      }
+      for (const stream of streams.values())
+        if (stream.remaining !== 0) throw Error('Missing catalog measurements')
+      function* json() {
+        yield '{"project":' + JSON.stringify(project) + ',"revision":' + revision + ',"blocks":{'
+        let separator = ''
+        for (const [digest, content] of missing) {
+          yield separator + JSON.stringify(digest) + ':'
+          yield unpack({ digest, content })
+          separator = ','
+        }
+        yield '}}'
+      }
+      return { project, json }
+    })
+  function saveProject(p, data, insert = false) {
+    const info = JSON.stringify(summarize(p))
+    if (insert)
+      db.prepare('INSERT INTO projects(id,data,summary,revision) VALUES(?,?,?,1)').run(p.id, data, info)
+    else if (
+      db.prepare('UPDATE projects SET data=?,summary=?,revision=revision+1 WHERE id=?').run(data, info, p.id)
+        .changes !== 1
+    )
+      throw Error('Missing project')
+  }
+  function putBlock(put, key, stream, block, part, previousDigest) {
+    const raw = Buffer.from(JSON.stringify(part)),
+      digest = hash(raw)
+    if (previousDigest !== digest)
+      put.run(key, stream, block, part.length, digest, deflateRawSync(raw, { level: 3 }))
+  }
+  const insertBlock = () =>
+    db.prepare('INSERT OR REPLACE INTO series(project,stream,block,count,digest,content) VALUES(?,?,?,?,?,?)')
+
+  // Compact SDK acknowledgements need only the open block and enough history
+  // for the four-point alert context. Keep receipts, formulas and new rows
+  // inside the same write lock, even with several training clients.
+  const appendMetrics = (key, runId, fn, replay) =>
+    transact(() => {
+      const { project: p } = record(key)
+      const prior = replay?.(p)
+      if (prior) return prior
+      const run = p.runs.find((r) => r.id === runId)
+      if (!run) throw Error('Unknown run ' + runId)
+      const stream = streamKey('run', runId)
+      const first = Math.max(0, Math.floor((run.pointsLength - 4) / blockSize))
+      // All earlier blocks must be present and full. Check their headers
+      // without pulling their compressed contents into JavaScript.
+      if (first > 0) {
+        const prefix = db
+          .prepare(
+            'SELECT count(*) AS n FROM series WHERE project=? AND stream=? AND block>=0 AND block<? AND count=?',
+          )
+          .get(key, stream, first, blockSize)
+        if (prefix.n !== first) throw Error('Missing catalog measurements for ' + runId)
+      }
+      const rows = []
+      let index = first
+      for (const block of db
+        .prepare('SELECT * FROM series WHERE project=? AND stream=? AND block>=? ORDER BY block')
+        .iterate(key, stream, first)) {
+        if (
+          block.block !== index++ ||
+          block.count !== Math.min(blockSize, run.pointsLength - block.block * blockSize)
+        )
+          throw Error('Missing catalog data block')
+        for (const pt of decode(block)) rows.push(pt)
+      }
+      const offset = rows.length
+      if (first * blockSize + offset !== run.pointsLength)
+        throw Error('Missing catalog measurements for ' + runId)
+      run.points = rows
+      const result = fn(p)
+      if (result?.then) throw Error('Async transaction')
+      if (rows.length > offset) {
+        if (p.metrics.some((m) => m.formula)) derive(run, plan(p.metrics), rows.slice(offset))
+        const put = insertBlock()
+        for (let i = Math.floor(offset / blockSize) * blockSize; i < rows.length; i += blockSize)
+          putBlock(put, key, stream, first + i / blockSize, rows.slice(i, i + blockSize))
+        run.pointsLength += rows.length - offset
+      }
+      delete run.points
+      p.updated = new Date().toISOString()
+      saveProject(p, JSON.stringify(p))
+      return result
+    }, true)
+
   function write(p, insert = false) {
     const cached = new Map()
     const previous = db.prepare('SELECT stream,block,count,digest FROM series WHERE project=?')
@@ -210,9 +342,7 @@ export function connect(home, summarize) {
       if (!cached.has(b.stream)) cached.set(b.stream, [])
       cached.get(b.stream).push(b)
     }
-    const put = db.prepare(
-      'INSERT OR REPLACE INTO series(project,stream,block,count,digest,content) VALUES(?,?,?,?,?,?)',
-    )
+    const put = insertBlock()
     const prune = db.prepare('DELETE FROM series WHERE project=? AND stream=? AND block>=?')
     const todo = [],
       seen = new Set()
@@ -241,24 +371,13 @@ export function connect(home, summarize) {
       runs: p.runs.map((r) => thin('run', 'points', r)),
       plots: p.plots.map((q) => thin('plot', 'frozen', q)),
     })
-    const info = JSON.stringify(summarize(p))
-    if (insert)
-      db.prepare('INSERT INTO projects(id,data,summary,revision) VALUES(?,?,?,1)').run(p.id, data, info)
-    else if (
-      db.prepare('UPDATE projects SET data=?,summary=?,revision=revision+1 WHERE id=?').run(data, info, p.id)
-        .changes !== 1
-    )
-      throw Error('Missing project')
+    saveProject(p, data, insert)
     for (const [stream] of cached) prune.run(p.id, stream, 0)
     for (const { stream, rows, before } of todo) {
       const old = new Map(before.map((b) => [b.block, b.digest]))
       for (let start = 0; start < rows.length; start += blockSize) {
-        const block = start / blockSize,
-          part = rows.slice(start, start + blockSize),
-          raw = Buffer.from(JSON.stringify(part)),
-          digest = hash(raw)
-        if (old.get(block) !== digest)
-          put.run(p.id, stream, block, part.length, digest, deflateRawSync(raw, { level: 3 }))
+        const block = start / blockSize
+        putBlock(put, p.id, stream, block, rows.slice(start, start + blockSize), old.get(block))
       }
       if (before.length > Math.ceil(rows.length / blockSize))
         prune.run(p.id, stream, Math.ceil(rows.length / blockSize))
@@ -325,18 +444,27 @@ export function connect(home, summarize) {
     if (result !== 'ok') throw Error('Catalog integrity check failed: ' + result)
     let series = 0,
       rows = 0
-    for (const info of list()) {
-      const p = read(info.id)
-      for (const r of p.runs) {
-        rows += r.points.length
-        series++
-      }
-      for (const q of p.plots)
-        if (q.frozen) {
-          rows += q.frozen.length
-          series++
+    // Verify one block at a time, including streams no longer visible in a
+    // chart. Large catalogs should not require a second copy of every row.
+    for (const info of list())
+      transact(() => {
+        const { project: p } = record(info.id)
+        const remaining = new Map()
+        for (const r of p.runs) remaining.set(streamKey('run', r.id), r.pointsLength)
+        for (const q of p.plots)
+          if (q.frozenSnapshot || q.frozenLength) remaining.set(streamKey('plot', q.id), q.frozenLength)
+        series += remaining.size
+        for (const block of db
+          .prepare('SELECT * FROM series WHERE project=? ORDER BY stream DESC,block DESC')
+          .iterate(info.id)) {
+          const length = remaining.get(block.stream)
+          if (length !== block.block * blockSize + block.count || block.count < 1 || block.count > blockSize)
+            throw Error('Missing catalog data block')
+          rows += decode(block).length
+          remaining.set(block.stream, length - block.count)
         }
-    }
+        for (const count of remaining.values()) if (count !== 0) throw Error('Missing catalog measurements')
+      })
     return {
       schema,
       result,
@@ -350,6 +478,13 @@ export function connect(home, summarize) {
     location,
     list,
     workloads,
+    snapshot,
+    appendMetrics,
+    summary: (key) => {
+      const row = db.prepare('SELECT summary FROM projects WHERE id=?').get(key)
+      if (!row) throw Error('Project not found')
+      return JSON.parse(row.summary)
+    },
     read,
     edit,
     backup,

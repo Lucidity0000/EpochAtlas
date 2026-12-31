@@ -2,7 +2,7 @@ import { tensorBoardExport } from '../../core/interchange.mjs'
 import { metricFrontier } from '../../core/advanced.mjs'
 import { Artifact } from './Artifact.jsx'
 import { Differences } from './Comparison.jsx'
-import React, { useState, useRef, useEffect } from 'react'
+import React, { useState, useRef, useEffect, useMemo } from 'react'
 import {
   Star,
   Plus,
@@ -42,7 +42,7 @@ import {
   opts,
   toggle,
 } from './ui.jsx'
-import { Chart } from './chart.jsx'
+import { Chart, curveMetric } from './chart.jsx'
 import {
   best,
   bytes,
@@ -88,44 +88,61 @@ export function Runs() {
     [selected, select] = useState([]),
     [expanded, expand] = useState([]),
     [panel, tune] = useState(!!param?.status),
-    [page, turn] = useState(0)
+    [requestedPage, turn] = useState(0)
   const update = (d) => {
       turn(0)
       set({ ...view, ...d })
     },
     m = metric(p, view.metric)
-  const value = (r, k) => (k === 'metric' ? score(r, m) : k === 'name' ? r.name || r.experiment : r[k])
   const columns = ['metric', ...filters, 'duration', 'gpuHours', 'vram', 'created', 'seed', 'tags']
-  const runs = p.runs
-    .filter(
-      (r) =>
-        (!view.star || r.starred) &&
-        (!view.warnings || ['failed', 'interrupted'].includes(r.status)) &&
-        filters.every((k) => !view[k] || r[k] === view[k]) &&
-        (!view.threshold ||
-          (finite(score(r, m)) &&
-            (m.direction === 'min' ? score(r, m) <= +view.threshold : score(r, m) >= +view.threshold))) &&
-        JSON.stringify([
-          r.name,
-          r.brief,
-          r.id,
-          r.tags,
-          r.experiment,
-          r.config,
-          p.notes.filter((n) => n.subject === r.id),
-          r.checkpoints.map((c) => c.brief),
-        ])
-          .toLowerCase()
-          .includes(view.q.toLowerCase()),
-    )
-    .sort((a, b) => {
-      const x = value(a, view.sort),
-        y = value(b, view.sort)
-      if (x == null || y == null) return Number(x == null) - Number(y == null)
-      const order =
-        finite(x) && finite(y) ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true })
-      return view.asc ? order : -order
-    })
+  // A metric sort can compare the same long series hundreds of times. Cache
+  // only the resulting numbers, and only for this snapshot and metric.
+  const runScore = useMemo(() => {
+    const scores = new Map()
+    return (r) => {
+      if (!scores.has(r)) scores.set(r, score(r, m))
+      return scores.get(r)
+    }
+  }, [p, m])
+  const runs = useMemo(() => {
+    const search = view.q.toLowerCase()
+    const notes = search && Map.groupBy(p.notes, (n) => n.subject)
+    const value = (r, k) => (k === 'metric' ? runScore(r) : k === 'name' ? r.name || r.experiment : r[k])
+    return p.runs
+      .filter((r) => {
+        if (view.star && !r.starred) return false
+        if (view.warnings && !['failed', 'interrupted'].includes(r.status)) return false
+        if (filters.some((k) => view[k] && r[k] !== view[k])) return false
+        if (view.threshold) {
+          const n = runScore(r)
+          if (!finite(n) || (m.direction === 'min' ? n > +view.threshold : n < +view.threshold)) return false
+        }
+        return (
+          !search ||
+          JSON.stringify([
+            r.name,
+            r.brief,
+            r.id,
+            r.tags,
+            r.experiment,
+            r.config,
+            notes.get(r.id) || [],
+            r.checkpoints.map((c) => c.brief),
+          ])
+            .toLowerCase()
+            .includes(search)
+        )
+      })
+      .sort((a, b) => {
+        const x = value(a, view.sort),
+          y = value(b, view.sort)
+        if (x == null || y == null) return Number(x == null) - Number(y == null)
+        const order =
+          finite(x) && finite(y) ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true })
+        return view.asc ? order : -order
+      })
+  }, [p, view, runScore, m])
+  const page = Math.min(requestedPage, Math.max(0, Math.ceil(runs.length / 40) - 1))
   const matches = new Set(runs.map((r) => r.id))
   const chosen = new Set(selected)
   const allSelected = matches.size > 0 && runs.every((r) => chosen.has(r.id))
@@ -349,7 +366,7 @@ export function Runs() {
                     </div>,
                     ...view.columns.map((k) =>
                       k === 'metric' ? (
-                        format(score(r, m), m)
+                        format(runScore(r), m)
                       ) : k === 'status' ? (
                         <Status value={r.status} />
                       ) : k === 'duration' ? (
@@ -565,13 +582,59 @@ function FileTable({ list, selected }) {
     </>
   )
 }
+function CheckpointTable({ label, headers, records, render }) {
+  const [requestedPage, jump] = useState(0)
+  const size = 40
+  const last = Math.max(0, Math.ceil(records.length / size) - 1)
+  const page = Math.min(requestedPage, last)
+  const first = page * size
+  return (
+    <>
+      {last > 0 && (
+        <div role="group" aria-label={label + ' pages'} className="row spread wrap plot-row-count">
+          <div className="row">
+            <Btn disabled={!page} onClick={() => jump(0)}>
+              First
+            </Btn>
+            <Btn disabled={!page} onClick={() => jump(page - 1)}>
+              Previous
+            </Btn>
+          </div>
+          <small aria-live="polite">
+            {first + 1}–{Math.min(first + size, records.length)} of {records.length}
+          </small>
+          <div className="row">
+            <Btn disabled={page === last} onClick={() => jump(page + 1)}>
+              Next
+            </Btn>
+            <Btn disabled={page === last} onClick={() => jump(last)}>
+              Last
+            </Btn>
+          </div>
+        </div>
+      )}
+      <Table headers={headers} rows={records.slice(first, first + size).map(render)} />
+    </>
+  )
+}
 export function Checkpoints({ run }) {
   const { p, act, openCP, plot, backup, show } = useApp(),
     [key, set] = useState(p.metric),
     [selected, select] = useState([]),
     m = metric(p, key)
-  const groups = (run ? [run] : p.runs).flatMap((r) => r.checkpoints.map((c) => ({ r, c })))
-  const ids = [...new Set(groups.filter(({ c }) => selected.includes(c.id)).map(({ r }) => r.id))]
+  const groups = useMemo(
+    () =>
+      (run ? [run] : p.runs).flatMap((r) => {
+        const top = best(r, m),
+          last = latest(r)
+        return r.checkpoints.map((c) => ({ r, c, top: c === top, last: c === last }))
+      }),
+    [run, p.runs, m],
+  )
+  const chosen = new Set(selected)
+  const selectedRows = groups.filter(({ c }) => chosen.has(c.id))
+  const ids = [...new Set(selectedRows.map(({ r }) => r.id))]
+  const allSelected = groups.length > 0 && selectedRows.length === groups.length
   const actions = (
     <>
       <Select
@@ -620,8 +683,9 @@ export function Checkpoints({ run }) {
             'Checkpoints'
           ) : (
             <CheckBox
-              checked={!!selected.length && selected.length === groups.length}
-              change={() => select(selected.length ? [] : groups.map(({ c }) => c.id))}
+              checked={allSelected}
+              disabled={!groups.length}
+              change={() => select(allSelected ? [] : groups.map(({ c }) => c.id))}
             >
               Select all
             </CheckBox>
@@ -638,8 +702,8 @@ export function Checkpoints({ run }) {
                   onClick={() =>
                     select(
                       groups
-                        .filter(({ r, c }) =>
-                          v === 'Best' ? best(r, m) === c : v === 'Latest' ? latest(r) === c : c.starred,
+                        .filter(({ top, last, c }) =>
+                          v === 'Best' ? top : v === 'Latest' ? last : c.starred,
                         )
                         .map(({ c }) => c.id),
                     )
@@ -652,10 +716,16 @@ export function Checkpoints({ run }) {
           )
         }
       >
-        <Table
+        <CheckpointTable
+          label="Checkpoints"
           headers={['', 'Run', 'Checkpoint', m.name, 'Size', 'Storage', 'Training state', 'Markers']}
-          rows={groups.map(({ r, c }) => [
-            <CheckBox checked={selected.includes(c.id)} change={() => select(toggle(selected, c.id))} />,
+          records={groups}
+          render={({ r, c, top, last }) => [
+            <CheckBox
+              aria-label={'Select ' + c.id}
+              checked={chosen.has(c.id)}
+              change={() => select(toggle(selected, c.id))}
+            />,
             <RunLink id={r.id} />,
             <>
               <button className="link" title={c.id} onClick={() => openCP(r.id, c.id, key)}>
@@ -679,19 +749,17 @@ export function Checkpoints({ run }) {
                       : 'Unknown'
               }
             />,
-            [best(r, m) === c ? 'Best' : '', latest(r) === c ? 'Latest' : '', c.pinned ? 'Pinned' : '']
-              .filter(Boolean)
-              .join(' · '),
-          ])}
+            [top ? 'Best' : '', last ? 'Latest' : '', c.pinned ? 'Pinned' : ''].filter(Boolean).join(' · '),
+          ]}
         />
       </Card>
       {selected.length > 0 && (
         <Card className="flush" title="Selected observations">
-          <Table
+          <CheckpointTable
+            label="Selected observations"
             headers={['Checkpoint', ...p.metrics.map((m) => m.name)]}
-            rows={groups
-              .filter(({ c }) => selected.includes(c.id))
-              .map(({ c, r }) => [c.id, ...p.metrics.map((m) => format(exact(r, c, m), m))])}
+            records={selectedRows}
+            render={({ c, r }) => [c.id, ...p.metrics.map((m) => format(exact(r, c, m), m))]}
           />
         </Card>
       )}
@@ -809,13 +877,27 @@ export function RunDetail() {
   const { p, param, show, act, form, plot, backup, go, call } = useApp(),
     r = p.runs.find((r) => r.id === (param?.id || param)),
     [tab, set] = useState(param?.tab || 'Metrics'),
-    [key, change] = useState(p.metric)
+    [chosenKey, change] = useState(null)
+  const key = useMemo(() => chosenKey ?? (r ? curveMetric(p, [r]) : p.metric), [chosenKey, p, r])
+  const q = useMemo(
+    () =>
+      r && {
+        runs: [r.id],
+        metrics: [key],
+        x: r.points.some((pt) => pt.epoch != null)
+          ? 'epoch'
+          : r.points.some((pt) => pt.step != null)
+            ? 'step'
+            : 'time',
+      },
+    [r, key],
+  )
+  const rows = useMemo(() => (r && tab === 'Metrics' ? rowsFor(p, q) : []), [r, tab, p, q])
   if (!r) return <Empty>Run unavailable</Empty>
   const parent = p.runs.find((x) => x.id === r.parent),
     remoteJob = p.remoteJobs?.find((j) => j.run === r.id),
     m = metric(p, key),
-    growth = forecast(r)
-  const q = { runs: [r.id], metrics: [key], x: r.points.some((pt) => pt.epoch != null) ? 'epoch' : 'step' }
+    growth = tab === 'System' ? forecast(r) : null
   const edit = () =>
     form(
       'Edit run',
@@ -910,7 +992,7 @@ export function RunDetail() {
                     ['step', 'Step', 'number'],
                     ['values', 'Metric values', 'json', { [p.metric]: 0 }],
                   ],
-                  (d) => act('run.metric', { run: r.id, ...d }),
+                  (d) => act('run.metric', { run: r.id, compact: true, ...d }),
                 )
               }
             >
@@ -924,8 +1006,8 @@ export function RunDetail() {
               </Btn>
             ) : (
               <>
-                <Btn onClick={() => act('run.finalize', { run: r.id })}>Mark complete</Btn>
-                <Btn onClick={() => act('run.interrupt', { run: r.id })}>Mark interrupted</Btn>
+                <Btn onClick={() => act('run.finalize', { run: r.id, compact: true })}>Mark complete</Btn>
+                <Btn onClick={() => act('run.interrupt', { run: r.id, compact: true })}>Mark interrupted</Btn>
               </>
             )}
           </div>
@@ -952,6 +1034,7 @@ export function RunDetail() {
             title="Observations"
             actions={
               <Select
+                aria-label="Observation metric"
                 options={p.metrics.map((m) => [m.key, m.name])}
                 value={key}
                 onChange={(e) => change(e.target.value)}
@@ -962,7 +1045,7 @@ export function RunDetail() {
               p={p}
               m={m}
               query={q}
-              rows={rowsFor(p, q)}
+              rows={rows}
               onPoint={(d) => {
                 const pt = r.points[d.index]
                 if (!pt) return

@@ -25,6 +25,13 @@ def _number(v):
     return x
 
 
+def _observation(values, *, epoch=None, step=None, checkpoint=None, batch=None, **fields):
+    if batch is not None:
+        fields.update(batch=batch, instrumented=True)
+    return dict(values={k: _number(v) for k, v in values.items()}, epoch=epoch,
+                step=step, checkpoint=checkpoint, **fields)
+
+
 def _software():
     info = {"python": sys.version, "platform": platform.platform()}
     for package in ("torch", "transformers", "tensorflow", "jax", "numpy", "lightning"):
@@ -58,12 +65,14 @@ class Run:
 
     Set spool to a new, private JSONL file to buffer events until explicit
     replay. Store the spool only on trusted storage. It includes metadata.
+    Set compact=True to receive small write acknowledgments instead of full runs.
     """
-    def __init__(self, project=None, run=None, *, spool=None, human=False, **metadata):
+    def __init__(self, project=None, run=None, *, spool=None, human=False, compact=False, **metadata):
         self.project = project or os.environ["MLM_PROJECT"]
         self.managed = "MLM_RUN" in os.environ and run is None
         self.id = run or os.getenv("MLM_RUN") or "R-" + uuid.uuid4().hex[:12]
         self.human = human or self.managed
+        self.compact = compact
         self.spool = Path(spool) if spool else None
         self.output = Path(os.getenv("MLM_OUTPUT", os.getcwd()))
         if self.spool:
@@ -71,7 +80,7 @@ class Run:
             os.close(fd)
         if not self.managed and not run:
             self._emit("run.register", **metadata)
-        self.heartbeat(software=_software())
+        self.heartbeat(software=_software(), compact=True)
 
     def _emit(self, action, **fields):
         payload = {**fields, "run": self.id, "eventId": str(uuid.uuid4())}
@@ -80,6 +89,8 @@ class Run:
             with self.spool.open("a", encoding="utf-8") as target:
                 target.write(json.dumps(line, allow_nan=False) + "\n")
             return
+        if self.compact or action in ("run.register", "run.checkpoint"):
+            payload["compact"] = True
         return _call(self.project, action, payload, self.human)
 
     def heartbeat(self, **fields):
@@ -88,10 +99,19 @@ class Run:
 
     def log(self, values, *, epoch=None, step=None, checkpoint=None, batch=None, **fields):
         """Record raw metric values. Include batch only with deliberate opt-in."""
-        if batch is not None:
-            fields.update(batch=batch, instrumented=True)
-        return self._emit("run.metric", values={k: _number(v) for k, v in values.items()},
-                          epoch=epoch, step=step, checkpoint=checkpoint, **fields)
+        row = _observation(values, epoch=epoch, step=step, checkpoint=checkpoint, batch=batch, **fields)
+        return self._emit("run.metric", **row)
+
+    def log_many(self, observations):
+        """Record up to 128 log argument dictionaries in a single atomic event."""
+        rows = []
+        for item in observations:
+            if len(rows) >= 128:
+                raise ValueError("Supply at most 128 observations per event")
+            rows.append(_observation(**item))
+        if rows:
+            self._emit("run.metric", observations=rows, compact=True)
+        return len(rows)
 
     def checkpoint(self, path=None, *, files=None, epoch=None, step=None, **fields):
         """Call after writing all shards. Assign role 'weights' or 'state' to each."""
@@ -129,6 +149,6 @@ def replay(spool, project, *, human=False):
                 raise ValueError("Unexpected project or action in event file")
             if not event["payload"].get("eventId"):
                 raise ValueError("Event ID is required for replay")
-            _call(project, event["action"], event["payload"], human)
+            _call(project, event["action"], {**event["payload"], "compact": True}, human)
             count += 1
     return count

@@ -42,6 +42,9 @@ export function displayDefinition(m, q) {
     : { ...m, factor: 1 }
 }
 export const bound = (v) => (v != null && v !== '' && finite(Number(v)) ? Number(v) : undefined)
+// Sample in display space before the renderer materializes point objects.
+// A null plotted value is a real gap, even when a raw reading exists.
+const displayValue = (d) => (Object.hasOwn(d, 'plotted') ? d.plotted : d.value)
 export function downsample(set, width) {
   if (set.length <= width * 2) return set
   const out = [],
@@ -51,9 +54,10 @@ export function downsample(set, width) {
     const end = Math.min(i + size, set.length)
     for (let j = i; j < end; j++) {
       const d = set[j]
-      if (finite(d.value)) {
-        if (!lo || d.value < lo.value) lo = d
-        if (!hi || d.value > hi.value) hi = d
+      const value = displayValue(d)
+      if (finite(value)) {
+        if (!lo || value < displayValue(lo)) lo = d
+        if (!hi || value > displayValue(hi)) hi = d
       }
       if (finite(d.lower) && (!lower || d.lower < lower.lower)) lower = d
       if (finite(d.upper) && (!upper || d.upper > upper.upper)) upper = d
@@ -69,7 +73,7 @@ export function downsample(set, width) {
         d === upper ||
         d.checkpoint ||
         (d.cohort && (d.cohort !== set[j - 1]?.cohort || d.cohort !== set[j + 1]?.cohort)) ||
-        (!finite(d.value) && finite(set[j - 1]?.value))
+        (!finite(displayValue(d)) && finite(displayValue(set[j - 1])))
       )
         out.push(d)
     }

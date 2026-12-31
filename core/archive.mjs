@@ -565,7 +565,8 @@ function save(ctx, t) {
   })
 }
 function guard(ctx, t) {
-  const action = ctx.read().transfers.find((x) => x.id === t.id)?.request || live.get(t.id)
+  const action =
+    (ctx.metadata?.() ?? ctx.read()).transfers.find((x) => x.id === t.id)?.request || live.get(t.id)
   if (action === 'pause' || action === 'cancel') {
     t.status = action === 'pause' ? 'paused' : 'canceled'
     throw stopTransfer
@@ -1678,7 +1679,7 @@ async function setPolicy(ctx, a) {
   )
 }
 async function applyPolicy(ctx) {
-  const p = ctx.read()
+  const p = ctx.metadata()
   const rule = p.backupRule
   if (!rule || p.transfers.some((t) => ['running', 'queued'].includes(t.status))) return
   const update = (state) =>
@@ -1722,9 +1723,8 @@ async function applyPolicy(ctx) {
   }
 }
 export function startArchive(ctx) {
-  const project = ctx.read()
   const interrupted = (t) => ['queued', 'running'].includes(t.status) && !live.has(t.id) && !otherWorker(t)
-  if (project.transfers.some(interrupted))
+  if (ctx.summary().transferring !== false && ctx.metadata().transfers.some(interrupted))
     ctx.edit((p) => {
       for (const t of p.transfers.filter(interrupted)) {
         t.status = 'paused'
@@ -1736,9 +1736,10 @@ export function startArchive(ctx) {
     if (busy) return
     busy = true
     try {
+      if (ctx.summary().archivePending === false) return
       await applyPolicy(ctx)
-      if (ctx.read().catalogSync?.enabled) await syncNow(ctx, makeReport)
-      if (ctx.read().offloadRule?.enabled)
+      if (ctx.metadata().catalogSync?.enabled) await syncNow(ctx, makeReport)
+      if (ctx.metadata().offloadRule?.enabled)
         await budgetCommand(ctx, 'storage.budget.run', {}, { storagePlan, validateOffload, offload })
     } catch (e) {
       console.error('Archive rule check failed:', e.message)

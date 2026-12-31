@@ -10,6 +10,23 @@ Moving from the Python ML Experiment Manager 0.1 build? [Compare the builds](STA
 
 ![EpochAtlas showing the Transformer Lab example project](docs/EpochAtlas-overview.png)
 
+## Daily training with the current source
+
+For a lightweight setup on a machine with Node.js 24 and a modern browser, extract **EpochAtlas-Lite.zip** and run `node cli.mjs serve` in the extracted folder. Open the private loopback URL it prints on that computer. Do not share the URL or forward its port. Leave the terminal running for queue starts, folder watches and scheduled checks. Enter paths directly. The native file picker, desktop notifications, persistent OS credential storage and bundled WSL bridge require the desktop build.
+
+To build the Lite ZIP from this checkout on Linux with Node.js 24, npm and `zip`, run
+
+```sh
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci
+npm run package:lite
+```
+
+The ZIP in `out/` includes the local browser interface, CLI, SDK, guides and runtime dependency. Use `node cli.mjs` in place of `./mlm` in the examples. Both builds use the same local catalog. Save a catalog snapshot before switching builds, and keep separate backups of model files.
+
+For long runs use [`Run(compact=True)` and `run.log_many(...)`](sdk/README.md#frequent-measurements). Submit up to 128 observations together when a short delay before alerts is acceptable. The running and completed attempts appear in training curves. The chart can show a recorded metric when the preferred metric has no readings. Rankings still use the preferred metric and exclude incomplete runs.
+
+These source changes are newer than the published RC3 installers. See [resource measurements and limits](STATUS.md#daily-training-checks).
+
 ## What changed in RC3
 
 - Quarantine rechecks other projects before each move. Selective restores include shared configs and tokenizers. Cleanup protects tied winners using the same checkpoint scores as Compare.

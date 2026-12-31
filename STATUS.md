@@ -37,9 +37,27 @@ RC3 adds regression coverage for column mapping conflicts, JSON round trips, sha
 | C01–C03 | Cross-project reservations, shared capacity, two SQLite catalogs, sync conflicts, local file mapping, protection checks, infeasible budgets and managed offload | Live multi-device sync and shared physical drives require native testing. |
 | C04–C05 | Protected-work refusal, separate host and guest readings, reference execution, remote replay, submission review and host attribution | WSL operations and scheduler endpoints were simulated. No actual shutdown, compaction or compute submission occurred. |
 
+## Daily training checks
+
+On Linux x64 with Node 24.22.3, all 207 Node tests passed with loopback fixtures enabled. The extracted Lite ZIP passed four Chromium workflows, including a CPU evaluation. Both Lite and the Linux portable build recorded attached and detached CPU training. The Linux desktop passed its headless startup check. These source checks do not certify the Windows build, GPU telemetry, live cloud services or remote schedulers.
+
+The comparison uses `d6e645d` as the baseline. Values are medians of three local trials with synthetic inputs. They describe the measured process or view only. Actual memory depends on the model, observation shape and catalog size.
+
+| Workload | Baseline | Current source |
+| --- | ---: | ---: |
+| Import a 150,000-row CSV and a one-row CSV into an empty project, peak Node RSS | 319 MiB | 182 MiB |
+| Attach the Python SDK to a 50,000-point run and log one value, peak Python RSS | 76 MiB | 14 MiB using `compact=True` |
+| Same SDK test, peak child process RSS | 100 MiB | 37 MiB |
+| Checkpoints with 40,000 observations and 1,000 checkpoints, retained Chromium JavaScript heap | 12.47 MiB | 6.04 MiB |
+| Quick Plot on the same data, retained Chromium JavaScript heap | 24.41 MiB | 16.12 MiB |
+
+The CSV was generated before starting each Node 24 process. Each SDK trial began with a fresh copy of the same SQLite catalog. The browser checks used a fresh 1280 × 960 Chromium page and measured the heap after garbage collection. They exclude native browser and Electron memory. Initial JavaScript fell from about 1.38 MB to 0.54 MB before compression. PDF export loads its local code on demand.
+
+Run `MLM_LOOPBACK_TESTS=1 npm test` and, after building, `python3 test/large-ui.py` in addition to the other Chromium workflows. The large-catalog check covers selection across pages, exact chart hits after a gap and updates from another process. It checks that registering a new job transfers no historical measurement blocks and adding the first point transfers just that record.
+
 ## Operational limits
 
-- SQLite stores compressed, checksummed chunks for observations and frozen rows. The application still loads a selected project's working data into memory. Streaming discovery caps individual records and non-streamable sidecars at 8 MiB. See [import limits](DISCOVERY.md).
+- SQLite stores compressed, checksummed chunks for observations and frozen rows. Browser refreshes reuse unchanged chunks and still receive project metadata. The first load retains the selected project's measurements and frozen rows in browser memory. Large scans, full exports, changes to formulas and detailed plots can still require memory proportional to the selected data. Compact writes update project metadata, including event receipts, and read at most two blocks of observations for the target run. Each online SDK call starts a CLI process. Streaming discovery caps individual records and non-streamable sidecars at 8 MiB. See [import limits](DISCOVERY.md).
 - Protocol equivalence depends on recorded versions and instrumentation. Opaque model formats remain opaque. The bundled evaluator is for the example model. Other models need the researcher's trusted evaluator. See [research workflows](RESEARCH.md).
 - Child processes run with the user's privileges. Review arguments, snapshots, exclusion lists and mutable dependencies. Python environment preparation uses local, hash-locked wheels. Drivers, system packages and remote file staging remain external. A disconnected child can outlive a recorder.
 - Google Drive needs an authorized desktop OAuth client and an unlocked OS keyring for durable credentials, or a temporary token. The application provides no shared cloud credentials. Remote gateways, Slurm and HTTPS webhooks are opt-in. Network and OS keyring tests used substitutes.

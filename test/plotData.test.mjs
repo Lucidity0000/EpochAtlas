@@ -72,6 +72,19 @@ test('PLOT-02 · smooth only contiguous non-checkpoint values, retain gaps, extr
   assert.ok(reduced.length < 2000)
   for (const i of [0, 11111, 11112, 14000, 32000, 89999]) assert.ok(reduced.includes(data[i]))
 })
+test('PLOT-02 · sample extrema and gaps in display units while retaining original rows', () => {
+  const data = Array.from({ length: 1000 }, (_, i) => ({ x: i, value: i, plotted: 10 }))
+  data[440].plotted = 20
+  data[441].plotted = 5
+  data[442].plotted = null
+  data[443].checkpoint = 'important'
+  const reduced = downsample(data, 10)
+  assert.ok(reduced.length < 30)
+  for (const i of [0, 440, 441, 442, 443, 999]) {
+    assert.ok(reduced.includes(data[i]))
+    assert.equal(data[i].value, i)
+  }
+})
 test('PLOT-02 · independent seeds only, Student t interval, same-coordinate observations, no split pooling', () => {
   const p = example()
   const original = p.runs[2]

@@ -43,6 +43,20 @@ function summarize(p) {
     ),
     count: p.runs.length,
     running: p.runs.filter((r) => r.status === 'running').length,
+    starting: p.jobs.some((j) => j.status === 'starting'),
+    executionPending: !!(
+      p.scheduler ||
+      p.webhook ||
+      p.runs.some((r) => r.status === 'running') ||
+      p.jobs.some((j) => j.status === 'starting' || (j.batchId && j.status === 'queued')) ||
+      p.transfers.some((t) => t.status === 'failed' && !p.alerts?.some((a) => a.transfer === t.id))
+    ),
+    hasRoots: !!p.roots?.length,
+    watching: !!p.roots?.some((r) => r.watch),
+    archivePending: !!(p.backupRule || p.catalogSync?.enabled || p.offloadRule?.enabled),
+    transferring: p.transfers.some((t) =>
+      ['queued', 'running', 'uploading', 'downloading'].includes(t.status),
+    ),
     ...storageUsage(p.runs),
     warnings: p.runs.filter((r) => ['failed', 'interrupted'].includes(r.status)).length,
     locations: [...new Set(p.runs.map((r) => r.location).filter(Boolean))],
@@ -56,6 +70,7 @@ export function open(home = defaultHome(), desktop) {
   function context(key, human = true, actor = human ? 'Researcher' : 'Agent', client = 'desktop') {
     const read = () => store.read(key)
     const metadata = () => store.read(key, true)
+    const summary = () => store.summary(key)
     const edit = (fn) => store.edit(key, fn)
     function event(action, target, details = {}) {
       const entry = { id: id(), created: now(), actor, client, action, target, ...details }
@@ -84,7 +99,7 @@ export function open(home = defaultHome(), desktop) {
       try {
         let canRead = human
         if (!human) {
-          const policy = { ...defaults, ...read().settings.permissions }
+          const policy = { ...defaults, ...metadata().settings.permissions }
           canRead = !!policy.read
           const scope = readable.includes(action)
             ? 'read'
@@ -130,6 +145,11 @@ export function open(home = defaultHome(), desktop) {
     }
     const ctx = {
       home,
+      projectId: key,
+      snapshot: (known) => store.snapshot(key, known),
+      summary,
+      executionPending: () => summary().executionPending !== false,
+      appendMetrics: (runId, fn, replay) => store.appendMetrics(key, runId, fn, replay),
       human,
       actor,
       client,
@@ -188,7 +208,7 @@ export function open(home = defaultHome(), desktop) {
     if (action === 'activity')
       return db
         .prepare('SELECT data FROM audit WHERE project=? ORDER BY rowid DESC LIMIT 500')
-        .all(read().id)
+        .all(ctx.projectId)
         .map((r) => JSON.parse(r.data))
     if (action === 'project.update')
       return edit((p) => {
@@ -551,7 +571,8 @@ export function open(home = defaultHome(), desktop) {
       }
     }
     if (action === 'file.preview') {
-      const file = read()
+      const file = ctx
+        .metadata()
         .runs.flatMap(files)
         .find((f) => f.id === a.id)
       if (!file || file.status !== 'local' || file.demo || !file.path || !fs.lstatSync(file.path).isFile())

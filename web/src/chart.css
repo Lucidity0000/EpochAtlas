@@ -11,6 +11,9 @@
   cursor: crosshair;
   user-select: none;
 }
+.plot-chart [data-point] {
+  cursor: pointer;
+}
 .plot-controls .select {
   max-width: 230px;
 }

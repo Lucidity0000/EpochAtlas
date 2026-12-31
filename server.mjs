@@ -1,49 +1,47 @@
 import http from 'node:http'
+import { pipeline } from 'node:stream/promises'
 import fs from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { open } from './core/catalog.mjs'
-export async function serve({ port = 0, picker, notify, desktop } = {}) {
-  const catalog = open(undefined, desktop),
+import { startArchive } from './core/archive.mjs'
+import { startExecution } from './core/execution.mjs'
+import { startWatchers } from './core/discovery.mjs'
+
+export async function serve({ port = 0, picker, notify, desktop, home } = {}) {
+  const catalog = open(home, desktop),
     secret = randomBytes(32).toString('hex'),
-    cleanups = []
+    cleanups = [],
+    watched = new Map()
+  let closed = false
   const start = async (key) => {
+    if (closed || watched.has(key)) return
     const ctx = catalog.context(key)
-    const { startArchive } = await import('./core/archive.mjs')
-    cleanups.push(startArchive(ctx))
-    const { startExecution } = await import('./core/execution.mjs')
-    if (startExecution) cleanups.push(startExecution(ctx))
+    const info = ctx.summary()
+    cleanups.push(startArchive(ctx), startExecution(ctx), startWatchers(ctx))
+    watched.set(key, null)
     try {
-      const { startWatchers } = await import('./core/discovery.mjs')
-      cleanups.push(startWatchers(ctx))
-    } catch (e) {
-      console.error(e.message)
-    }
-    try {
-      if (
-        ctx.read().runs.some((r) => r.status === 'running') ||
-        ctx.read().jobs.some((j) => j.status === 'starting')
-      )
+      if (info.running || (info.starting ?? ctx.metadata().jobs.some((j) => j.status === 'starting')))
         await ctx.dispatch('run.reconcile')
     } catch (e) {
       console.error(e.message)
     }
   }
-  for (let p of catalog.list()) await start(p.id)
-  if (notify) {
-    const watched = new Map()
-    const poll = () => {
-      for (const p of catalog.list()) {
-        if (watched.get(p.id) === p.revision) continue
-        watched.set(p.id, p.revision)
-        const snapshot = catalog.context(p.id).metadata()
-        if (snapshot.settings.notifications) notify(snapshot)
-      }
+  // A CLI or SDK client can create a project while this server is already
+  // open. Start its workers once, even when the browser is in the background.
+  const poll = async () => {
+    for (const p of catalog.list()) {
+      if (!watched.has(p.id)) await start(p.id)
+      if (closed) return
+      if (!notify || watched.get(p.id) === p.revision) continue
+      watched.set(p.id, p.revision)
+      const snapshot = catalog.context(p.id).metadata()
+      if (snapshot.settings.notifications) notify(snapshot)
     }
-    poll()
-    const timer = setInterval(poll, 10000)
-    timer.unref()
-    cleanups.push(() => clearInterval(timer))
   }
+  await poll()
+  const timer = setInterval(() => poll().catch((e) => console.error(e.message)), 10000)
+  timer.unref()
+  cleanups.push(() => clearInterval(timer))
   let origin
   const server = http.createServer(async (req, res) => {
     const json = (data, status = 200) => {
@@ -77,7 +75,16 @@ export async function serve({ port = 0, picker, notify, desktop } = {}) {
           return json(await picker(args))
         }
         const ctx = catalog.context(project || 'transformer')
+        if (action === 'get' && Array.isArray(args?.knownBlocks)) {
+          const snapshot = ctx.snapshot(args.knownBlocks)
+          if (notify && snapshot.project.settings.notifications) notify(snapshot.project)
+          res.setHeader('Content-Type', 'application/json')
+          await pipeline(snapshot.json(), res)
+          return
+        }
         const result = await ctx.dispatch(action, args)
+        if (args?.compact === true && ['correct', 'plot.save'].includes(action))
+          return json({ id: result.id })
         if (action === 'catalog.location') return json({ ...result, picker: !!picker })
         if (action === 'create' || action === 'catalog.import') await start(result.id)
         if (notify && action === 'get' && result.settings.notifications) notify(result)
@@ -101,6 +108,7 @@ export async function serve({ port = 0, picker, notify, desktop } = {}) {
       }
       return json({}, 404)
     } catch (e) {
+      if (res.headersSent || res.destroyed) return res.destroy()
       return json({ error: e.message }, 400)
     }
   })
@@ -108,16 +116,18 @@ export async function serve({ port = 0, picker, notify, desktop } = {}) {
   origin = 'http://127.0.0.1:' + server.address().port
   return {
     busy: () =>
-      catalog.list().some(
-        (p) =>
-          p.running ||
-          catalog
-            .context(p.id)
-            .read()
-            .transfers.some((t) => ['running', 'uploading', 'downloading'].includes(t.status)),
-      ),
+      catalog.list().some((p) => {
+        if (p.running || p.starting || p.transferring) return true
+        if (p.transferring === false) return false
+        const project = catalog.context(p.id).metadata()
+        return (
+          project.jobs.some((j) => j.status === 'starting') ||
+          project.transfers.some((t) => ['queued', 'running', 'uploading', 'downloading'].includes(t.status))
+        )
+      }),
     url: origin + '/#' + secret,
     close() {
+      closed = true
       server.close()
       for (let fn of cleanups) fn?.()
       catalog.close()

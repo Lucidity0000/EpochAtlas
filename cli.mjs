@@ -216,7 +216,7 @@ async function perform(ctx, words, command, opts) {
     // A one-shot CLI process owns its transfer journal until the worker stops.
     let transfer
     do {
-      transfer = ctx.read().transfers.find((t) => t.id === result.id)
+      transfer = ctx.metadata().transfers.find((t) => t.id === result.id)
       if (['running', 'queued'].includes(transfer?.status)) await delay(200)
       else break
     } while (true)

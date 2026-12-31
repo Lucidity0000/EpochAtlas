@@ -59,14 +59,22 @@ function receipt(r, a, action) {
     throw Error('Supply a string event ID up to 256 characters')
   ;(r.receipts ??= []).push({ id: key, time: now(), action })
 }
+function recordingResult(r, a) {
+  return a.compact === true ? own(r, ['id', 'status', 'created', 'lastCheckpoint']) : r
+}
 function mutateRun(ctx, a, action, fn) {
-  return ctx.edit((p) => {
-    const prior = previous(p, a)
-    if (prior) return prior
+  // The append transaction only provides the tail needed for alert snapshots.
+  // Callers requesting the full run must still receive its complete history.
+  function update(p) {
     const r = run(p, who(a))
     fn(p, r)
     receipt(r, a, action)
-    return r
+    return recordingResult(r, a)
+  }
+  if (a.compact !== true) return ctx.edit((p) => previous(p, a) || update(p))
+  return ctx.appendMetrics(who(a), update, (p) => {
+    const prior = previous(p, a)
+    if (prior) return recordingResult(prior, a)
   })
 }
 
@@ -297,8 +305,7 @@ export function finishScheduled(p, r, link, data) {
 }
 
 async function checkpoint(ctx, a) {
-  const p = ctx.read()
-  const r = run(p, who(a))
+  const r = run(ctx.metadata(), who(a))
   const specs = a.files || (a.path ? [{ path: a.path, role: a.role || 'weights' }] : [])
   const files = [],
     missing = []
@@ -445,11 +452,10 @@ function sharedProjects(ctx, p) {
 }
 
 function hostVolume(ctx, p, output) {
-  const projects = sharedProjects(ctx, p)
   const raw = String(output || '').replaceAll('\\', '/')
   const unc = /^\/\/(?:wsl\$|wsl\.localhost)\/([^/]+)(.*)$/i.exec(raw)
   if (unc) {
-    const mount = projects
+    const mount = sharedProjects(ctx, p)
       .flatMap((x) => x.wslVolumes || [])
       .filter((m) => m.host === os.hostname() && m.name.toLowerCase() === unc[1].toLowerCase())
       .sort((a, b) => b.measured.localeCompare(a.measured))[0]
@@ -648,7 +654,7 @@ async function prepare(ctx, a, direct) {
     throw Error('Remove credentials from queued commands')
   const cwd = await fsp.realpath(a.cwd || process.cwd())
   if (!(await fsp.stat(cwd)).isDirectory()) throw Error('Choose an existing working directory')
-  let p = ctx.read()
+  const p = ctx.metadata()
   if (direct) freeSlot(p)
   const id = randomUUID(),
     dir = rootFor(ctx, id)
@@ -788,18 +794,32 @@ function cancel(ctx, id) {
 }
 
 function tee(stream, onText) {
-  let pending = ''
+  let pending = '',
+    skipping = false
   const decoder = new StringDecoder('utf8')
   stream.on('data', (chunk) => {
-    pending += decoder.write(chunk)
-    const cut = pending.lastIndexOf('\n')
-    if (cut !== -1) {
-      onText(scrub(pending.slice(0, cut + 1)))
-      pending = pending.slice(cut + 1)
+    let text = decoder.write(chunk)
+    if (skipping) {
+      const end = text.search(/[\r\n]/)
+      if (end === -1) return
+      text = text.slice(end)
+      skipping = false
     }
-    if (pending.length > 262144) pending = '[long console line omitted]'
+    // Training progress bars usually redraw with a carriage return.
+    const cut = Math.max(text.lastIndexOf('\n'), text.lastIndexOf('\r'))
+    if (cut !== -1) {
+      onText(scrub(pending + text.slice(0, cut + 1)))
+      pending = text.slice(cut + 1)
+    } else pending += text
+    if (pending.length > 262144) {
+      // Discard the tail too. Its redaction context is no longer available.
+      onText('[long console line omitted]')
+      pending = ''
+      skipping = true
+    }
   })
   stream.on('end', () => {
+    if (skipping) return
     pending += decoder.end()
     if (pending) onText(scrub(pending))
   })
@@ -832,6 +852,12 @@ function monitor(ctx, j, child, started, interrupt, log) {
   const interrupted = () => stop('interrupted', 'Interrupted by terminal')
   if (interrupt.aborted) interrupted()
   else interrupt.addEventListener('abort', interrupted, { once: true })
+  const controls = (p, r) => ({
+    cancel: r.cancelRequested,
+    max: j.maxSeconds || p.settings.maxSeconds,
+    gpuStop: p.settings.enforceGpuBudget === true && j.gpuHours > 0 && r.gpuHours >= j.gpuHours,
+    halt: p.settings.stopOnLoss === true && p.alerts?.some((e) => e.run === r.id && e.type === 'loss'),
+  })
   let nextSample = 0
   const interval = setInterval(async () => {
     if (ticking || closed) return
@@ -840,24 +866,25 @@ function monitor(ctx, j, child, started, interrupt, log) {
       const telemetry = Date.now() > nextSample ? await sample(j.output) : undefined
       if (telemetry) nextSample = Date.now() + 4800
       if (closed) return
-      const state = ctx.edit((p) => {
-        const r = run(p, id)
-        heartbeat(p, r, { logs: pending, telemetry })
-        const proc = telemetry?.processes.find((g) => g.pid === child.pid)
-        if (proc?.used != null) {
-          r.vram = Math.max(r.vram || 0, proc.used / 1024)
-          const seconds = Math.min(10, (Date.now() - Date.parse(r.lastGpuSample || r.started)) / 1000)
-          r.gpuHours = (r.gpuHours || 0) + Math.max(0, seconds) / 3600
-          r.gpuHoursMethod = 'Sampled NVIDIA process residency'
-          r.lastGpuSample = now()
-        }
-        return {
-          cancel: r.cancelRequested,
-          max: j.maxSeconds || p.settings.maxSeconds,
-          gpuStop: p.settings.enforceGpuBudget === true && j.gpuHours > 0 && r.gpuHours >= j.gpuHours,
-          halt: p.settings.stopOnLoss === true && p.alerts?.some((e) => e.run === r.id && e.type === 'loss'),
-        }
-      })
+      // Poll controls every second, but let telemetry refresh the heartbeat
+      // when the command is quiet and the stall threshold allows it.
+      const idle = !pending && !telemetry ? ctx.metadata() : null
+      const state =
+        idle && (idle.settings.stallSeconds ?? 300) >= 10
+          ? controls(idle, run(idle, id))
+          : ctx.appendMetrics(id, (p) => {
+              const r = run(p, id)
+              heartbeat(p, r, { logs: pending, telemetry })
+              const proc = telemetry?.processes.find((g) => g.pid === child.pid)
+              if (proc?.used != null) {
+                r.vram = Math.max(r.vram || 0, proc.used / 1024)
+                const seconds = Math.min(10, (Date.now() - Date.parse(r.lastGpuSample || r.started)) / 1000)
+                r.gpuHours = (r.gpuHours || 0) + Math.max(0, seconds) / 3600
+                r.gpuHoursMethod = 'Sampled NVIDIA process residency'
+                r.lastGpuSample = now()
+              }
+              return controls(p, r)
+            })
       pending = ''
       if (state.cancel) stop('canceled', 'Canceled by researcher')
       else if (state.gpuStop) stop('canceled', 'Approved GPU time budget reached')
@@ -880,7 +907,7 @@ function monitor(ctx, j, child, started, interrupt, log) {
       interrupt.removeEventListener('abort', interrupted)
       try {
         fs.closeSync(log)
-        const result = ctx.edit((p) => {
+        const result = ctx.appendMetrics(id, (p) => {
           const r = run(p, id)
           const status = request || (signal ? 'interrupted' : exit === 0 ? 'completed' : 'failed')
           finish(p, r, status, {
@@ -892,7 +919,9 @@ function monitor(ctx, j, child, started, interrupt, log) {
               failure ||
               (signal ? 'Signal ' + signal : exit ? 'Command exited with ' + exit : undefined),
           })
-          return r
+          // The worker sends only the ID to the client, which can read the
+          // full run on demand. Don't hydrate a long run just to close it.
+          return { id: r.id, status: r.status }
         })
         ctx.event('run.' + result.status, id, {
           outcome: result.status,
@@ -956,6 +985,7 @@ async function launch(ctx, id, wait, { command, batchId } = {}) {
       if (error) return done(Error(error))
       try {
         if (rid !== j.run) throw Error('Unexpected recorder response')
+        if (!j.direct) return done(null, job(ctx.metadata(), j.id))
         const result = run(ctx.read(), rid)
         if (check) result.check = check
         done(null, result)
@@ -1024,8 +1054,9 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batch
     const hardware = machine()
     const telemetry = await sample(path.dirname(j.output))
     await verifyInputs(j)
-    const settings = ctx.read().settings
-    const check = capacity(ctx.read(), ctx, { ...j, ignore: j.reservation, repeatReason: 'approved launch' })
+    const metadata = ctx.metadata()
+    const settings = metadata.settings
+    const check = capacity(metadata, ctx, { ...j, ignore: j.reservation, repeatReason: 'approved launch' })
     if (check.conflicts.length) throw Error(check.conflicts.join(' · '))
     const wanted = check.reservedBytes + check.bytes
     if (wanted > Math.min(telemetry.freeBytes ?? 0, settings.diskBudget ?? Infinity))
@@ -1035,7 +1066,7 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batch
     const env = {
       ...process.env,
       MLM_HOME: path.resolve(ctx.home),
-      MLM_PROJECT: ctx.read().id,
+      MLM_PROJECT: metadata.id,
       MLM_RUN: j.run,
       MLM_OUTPUT: j.output,
       MLM_CONFIG: config,
@@ -1205,8 +1236,9 @@ export async function handle(ctx, action, a = {}) {
   if (action === 'queue.template.save') return saveTemplate(ctx, a)
   if (action === 'queue.template.enqueue') {
     requireHuman(ctx)
-    const template = ctx.read().templates?.find((row) => row.id === a.id)
-    if (!template || template.hash !== jobFingerprint(job(ctx.read(), template.job)))
+    const p = ctx.metadata()
+    const template = p.templates?.find((row) => row.id === a.id)
+    if (!template || template.hash !== jobFingerprint(job(p, template.job)))
       throw Error('The registered template changed. Register it again.')
     return repeat(ctx, { ...a, run: template.run }, template)
   }
@@ -1214,9 +1246,12 @@ export async function handle(ctx, action, a = {}) {
   if (action === 'run.suggest') return suggest(ctx, a)
   if (action === 'run.suggestion.review') return reviewSuggestion(ctx, a)
   const key = who(a)
-  if (eventID(a) && action.startsWith('run.')) {
-    const match = previous(ctx.read(), a)
-    if (match) return match
+  // The transaction already checks receipts. Avoid a second catalog read
+  // on high-frequency SDK writes, but still deduplicate before hashing files.
+  const compactWrite = a.compact === true && (action === 'run.metric' || action === 'run.heartbeat')
+  if (!compactWrite && eventID(a) && action.startsWith('run.')) {
+    const match = previous(a.compact === true ? ctx.metadata() : ctx.read(), a)
+    if (match) return recordingResult(match, a)
   }
   switch (action) {
     case 'run.system':
@@ -1224,10 +1259,21 @@ export async function handle(ctx, action, a = {}) {
     case 'run.status':
       return run(ctx.read(), key)
     case 'run.register':
-      return ctx.edit((p) => register(p, ctx, a))
+      return ctx.edit((p) => recordingResult(register(p, ctx, a), a))
     case 'run.metric':
     case 'run.heartbeat':
       return mutateRun(ctx, a, action, (p, r) => {
+        if (action === 'run.metric' && a.observations != null) {
+          const rows = a.observations
+          if (!Array.isArray(rows) || !rows.length || rows.length > 128 || a.values || a.metric || a.key)
+            throw Error('Supply between 1 and 128 observations in one metric event')
+          for (const row of rows) {
+            if (!row || !row.values) throw Error('Supply values for each observation')
+            heartbeat(p, r, row)
+            metric(p, r, row)
+          }
+          return
+        }
         heartbeat(p, r, a)
         if (action === 'run.metric') metric(p, r, a)
       })
@@ -1266,7 +1312,7 @@ export async function handle(ctx, action, a = {}) {
       }
     }
     case 'queue.preview':
-      return capacity(ctx.read(), ctx, { ...a, ignore: undefined })
+      return capacity(ctx.metadata(), ctx, { ...a, ignore: undefined })
     case 'queue.reserve':
       return ctx.edit((p) => reserve(p, ctx, a))
     case 'queue.renew':
@@ -1289,7 +1335,7 @@ export async function handle(ctx, action, a = {}) {
     case 'queue.enqueue':
       return prepare(ctx, a, false)
     case 'queue.approve': {
-      const j = job(ctx.read(), a.id)
+      const j = job(ctx.metadata(), a.id)
       if (j.status !== 'draft') throw Error('Expected a draft proposal')
       return prepare(ctx, { ...own(j, draftFields), ...a, command: a.command || j.argv, draft: j.id }, false)
     }
@@ -1302,14 +1348,12 @@ export async function handle(ctx, action, a = {}) {
         j.reason = text(a.reason)
         return j
       })
-    case 'queue.start': {
-      const r = await launch(ctx, a.id, !!a.wait)
-      return job(ctx.read(), r.job)
-    }
+    case 'queue.start':
+      return launch(ctx, a.id, !!a.wait)
     case 'queue.cancel': {
-      const j = job(ctx.read(), a.id)
+      const j = job(ctx.metadata(), a.id)
       cancel(ctx, j.run)
-      return job(ctx.read(), j.id)
+      return job(ctx.metadata(), j.id)
     }
     default:
       throw Error('Unknown execution operation ' + action)
@@ -1371,7 +1415,7 @@ function saveTemplate(ctx, a) {
 }
 async function repeat(ctx, a, template) {
   requireHuman(ctx)
-  const p = ctx.read(),
+  const p = ctx.metadata(),
     sourceRun = run(p, a.run),
     source = job(p, sourceRun.job)
   if (
@@ -1545,7 +1589,7 @@ function suggest(ctx, a) {
 }
 async function reviewSuggestion(ctx, a) {
   requireHuman(ctx)
-  const record = ctx.read().suggestions?.find((s) => s.id === a.id && s.status === 'draft')
+  const record = ctx.metadata().suggestions?.find((s) => s.id === a.id && s.status === 'draft')
   if (!record) throw Error('Draft is no longer available')
   if (a.accept === true) {
     if (record.kind === 'metric') await ctx.dispatch('metric', record.definition)
@@ -1575,13 +1619,13 @@ async function reviewSuggestion(ctx, a) {
   })
 }
 export async function advanceQueue(ctx) {
-  const p = ctx.read()
+  const p = ctx.metadata()
   if (p.executionPaused || !ctx.human) return
   const waiting = p.jobs
     .filter((j) => j.batchId && j.status === 'queued' && batchApproved(p, j, j.batchId))
     .reverse()
   for (const j of waiting) {
-    const latest = ctx.read()
+    const latest = ctx.metadata()
     if (
       latest.executionPaused ||
       latest.jobs.filter((row) => ['running', 'starting'].includes(row.status)).length >=
@@ -1613,6 +1657,7 @@ export function startExecution(ctx) {
     if (closed || active) return
     active = true
     try {
+      if (ctx.executionPending && !ctx.executionPending()) return
       const p = ctx.metadata?.() ?? ctx.read()
       if (p.jobs.some((j) => j.batchId && j.status === 'queued')) await advanceQueue(ctx)
       if (closed) return

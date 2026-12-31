@@ -42,16 +42,38 @@ const color = (p, id, custom) =>
   (/^#[0-9a-f]{6}$/i.test(custom?.[id]) ? custom[id] : null) ||
   colors[p.runs.findIndex((r) => r.id === id) % colors.length] ||
   colors[0]
-export const basePlot = (p) => ({
-  runs: p.runs.filter((r) => r.status === 'completed').map((r) => r.id),
-  metrics: [p.metric],
-  x: p.runs.some((r) => r.points.some((pt) => pt.epoch != null))
-    ? 'epoch'
-    : p.runs.some((r) => r.points.some((pt) => pt.step != null))
-      ? 'step'
-      : 'time',
-  kind: 'line',
-})
+// A new project can receive only loss or a custom tracker key. Pick a
+// visible curve without changing the metric used to rank completed runs.
+export function curveMetric(p, runs) {
+  const preferred = metric(p)
+  let fallback
+  for (const r of runs) {
+    const eligible = !preferred.group || preferred.group === r.experiment
+    for (const pt of r.points) {
+      if (pt.stale) continue
+      if (eligible && finite(pt.values[p.metric])) return p.metric
+      if (!fallback)
+        fallback = Object.keys(pt.values).find((key) => {
+          const { group } = metric(p, key)
+          return finite(pt.values[key]) && (!group || group === r.experiment)
+        })
+    }
+  }
+  return fallback || p.metric
+}
+export function basePlot(p) {
+  const runs = p.runs.filter((r) => r.status === 'completed' || r.status === 'running')
+  return {
+    runs: runs.map((r) => r.id),
+    metrics: [curveMetric(p, runs)],
+    x: runs.some((r) => r.points.some((pt) => pt.epoch != null))
+      ? 'epoch'
+      : runs.some((r) => r.points.some((pt) => pt.step != null))
+        ? 'step'
+        : 'time',
+    kind: 'line',
+  }
+}
 const tick = (n) => (Math.abs(n) >= 10000 ? (n / 1000).toFixed(1) + 'k' : +n.toPrecision(4))
 const chartPoint = (row) => {
   if (!Object.hasOwn(row, 'plotted')) return row
@@ -97,10 +119,7 @@ function bandPoints(data, valid, scaleX, scaleY, log) {
 }
 export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) {
   const ref = useRef(),
-    drag = useRef(),
-    [selection, select] = useState(null),
     [w, width] = useState(620),
-    [hover, focus] = useState(),
     uid = useId().replace(/[^a-zA-Z0-9]/g, '')
   useEffect(() => {
     const ro = new ResizeObserver(([e]) => width(Math.max(260, Math.round(e.contentRect.width))))
@@ -117,9 +136,11 @@ export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) 
   const valid = (d) =>
     finite(d.value) && (isBar || (finite(d.x) && (!logX || d.x > 0))) && (!log || d.value > 0)
   const allData = useMemo(() => {
-    const raw = rows.filter((d) => d.metric === m.key).map(chartPoint),
-      byRun = new Map()
-    for (const d of raw) {
+    const byRun = new Map()
+    let warning = false
+    for (const d of rows) {
+      if (d.metric !== m.key) continue
+      if ((log && finite(d.value) && d.value <= 0) || (logX && finite(d.x) && d.x <= 0)) warning = true
       if (!byRun.has(d.run)) byRun.set(d.run, [])
       byRun.get(d.run).push(d)
     }
@@ -127,14 +148,11 @@ export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) 
     const series = ids.map((id) => {
       const data = byRun.get(id)
       if (data.every((d) => finite(d.x))) data.sort((a, b) => a.x - b.x)
-      return isBar ? data : downsample(data, w)
+      return (isBar ? data : downsample(data, w)).map(chartPoint)
     })
-    return { raw, ids, series, all: series.flat().filter(valid) }
+    return { warning, ids, series, all: series.flat().filter(valid) }
   }, [rows, m.key, w, kind, log, logX])
-  const { raw, ids, series, all } = allData
-  const warning = raw.some(
-    (d) => (log && finite(d.raw ?? d.value) && (d.raw ?? d.value) <= 0) || (logX && finite(d.x) && d.x <= 0),
-  )
+  const { warning, ids, series, all } = allData
   if (!all.length)
     return (
       <div ref={ref}>
@@ -213,46 +231,12 @@ export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) 
       : tick(n)
   const val = (n) => tick(n) + (m.unit === '%' ? '%' : '')
   const pathFor = (group) => group.map((d, i) => (i ? 'L' : 'M') + X(d) + ',' + Y(d.value)).join(' ')
-  const marked = hover || bestPoint
   const showBand = query.band && query.band !== 'none' && kind === 'line'
   const selectable = !!onRange && !isBar && x0 !== x1
-  function pointer(e) {
-    const rect = e.currentTarget.getBoundingClientRect()
-    return Math.max(l, Math.min(r, ((e.clientX - rect.left) * w) / rect.width))
-  }
-  function start(e) {
-    if (!selectable || e.button !== 0) return
-    drag.current = { x: pointer(e), id: e.pointerId, dragging: false }
-  }
-  function move(e) {
-    const d = drag.current
-    if (!d || d.id !== e.pointerId || !e.buttons) return
-    const at = pointer(e)
-    if (!d.dragging && Math.abs(at - d.x) < 5) return
-    if (!d.dragging) e.currentTarget.setPointerCapture(e.pointerId)
-    d.dragging = true
-    focus(null)
-    select([Math.min(at, d.x), Math.max(at, d.x)])
-  }
-  function finish(e) {
-    const d = drag.current
-    drag.current = null
-    select(null)
-    if (!d?.dragging || !selectable || e.type === 'pointercancel') return
-    const convert = (v) => {
-      const n = x0 + ((v - l) * (x1 - x0)) / (r - l)
-      return logX ? 10 ** n : n
-    }
-    const a = convert(d.x),
-      b = convert(pointer(e))
-    const selected = raw.filter((d) => finite(d.x) && d.x >= Math.min(a, b) && d.x <= Math.max(a, b))
-    if (!selected.length) return
-    const min = selected.reduce((a, d) => Math.min(a, d.x), Infinity)
-    const max = selected.reduce((a, d) => Math.max(a, d.x), -Infinity)
-    onRange({ xLow: min, xHigh: max })
-  }
   const bands = showBand ? bandPoints(all, valid, X, Y, log) : []
   const barGap = Math.max(1, Math.ceil((all.length * 108) / (r - l)))
+  // Points are emitted in the same series and gap order as the valid rows in all.
+  let pointIndex = 0
   return (
     <div className="chart plot-chart" ref={ref} data-selectable={selectable ? 'true' : undefined}>
       {warning && <div className="plot-warning">Nonpositive values omitted from logarithmic axes.</div>}
@@ -266,22 +250,9 @@ export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) 
             : 'No band available. Select completed repeats with distinct seeds, matching resolved settings and protocol, and a common coordinate.'}
         </div>
       )}
-      <svg
-        role="img"
-        aria-label={m.name + ' by ' + x}
-        xmlns="http://www.w3.org/2000/svg"
-        viewBox={'0 0 ' + w + ' ' + H}
-        style={{ display: 'block', width: '100%' }}
-        fontFamily="Inter, sans-serif"
-        fontSize="11"
-        fill="var(--muted)"
-        onPointerDown={start}
-        onPointerMove={move}
-        onPointerUp={finish}
-        onPointerCancel={finish}
-        onPointerLeave={() => {
-          if (!drag.current?.dragging) drag.current = null
-        }}
+      <ChartSurface
+        {...{ p, m, query, rows, all, bestPoint, onPoint, onRange, selectable }}
+        axes={{ w, H, t, b, l, r, X, Y, x, x0, x1, xLabel, logX, isBar }}
       >
         <title>
           {m.name}
@@ -369,12 +340,7 @@ export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) 
                         </>
                       )}
                       {g.map((d, j) => {
-                        const props = {
-                          onMouseEnter: () => !drag.current?.dragging && focus(d),
-                          onMouseLeave: () => focus(null),
-                          onClick: () => !drag.current?.dragging && onPoint?.(d),
-                          style: { cursor: 'pointer' },
-                        }
+                        const index = pointIndex++
                         const bw = Math.min(74, ((r - l) / all.length) * 0.6)
                         const show = isScatter || d.checkpoint || g.length === 1 || j === g.length - 1
                         const baseline = log ? b : Math.max(t, Math.min(b, Y(0)))
@@ -396,13 +362,13 @@ export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) 
                               height={Math.max(2, Math.abs(baseline - Y(d.value)))}
                               rx={4}
                               fill={c}
-                              {...props}
+                              data-point={index}
                             >
                               <title>{title}</title>
                             </rect>
                           )
                         return (
-                          <g key={j} {...props}>
+                          <g key={j} data-point={index}>
                             {show && (
                               <circle
                                 cx={X(d)}
@@ -425,6 +391,90 @@ export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) 
             )
           })}
         </g>
+      </ChartSurface>
+    </div>
+  )
+}
+
+// Keep pointer state here so moving across a curve or dragging a range
+// reuses the axes, paths and points rendered by the parent.
+function ChartSurface({ p, m, query, rows, all, bestPoint, onPoint, onRange, selectable, axes, children }) {
+  const { w, H, t, b, l, r, X, Y, x, x0, x1, xLabel, logX, isBar } = axes
+  const drag = useRef(),
+    [selection, select] = useState(null),
+    [active, focus] = useState()
+  const hover = active && all[active.index] === active.point ? active.point : null
+  const marked = hover || bestPoint
+  const indexAt = (e) => e.target.closest('[data-point]')?.dataset.point
+  function pointer(e) {
+    const rect = e.currentTarget.getBoundingClientRect()
+    return Math.max(l, Math.min(r, ((e.clientX - rect.left) * w) / rect.width))
+  }
+  function start(e) {
+    if (!selectable || e.button !== 0) return
+    drag.current = { x: pointer(e), id: e.pointerId, dragging: false }
+  }
+  function move(e) {
+    const d = drag.current
+    if (!d || d.id !== e.pointerId || !e.buttons) return
+    const at = pointer(e)
+    if (!d.dragging && Math.abs(at - d.x) < 5) return
+    if (!d.dragging) e.currentTarget.setPointerCapture(e.pointerId)
+    d.dragging = true
+    focus(null)
+    select([Math.min(at, d.x), Math.max(at, d.x)])
+  }
+  function finish(e) {
+    const d = drag.current
+    drag.current = null
+    select(null)
+    if (!d?.dragging || !selectable || e.type === 'pointercancel') return
+    const convert = (v) => {
+      const n = x0 + ((v - l) * (x1 - x0)) / (r - l)
+      return logX ? 10 ** n : n
+    }
+    const a = convert(d.x),
+      b = convert(pointer(e))
+    let min = Infinity,
+      max = -Infinity
+    // Keep range selection exact, including points omitted from the SVG.
+    for (const row of rows) {
+      if (row.metric !== m.key || !finite(row.x) || row.x < Math.min(a, b) || row.x > Math.max(a, b)) continue
+      min = Math.min(min, row.x)
+      max = Math.max(max, row.x)
+    }
+    if (min <= max) onRange({ xLow: min, xHigh: max })
+  }
+  return (
+    <>
+      <svg
+        role="img"
+        aria-label={m.name + ' by ' + x}
+        xmlns="http://www.w3.org/2000/svg"
+        viewBox={'0 0 ' + w + ' ' + H}
+        style={{ display: 'block', width: '100%' }}
+        fontFamily="Inter, sans-serif"
+        fontSize="11"
+        fill="var(--muted)"
+        onPointerOver={(e) => {
+          if (drag.current?.dragging) return
+          const index = indexAt(e)
+          focus(index == null ? null : { index, point: all[index] })
+        }}
+        onClick={(e) => {
+          const point = all[indexAt(e)]
+          if (point && !drag.current?.dragging) onPoint?.(point)
+        }}
+        onPointerDown={start}
+        onPointerMove={move}
+        onPointerUp={finish}
+        onPointerCancel={finish}
+        onPointerLeave={() => {
+          focus(null)
+          if (!drag.current?.dragging) drag.current = null
+        }}
+      >
+        {children}
         {!isBar && marked && Y(marked.value) >= t && Y(marked.value) <= b && (
           <g data-series={query.runs.indexOf(marked.run)} pointerEvents="none">
             <line
@@ -510,10 +560,11 @@ export function Chart({ p, rows, m, query, compact = false, onPoint, onRange }) 
           )}
         </div>
       )}
-    </div>
+    </>
   )
 }
 export function Legend({ p, ids, selected, set, custom, groups, disabled }) {
+  const running = new Set(p.runs.filter((r) => r.status === 'running').map((r) => r.id))
   return (
     <div className="legend row wrap">
       {ids.map((id) => (
@@ -527,6 +578,7 @@ export function Legend({ p, ids, selected, set, custom, groups, disabled }) {
           <span style={{ background: color(p, id, custom) }} />
           {groups?.get(id) ? groups.get(id) + ' · ' : ''}
           {id}
+          {!disabled && running.has(id) && ' · running'}
         </button>
       ))}
     </div>
@@ -536,10 +588,13 @@ export function OverviewPlot() {
   const { p, plot, openCP, go } = useApp(),
     [selected, set] = useState(null),
     [key, setKey] = useState('')
-  const q = basePlot(p),
-    ids = q.runs
-  q.runs = selected ?? ids
-  q.metrics = [key || p.metric]
+  const plotDefaults = useMemo(() => basePlot(p), [p])
+  const ids = plotDefaults.runs
+  const q = useMemo(
+    () => ({ ...plotDefaults, runs: selected ?? ids, metrics: key ? [key] : plotDefaults.metrics }),
+    [plotDefaults, selected, key],
+  )
+  const rows = useMemo(() => rowsFor(p, q), [p, q])
   return (
     <Card
       title="Training curves"
@@ -560,7 +615,7 @@ export function OverviewPlot() {
         key={JSON.stringify(q)}
         p={p}
         m={metric(p, q.metrics[0])}
-        rows={rowsFor(p, q)}
+        rows={rows}
         query={q}
         compact
         onPoint={(d) => (d.checkpoint ? openCP(d.run, d.checkpoint, d.metric) : plot(q))}
@@ -895,12 +950,20 @@ export function QuickPlot() {
     () => Object.fromEntries(runs.map((r) => [r.id, { best: best(r, m)?.id, latest: latest(r)?.id }])),
     [p, q],
   )
-  const groupNames = new Map(rows.map((d) => [d.run, d.group]))
-  const legendIds = q.group && q.group !== 'run' ? [...new Set([...groupNames.keys(), ...q.runs])] : q.runs
+  const groupNames = useMemo(() => {
+    if (!q.group || q.group === 'run') return null
+    const names = new Map()
+    for (const row of rows) names.set(row.run, row.group)
+    return names
+  }, [rows, q.group])
+  const legendIds = groupNames ? [...new Set([...groupNames.keys(), ...q.runs])] : q.runs
   const withinRange = bound(q.xLow) != null || bound(q.xHigh) != null
-  const backupTargets = withinRange
-    ? [...new Set(rows.map((r) => r.checkpoint).filter(Boolean))]
-    : q.checkpoints
+  const backupTargets = useMemo(() => {
+    if (!withinRange) return q.checkpoints
+    const ids = new Set()
+    for (const row of rows) if (row.checkpoint) ids.add(row.checkpoint)
+    return [...ids]
+  }, [rows, withinRange, q.checkpoints])
   const savedQuery = () => {
     const { frozen, definitions, ...query } = q
     const colors = Object.fromEntries(q.runs.map((id) => [id, color(p, id, q.colors)]))
@@ -1163,7 +1226,7 @@ export function QuickPlot() {
                       <Legend
                         ids={legendIds}
                         selected={q.runs}
-                        groups={q.group && q.group !== 'run' ? groupNames : null}
+                        groups={groupNames}
                         disabled={!!q.frozen}
                         p={p}
                         custom={q.colors}

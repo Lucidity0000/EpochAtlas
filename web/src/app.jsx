@@ -78,6 +78,7 @@ import { SearchView } from './Search.jsx'
 import { CheckpointComparison } from './Comparison.jsx'
 import { ManagerImport } from './ManagerImport.jsx'
 import { Backups, Storage, ArchiveEstimate } from './Backups.jsx'
+import { restoreProject } from './project.mjs'
 import './style.css'
 const nav = [
   ['Workspace', ['Overview', LayoutDashboard], ['Research journal', NotebookText]],
@@ -145,7 +146,8 @@ function App({ prefs, location }) {
     [collapsed, collapse] = useState(false)
   const timeout = useRef(),
     recent = useRef(new Map(Object.entries(prefs.recent || {}))),
-    lastRevision = useRef(),
+    loaded = useRef(),
+    displayedMinute = useRef(),
     refreshing = useRef(),
     currentRef = useRef(current)
   function message(text) {
@@ -157,18 +159,29 @@ function App({ prefs, location }) {
   async function loadProject(request) {
     const items = await call('list', { volumes: true })
     if (currentRef.current !== current || request !== refreshing.current) return
-    all(items)
+    // Keep heartbeat ages current even when the catalog is idle.
+    const minute = Math.floor(Date.now() / 60000)
+    const tick = displayedMinute.current !== minute
+    displayedMinute.current = minute
+    all((old) =>
+      !tick &&
+      old.length === items.length &&
+      old.every((p, i) => p.id === items[i].id && p.revision === items[i].revision)
+        ? old
+        : items,
+    )
     const revision = items.find((t) => t.id === current)?.revision
-    if (revision && lastRevision.current === current + '@' + revision) return
-    const data = await call('get')
+    const prior = loaded.current
+    if (prior && prior.project.id === current && prior.revision === revision) return
+    const knownBlocks = prior?.project.id === current ? [...prior.cache.keys()] : []
+    const response = await call('get', { knownBlocks })
     if (currentRef.current !== current || request !== refreshing.current) return
-    const discovered = new Set()
-    for (const run of data.runs)
-      for (const point of run.points) for (const key of Object.keys(point.values)) discovered.add(key)
+    const snapshot = restoreProject(response, prior)
+    const { project: data, discovered } = snapshot
     for (const key of discovered)
       if (!data.metrics.some((m) => m.key === key))
         data.metrics.push({ ...metric(data, key), name: label(key), source: 'observed' })
-    lastRevision.current = current + '@' + revision
+    loaded.current = snapshot
     update(data)
   }
   async function refresh() {
@@ -182,7 +195,10 @@ function App({ prefs, location }) {
     }
   }
   async function act(action, args, text) {
-    const result = await call(action, args)
+    const result = await call(
+      action,
+      ['correct', 'plot.save'].includes(action) ? { ...args, compact: true } : args,
+    )
     // A committed action must not look like a failed save if the following
     // read fails. Let the regular poll retry the read, never the write.
     try {
@@ -201,6 +217,10 @@ function App({ prefs, location }) {
     window.scrollTo(0, 0)
   }
   const select = (id, v, arg) => {
+    if (currentRef.current !== id) {
+      loaded.current = null
+      update(null)
+    }
     currentRef.current = id
     setProject(id)
     const prior = recent.current.get(id)
@@ -213,11 +233,16 @@ function App({ prefs, location }) {
       if (list.length && !list.some((t) => t.id === current)) select(list[0].id)
       else message(e.message)
     })
-    let interval = setInterval(() => {
+    const poll = () => {
       // Don't supersede a large project load on every polling tick.
       if (!document.hidden && !refreshing.current) refresh().catch((e) => message(e.message))
-    }, 4000)
-    return () => clearInterval(interval)
+    }
+    const interval = setInterval(poll, 4000)
+    document.addEventListener('visibilitychange', poll)
+    return () => {
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', poll)
+    }
   }, [current])
   useEffect(() => {
     const reject = (e) => {
@@ -551,6 +576,7 @@ function Home() {
     </>
   )
 }
+const protectedWork = (item) => ['queued', 'running', 'starting', 'paused'].includes(item.status)
 function Overview() {
   const ctx = useApp(),
     { p, go, show, act, select, call, plot, openCP } = ctx,
@@ -566,10 +592,16 @@ function Overview() {
   const locations = [...new Set(p.runs.map((r) => r.location).filter(Boolean))]
   const [plan, setPlan] = useState()
   useEffect(() => {
+    // Cleanup protects active projects and requires a verified archive.
+    // Avoid planning every checkpoint on each heartbeat during training.
+    if (!p.drive || p.jobs.some(protectedWork) || p.runs.some(protectedWork)) {
+      setPlan({ reclaimable: 0 })
+      return
+    }
     let active = true
     call('storage.plan', {})
       .then((data) => {
-        if (active) setPlan(data)
+        if (active) setPlan({ reclaimable: data.reclaimable })
       })
       .catch(() => {
         if (active) setPlan(null)
@@ -577,7 +609,7 @@ function Overview() {
     return () => {
       active = false
     }
-  }, [p.id, p.updated])
+  }, [p])
   return (
     <>
       <Title

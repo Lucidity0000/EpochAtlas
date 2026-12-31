@@ -9,7 +9,7 @@ import path from 'node:path'
 const SCOPE = 'https://www.googleapis.com/auth/drive.file'
 const sessions = new Map()
 const pending = new Map()
-const key = (ctx) => JSON.stringify([path.resolve(ctx.home), ctx.read().id])
+const key = (ctx) => JSON.stringify([path.resolve(ctx.home), ctx.projectId ?? ctx.read().id])
 const ensure = (ok, message) => {
   if (!ok) throw Error(message)
 }

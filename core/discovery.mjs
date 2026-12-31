@@ -8,7 +8,7 @@ import { makeOptions, mounts, nativePath, statusForError, unchanged, walk, withi
 
 const jobs = new Map()
 const now = () => new Date().toISOString()
-const keyFor = (ctx, id) => path.join(ctx.home, 'scans', digest(ctx.read().id), id + '.json')
+const keyFor = (ctx, id) => path.join(ctx.home, 'scans', digest(ctx.projectId), id + '.json')
 const optionsFor = (project, root) => project.roots.find((r) => r.path === root)
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 
@@ -41,6 +41,17 @@ function formulaConflicts(run, project) {
   return [...found]
 }
 
+// Count the exact serialized size without building a second copy of the
+// entire measurement history (or exceeding the maximum JS string length).
+function catalogBytes(run) {
+  let bytes = Buffer.byteLength(JSON.stringify({ ...run, points: [] }))
+  for (let i = 0; i < run.points.length; i += 1024) {
+    const block = JSON.stringify(run.points.slice(i, i + 1024))
+    bytes += Buffer.byteLength(block) - 2 + (i ? 1 : 0)
+  }
+  return bytes
+}
+
 function summarizeRun(run, project) {
   const existing = project.runs.find((r) => r.id === run.id)
   const reviewed = Object.assign({}, run, ...(existing?.corrections ?? []).map((c) => c.changes))
@@ -68,7 +79,7 @@ function summarizeRun(run, project) {
       complete: c.complete,
     })),
     points: run.points.length,
-    catalogBytes: Buffer.byteLength(JSON.stringify(run)),
+    catalogBytes: catalogBytes(run),
     bytes: files.reduce((sum, f) => sum + f.size, 0),
     existing: !!existing,
   }
@@ -92,19 +103,16 @@ async function scan(job, ctx) {
         })
   }, 3000)
   try {
-    const project = ctx.read()
-    for (const run of project.runs)
-      for (const f of allFiles(run)) {
-        if (!f.sha256 || f.demo) continue
-        if (!job.oldByHash.has(f.sha256)) job.oldByHash.set(f.sha256, [])
-        job.oldByHash.get(f.sha256).push(f)
-      }
-    await walk(job, project, ctx.home)
-    const fresh = ctx.read()
+    const project = ctx.metadata()
+    if (!(await walk(job, project, ctx.home))) {
+      job.state = 'unchanged'
+      return
+    }
+    const fresh = ctx.metadata()
     job.phase = 'Matching evidence'
     job.results = reconstruct(job, expandAssociations(fresh))
-    job.runs = job.results.map((r) => summarizeRun(r, fresh))
     if (!job.background) {
+      job.runs = job.results.map((r) => summarizeRun(r, fresh))
       clearInterval(progress)
       await saving
       await saveProgress(job)
@@ -216,11 +224,12 @@ function associate(runs, decisions, actor) {
       Object.assign(r, changes)
     }
     if (decision.split?.length) {
-      const checkpoints = r.checkpoints.filter((c) => decision.split.includes(c.id))
+      const split = new Set(decision.split)
+      const checkpoints = r.checkpoints.filter((c) => split.has(c.id))
       if (!checkpoints.length) continue
-      r.checkpoints = r.checkpoints.filter((c) => !decision.split.includes(c.id))
-      const points = r.points.filter((p) => decision.split.includes(p.checkpoint))
-      r.points = r.points.filter((p) => !points.includes(p))
+      r.checkpoints = r.checkpoints.filter((c) => !split.has(c.id))
+      const points = r.points.filter((p) => split.has(p.checkpoint))
+      r.points = r.points.filter((p) => !split.has(p.checkpoint))
       const id = 'R-' + digest(r.id + ':split:' + decision.split.join(','))
       runs.push({ ...r, id, name: r.name + ' · split', splitFrom: r.id, points, checkpoints, files: [] })
     }
@@ -228,9 +237,8 @@ function associate(runs, decisions, actor) {
       const target = runs.find((other) => other.id === decision.mergeInto)
       if (!target || target === r || decisions[target.id]?.mergeInto)
         throw Error('Choose a separate selected run as the merge destination')
-      target.points.push(...r.points)
-      target.files.push(...r.files)
-      target.checkpoints.push(...r.checkpoints)
+      // A long log can exceed V8's function argument limit.
+      for (const key of ['points', 'files', 'checkpoints']) for (const item of r[key]) target[key].push(item)
       ;(target.merged ??= []).push({
         id: r.id,
         root: r.root,
@@ -320,7 +328,11 @@ async function commit(ctx, job, args = {}) {
     const root = optionsFor(p, job.root)
     const edits = { ...root?.edits }
     for (const r of chosen) if (args.edits?.[r.id]) edits[r.id] = { ...edits[r.id], ...args.edits[r.id] }
-    const selected = structuredClone(chosen)
+    // Associations rearrange the arrays. Only formula evaluation mutates
+    // point values, so keep a retryable preview without cloning every row.
+    const selected = p.metrics.some((m) => m.formula)
+      ? structuredClone(chosen)
+      : chosen.map(({ points, ...run }) => ({ ...structuredClone(run), points: points.slice() }))
     for (const run of selected) {
       // Recheck inside the write transaction. Definitions can change since
       // preview, and watched folders use the same import path.
@@ -395,7 +407,7 @@ async function commit(ctx, job, args = {}) {
   return result
 }
 async function reconcile(ctx, args) {
-  const project = ctx.read()
+  const project = ctx.metadata()
   const roots = project.roots.filter((r) => !args.root || r.path === args.root)
   const result = { checked: 0, changed: 0, offline: 0, missing: 0, denied: 0 }
   const changes = []
@@ -455,32 +467,52 @@ async function reconcile(ctx, args) {
 export function startWatchers(ctx, interval = 60000) {
   let running = false,
     closed = false
+  async function refresh(root) {
+    const job = await start(ctx, { ...root, root: root.path }, randomUUID(), [], true)
+    await job.done
+    if (closed || job.state === 'unchanged') return
+    if (job.state === 'failed') throw Error(job.error)
+    const current = ctx.metadata()
+    if (!optionsFor(current, root.path)?.watch) return
+    const old = new Map(
+      expandAssociations(current)
+        .runs.filter((r) => r.scanRoot === root.path)
+        .map((r) => [r.id, r]),
+    )
+    const known = job.results.filter((r) => old.has(r.id))
+    const changed = known.some((r) => {
+      const previous = new Map(allFiles(old.get(r.id)).map((f) => [f.original?.path || f.path, f]))
+      return allFiles(r).some((f) => {
+        const prior = previous.get(f.path)
+        // Rewriting identical data retains the file ID. Refresh its stat
+        // evidence too, or reconciliation keeps reporting a missing file.
+        return (
+          !prior ||
+          prior.id !== f.id ||
+          (!prior.original && (prior.changedNs !== f.changedNs || prior.mtime !== f.mtime))
+        )
+      })
+    })
+    if (changed) {
+      const result = await commit(ctx, job, { runs: known.map((r) => r.id) })
+      ctx.event('scan.watch.import', root.path, { ids: result.ids, outcome: 'ok' })
+    }
+  }
   async function tick() {
     if (running || closed) return
     running = true
     try {
+      const summary = ctx.summary()
+      if (summary.hasRoots === false) return
       await reconcile(ctx, {})
-      if (closed) return
-      for (const root of ctx.read().roots) {
+      if (closed || summary.watching === false) return
+      for (const root of ctx.metadata().roots) {
         if (!root.watch || root.status !== 'local' || closed) continue
-        const job = await start(ctx, { ...root, root: root.path }, randomUUID(), [], true)
-        await job.done
-        if (closed) return
-        if (job.state === 'failed') throw Error(job.error)
-        const current = ctx.read()
-        if (!optionsFor(current, root.path)?.watch) continue
-        const old = expandAssociations(current)
-        const known = job.results.filter((r) =>
-          old.runs.some((prev) => prev.id === r.id && prev.scanRoot === root.path),
-        )
-        const changed = known.some((r) => {
-          const previous = old.runs.find((prev) => prev.id === r.id)
-          const ids = new Set(allFiles(previous).map((f) => f.id + ':' + (f.original?.path || f.path)))
-          return allFiles(r).some((f) => !ids.has(f.id + ':' + f.path))
-        })
-        if (changed) {
-          const result = await commit(ctx, job, { runs: known.map((r) => r.id) })
-          ctx.event('scan.watch.import', root.path, { ids: result.ids, outcome: 'ok' })
+        try {
+          await refresh(root)
+        } catch (e) {
+          // An unresolved mapping in one folder must not block other roots.
+          if (!closed) ctx.event('scan.watch.error', root.path, { message: e.message, outcome: 'error' })
         }
       }
     } catch (e) {

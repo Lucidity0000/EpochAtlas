@@ -69,6 +69,7 @@ export function roleFor(file) {
 const sensitive =
   /secret|password|passwd|(?:api|private|access)[_-]?key|authorization|credential|(?:^|[_-])token(?:$|[_-])|Token$|[_.-](?:auth|pat)$|access[_-]?token|refresh[_-]?token|cookies?/i
 const dangerous = /^(?:constructor|prototype|__proto__)$/i
+const numeric = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/
 export function safeText(s) {
   return String(s)
     .replace(/(https?:\/\/)[^/@\s]+@/gi, '$1[redacted]@')
@@ -82,43 +83,38 @@ export function safeText(s) {
 function sanitize(data, depth = 0) {
   if (depth > 32) throw Error('Exceeded the supported nesting depth')
   if (Array.isArray(data)) return data.map((v) => sanitize(v, depth + 1))
-  if (data && typeof data === 'object')
-    return Object.fromEntries(
-      Object.entries(data)
-        .filter(([k]) => !sensitive.test(k) && !dangerous.test(k))
-        .map(([k, v]) => [k, sanitize(v, depth + 1)]),
-    )
-  return typeof data === 'string' ? safeText(data) : data
+  if (data && typeof data === 'object') {
+    const out = {}
+    for (const key of Object.keys(data))
+      if (!sensitive.test(key) && !dangerous.test(key)) out[key] = sanitize(data[key], depth + 1)
+    return out
+  }
+  return typeof data === 'string' && !numeric.test(data) ? safeText(data) : data
 }
 
-function csv(text, delimiter) {
-  const rows = []
-  let header,
-    fields = [],
-    value = '',
-    quoted = false
-  for (let i = 0; i <= text.length; i++) {
-    const char = text[i] ?? '\n'
+function csvFields(text, delimiter) {
+  if (!text.includes('"')) return text.split(delimiter).map((value) => value.trim())
+  const fields = []
+  let quoted = false,
+    start = 0,
+    value = ''
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]
     if (char === '"') {
+      value += text.slice(start, i)
       if (quoted && text[i + 1] === '"') {
         value += '"'
         i++
       } else quoted = !quoted
-    } else if (quoted) value += char
-    else if (char === delimiter || char === '\n') {
-      fields.push(value.trim())
+      start = i + 1
+    } else if (!quoted && char === delimiter) {
+      fields.push((value + text.slice(start, i)).trim())
       value = ''
-      if (char === '\n') {
-        if (fields.some(Boolean)) {
-          if (!header) header = fields
-          else rows.push(Object.fromEntries(header.map((key, j) => [key, fields[j] ?? ''])))
-        }
-        fields = []
-      }
-    } else if (char !== '\r') value += char
+      start = i + 1
+    }
   }
-  if (quoted) throw Error('Unclosed quoted field')
-  return rows
+  fields.push((value + text.slice(start)).trim())
+  return fields
 }
 
 export const isRecord = (x) => !!x && typeof x === 'object' && !Array.isArray(x)
@@ -128,7 +124,7 @@ function observation(value) {
   if (finite(value)) return value
   if (typeof value !== 'string') return
   if (/^[+-]?(?:Infinity|Inf|NaN)$/i.test(value)) return value
-  if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) && finite(Number(value))) return Number(value)
+  if (numeric.test(value) && finite(Number(value))) return Number(value)
 }
 
 export function observations(rows, mapping = {}) {
@@ -139,8 +135,10 @@ export function observations(rows, mapping = {}) {
     // A structured run.json row keeps identity and eligibility separately
     // from its scalar values, including when read by the streaming adapter.
     if (isRecord(row.values)) Object.assign(point, observationFields(row))
-    const values = { ...row, ...(isRecord(row.values) ? row.values : row.metrics) }
-    for (const [name, value] of Object.entries(values)) {
+    const nested = isRecord(row.values) ? row.values : row.metrics
+    const values = nested == null ? row : { ...row, ...nested }
+    for (const name of Object.keys(values)) {
+      const value = values[name]
       const key = Object.hasOwn(mapping, name) ? mapping[name] : name
       if (typeof key !== 'string' || !key || key.length > 160 || dangerous.test(key) || sensitive.test(key))
         continue
@@ -277,40 +275,18 @@ export function parseFile(file, buffer, { mapping = {}, rules = [] } = {}, warn 
       file.tensors = safeTensors(buffer, size)
       return
     }
-    if (/^events\.out\.tfevents/.test(name)) return { points: observations(tensorBoard(buffer), mapping) }
-    const text = buffer.toString('utf8').replace(/^\uFEFF/, '')
-    if (/[\\/]metrics[\\/]/.test(location) && !path.extname(name)) {
-      const rows = text
-        .trim()
-        .split(/\r?\n/)
-        .map((line) => {
-          const [time, value, step] = line.split(/\s+/)
-          return { time, step, [name]: value }
-        })
-      return { points: observations(rows, mapping) }
+    const stream = streamReader(location ?? name, { mapping, rules }, warn, buffer.length)
+    if (stream) {
+      stream.write(buffer)
+      return stream.finish()
     }
+    const text = buffer.toString('utf8').replace(/^\uFEFF/, '')
     if (/[\\/]params[\\/]/.test(location)) return { config: sanitize({ [name]: text.trim() }) }
     const rule = rules.find((r) => r.name === name)
     const format = rule?.format ?? path.extname(name).toLowerCase().slice(1)
     const cols = rule?.mapping ? { ...mapping, ...rule.mapping } : mapping
     let data
     switch (format) {
-      case 'csv':
-      case 'tsv':
-        data = csv(text, format === 'tsv' ? '\t' : ',')
-        break
-      case 'ndjson':
-      case 'jsonl':
-        data = []
-        for (const line of text.split(/\r?\n/)) {
-          if (!line.trim()) continue
-          try {
-            data.push(JSON.parse(line))
-          } catch {
-            warn('Skipped malformed record')
-          }
-        }
-        break
       case 'json':
         data = JSON.parse(text)
         break
@@ -324,8 +300,6 @@ export function parseFile(file, buffer, { mapping = {}, rules = [] } = {}, warn 
           logLevel: 'silent',
         })
         break
-      case 'log':
-        return { logs: safeText(text.slice(-65536)) }
       default:
         return
     }
@@ -433,12 +407,13 @@ function delimitedRecords(format, read, warn) {
     if (!text.trim()) return
     try {
       if (quotedFormat) {
+        const fields = csvFields(text, format === 'tsv' ? '\t' : ',')
+        if (!fields.some(Boolean)) return
         if (!header) {
-          header = text
+          header = fields
           return
         }
-        const [row] = csv(header + '\n' + text, format === 'tsv' ? '\t' : ',')
-        if (row) read(row)
+        read(Object.fromEntries(header.map((key, j) => [key, fields[j] ?? ''])))
       } else if (format === 'mlflow') {
         const [time, value, step] = text.trim().split(/\s+/)
         read({ time, value, step })
@@ -560,7 +535,7 @@ function jsonRecords(read, warn) {
     },
   }
 }
-export function streamReader(filename, { mapping = {}, rules = [] } = {}, warn = () => {}) {
+export function streamReader(filename, { mapping = {}, rules = [] } = {}, warn = () => {}, size = Infinity) {
   const name = path.basename(filename)
   const rule = rules.find((r) => r.name === name)
   const cols = rule?.mapping ? { ...mapping, ...rule.mapping } : mapping
@@ -570,6 +545,9 @@ export function streamReader(filename, { mapping = {}, rules = [] } = {}, warn =
     (/[\\/]metrics[\\/]/.test(filename) && !path.extname(name)
       ? 'mlflow'
       : path.extname(name).slice(1).toLowerCase())
+  // Small JSON files can be manifests, scalar summaries or arbitrary
+  // configs. Line-oriented logs and event files can always stream.
+  if (size <= recordCap && (format === 'json' || /[\\/]params[\\/]/.test(filename))) return
   if (!['csv', 'tsv', 'log', 'json', 'jsonl', 'ndjson', 'mlflow'].includes(format)) return
   const decoder = new TextDecoder()
   if (format === 'log') {

@@ -285,7 +285,7 @@ export function disconnect(ctx) {
   return { connected: false }
 }
 export function getStore(ctx, expected) {
-  const drive = ctx.read().drive
+  const drive = (ctx.metadata?.() ?? ctx.read()).drive
   requireThat(drive, 'Connect an archive destination first')
   requireThat(
     !expected || ['provider', 'account', 'destination'].every((k) => drive[k] === expected[k]),
@@ -297,7 +297,7 @@ export function getStore(ctx, expected) {
   return new LocalStore(drive.destination)
 }
 export async function status(ctx) {
-  const drive = ctx.read().drive
+  const drive = (ctx.metadata?.() ?? ctx.read()).drive
   if (!drive) return { connected: false }
   try {
     const info = await getStore(ctx).status()

@@ -280,7 +280,16 @@ function reconstructRun(job, dir, records, old, runIds, cpIds) {
   for (const { file, parsed } of records) {
     if (!parsed) continue
     const { meta, points, logs } = parsed
-    if (points?.length) for (const point of points) run.points.push({ ...point, source: file.path })
+    if (points?.length) {
+      // Hard-linked logs can belong to multiple runs, each with distinct
+      // source paths and checkpoint associations. Otherwise reuse the row.
+      const shared = job.physical.get(file.identity ?? file.path)?.length > 1
+      for (const point of points) {
+        const row = shared ? { ...point } : point
+        row.source = file.path
+        run.points.push(row)
+      }
+    }
     if (logs) {
       set('logs', logs, file.path, 'observed')
       if (
