@@ -1001,7 +1001,10 @@ export function RunDetail() {
             {remoteJob ? (
               <Btn onClick={() => go('Queue', { remoteJob: remoteJob.id })}>View scheduler job</Btn>
             ) : r.job ? (
-              <Btn disabled={!!r.cancelRequested} onClick={() => act('run.cancel', { run: r.id })}>
+              <Btn
+                disabled={!!r.cancelRequested}
+                onClick={() => act('run.cancel', { run: r.id, compact: true })}
+              >
                 Cancel command
               </Btn>
             ) : (

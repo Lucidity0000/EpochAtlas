@@ -390,3 +390,10 @@ export function processState(r) {
   if (!current || !r.processStamp) return 'unknown'
   return r.processStamp === current ? 'alive' : 'reused'
 }
+
+// A local PID with an unavailable creation stamp could still be recording.
+// Let its owner finish before changing the catalog format.
+export function mayBeRecording(r) {
+  const state = processState(r)
+  return state === 'alive' || (state === 'unknown' && probe(r) === 'present')
+}

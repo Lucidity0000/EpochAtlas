@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, constants } from 'node:sqlite'
 import { test } from 'node:test'
 import { deflateRawSync } from 'node:zlib'
 import { open } from '../core/catalog.mjs'
@@ -68,7 +68,7 @@ function legacy(t, change = () => {}) {
     return catalog.context(p.id)
   }
   const data = () => JSON.parse(db.prepare('SELECT data FROM projects').get().data)
-  return { connect, db, data, original, handles }
+  return { connect, db, data, original, handles, home }
 }
 
 test('Schema 2 upgrade backs up inline history, preserves exact receipts and protects against old writers', async (t) => {
@@ -121,6 +121,64 @@ test('An interrupted upgrade keeps the older schema and inline records usable', 
   assert.throws(connect, /integrity/)
   assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2)
   assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='run_events'").get(), undefined)
+  assert.deepEqual(data(), before)
+})
+
+test('A local recorder without a readable process stamp prevents the upgrade before any backup', (t) => {
+  const { home, db, connect } = legacy(t, (p) => {
+    p.runs[0].status = 'running'
+    p.runs[0].recorder = { host: hostname(), pid: process.pid }
+  })
+  assert.throws(connect, /Finish active managed commands/)
+  assert.equal(existsSync(join(home, 'backups')), false)
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2)
+})
+
+test('Settings and registration can skip histories while returning detached, consistent snapshots', async (t) => {
+  const { original, handles, connect } = legacy(t, (p) => {
+    p.runs[0].manifest = { files: [{ path: 'train.py', size: 37 }] }
+  })
+  const ctx = connect()
+  const store = openStore(ctx.home, (p) => ({ id: p.id, updated: p.updated }))
+  handles.push(store.db)
+  // SQLite authorizers are available on Node 24.10 and later.
+  store.db.setAuthorizer?.((action, table, column) =>
+    action === constants.SQLITE_READ &&
+    ((table === 'series' && column === 'content') || (table === 'run_events' && column === 'data'))
+      ? constants.SQLITE_DENY
+      : constants.SQLITE_OK,
+  )
+  let leaked
+  store.editMetadata(original.id, (p) => {
+    leaked = p.runs[0]
+    p.settings.notifications = false
+  })
+  store.db.setAuthorizer?.(null)
+  for (const key of ['logs', 'telemetry', 'points', 'receipts'])
+    assert.throws(() => leaked[key], /edit has ended/)
+  assert.throws(() => leaked.manifest.files, /edit has ended/)
+  const saved = ctx.editMetadata((p, previous) => ({
+    run: previous('event-2049'),
+    plot: p.plots[0],
+  }))
+  const other = connect()
+  const newRun = { run: 'new', eventId: 'registration', compact: true }
+  const created = await other.dispatch('run.register', newRun)
+  assert.equal((await ctx.dispatch('run.register', newRun)).id, created.id)
+  await other.dispatch('run.metric', { run: 'R004', compact: true, eventId: 'later', values: { loss: 2 } })
+  assert.deepEqual(saved.run, original.runs[0])
+  assert.deepEqual(saved.plot, original.plots[0])
+  assert.equal(ctx.readRun('R004').receipts.at(-1).id, 'later')
+  assert.equal(ctx.readRun('new').receipts.length, 1)
+  assert.equal(store.check().result, 'ok')
+})
+
+test('A metadata edit cannot rewrite the expected length of a truncated measurement history', async (t) => {
+  const { db, data, connect } = legacy(t)
+  const ctx = connect()
+  const before = data()
+  db.prepare('DELETE FROM series WHERE stream=?').run(JSON.stringify(['run', 'R004']))
+  await assert.rejects(ctx.dispatch('project.update', { name: 'New title' }), /Missing catalog measurements/)
   assert.deepEqual(data(), before)
 })
 

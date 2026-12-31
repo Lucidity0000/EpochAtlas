@@ -45,22 +45,32 @@ export function eventStore(db) {
   // Full reads still expose the original array and must remain a snapshot
   // after another process commits or the catalog closes. Defer creating the
   // individual JS objects. Metadata, UI reads and compact writes skip this.
-  function restore(key, run) {
-    if (run.receiptsLength == null) return
+  function readRows(key, id, expected) {
     read ??= db.prepare(`SELECT count(*) AS n, max(position) AS last, json_group_array(json(data)) AS rows
       FROM (SELECT position,data FROM run_events WHERE project=? AND run=? ORDER BY position)`)
-    const { n, last, rows } = read.get(key, run.id)
-    if (n !== run.receiptsLength || (n && last !== n - 1))
-      throw Error('Missing catalog event receipts for ' + run.id)
+    const { n, last, rows } = read.get(key, id)
+    if (n !== expected || (n && last !== n - 1)) throw Error('Missing catalog event receipts for ' + id)
+    return rows
+  }
+  function restore(key, run, defer) {
+    if (run.receiptsLength == null) return
+    const { id, receiptsLength: n } = run
     delete run.receiptsLength
+    const state = { key, id, n }
+    const load = () => readRows(key, id, n)
+    // An edit that returns a detached result can consult SQLite on first
+    // access. Normal reads pin their own copy before the transaction closes.
+    if (defer) state.load = defer(load)
+    else state.rows = load()
     const set = (value) =>
       Object.defineProperty(run, 'receipts', { value, enumerable: true, configurable: true, writable: true })
     const get = () => {
-      const events = JSON.parse(rows)
+      const events = JSON.parse((state.rows ??= state.load()))
       set(events)
       return events
     }
-    pinned.set(run, { key, id: run.id, n, get, rows })
+    state.get = get
+    pinned.set(run, state)
     Object.defineProperty(run, 'receipts', { enumerable: true, configurable: true, get, set })
   }
   function save(key, run, info, existing, original) {
@@ -68,7 +78,7 @@ export function eventStore(db) {
     if (prior?.key === key && prior.id === run.id) {
       if (
         Object.getOwnPropertyDescriptor(run, 'receipts')?.get === prior.get ||
-        JSON.stringify(run.receipts) === prior.rows
+        (prior.rows != null && JSON.stringify(run.receipts) === prior.rows)
       ) {
         info.receiptsLength = prior.n
         return

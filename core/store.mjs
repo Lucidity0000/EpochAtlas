@@ -5,7 +5,7 @@ import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { createReceipts, eventStore } from './receipts.mjs'
-import { processState } from './recorder.mjs'
+import { mayBeRecording } from './recorder.mjs'
 
 // Project metadata, immutable observations, and frozen figure rows all change
 // inside one SQLite transaction. The UI may read a consistent snapshot while
@@ -18,7 +18,7 @@ const diagnostics = ['logs', 'telemetry']
 const lazy = new WeakMap()
 const unread = (owner, field) => {
   const original = lazy.get(Object.getOwnPropertyDescriptor(owner, field)?.get)
-  return original?.field === field && original.id === owner.id
+  if (original?.field === field && original.id === owner.id) return original
 }
 // Both the Python ML Experiment Manager and early EpochAtlas releases used
 // ~/.mlm/catalog.sqlite with user_version=1. Identify the former by its own
@@ -117,7 +117,7 @@ function hydrate(object, field, blocks) {
     set(value)
     return value
   }
-  lazy.set(get, { id: object.id, field })
+  lazy.set(get, { id: object.id, field, length: object[field + 'Length'] })
   Object.defineProperty(object, field, { configurable: true, enumerable: true, get, set })
   return get
 }
@@ -169,7 +169,15 @@ export function connect(home, summarize) {
         randomUUID().slice(0, 8) +
         '.sqlite',
     )
-    db.prepare('VACUUM INTO ?').run(file)
+    // VACUUM needs its own connection while the upgrader holds the writer
+    // lock. No other client can commit between this copy and the migration.
+    const source = new DatabaseSync(location.filename, { readOnly: true })
+    try {
+      source.exec('PRAGMA busy_timeout=15000; PRAGMA trusted_schema=OFF')
+      source.prepare('VACUUM INTO ?').run(file)
+    } finally {
+      source.close()
+    }
     if (process.platform !== 'win32') fs.chmodSync(file, 0o600)
     const copy = new DatabaseSync(file, { readOnly: true })
     try {
@@ -189,13 +197,16 @@ export function connect(home, summarize) {
     if (!row) throw Error('Project not found')
     return { project: JSON.parse(row.data), revision: row.revision }
   }
-  function recordingBlocks(key, r, field) {
+  function historyBlocks(key, kind, id, length) {
     const blocks = db
       .prepare('SELECT block,count,digest,content FROM series WHERE project=? AND stream=? ORDER BY block')
-      .all(key, streamKey(field === 'points' ? 'run' : field, r.id))
-    if (blocks.reduce((n, b) => n + b.count, 0) !== r[field + 'Length'])
-      throw Error('Missing ' + field + ' for ' + r.id)
+      .all(key, streamKey(kind, id))
+    if (blocks.reduce((n, b) => n + b.count, 0) !== length)
+      throw Error('Missing ' + (kind === 'run' ? 'points' : kind) + ' for ' + id)
     return blocks
+  }
+  function recordingBlocks(key, r, field) {
+    return historyBlocks(key, field === 'points' ? 'run' : field, r.id, r[field + 'Length'])
   }
   // A captured command and its run have the same source list. Reruns
   // often have that list too. Pin one verified block per distinct list
@@ -210,12 +221,13 @@ export function connect(home, summarize) {
       throw Error('Missing catalog source list')
     return rows
   }
-  function restoreSources(key, owners, blocks = new Map()) {
+  function restoreSources(key, owners, blocks = new Map(), defer) {
     for (const { manifest } of owners) {
       const reference = manifest?.files
       const digest = reference?.sourceBlock
       if (!digest) continue
-      pinnedSources.set(hydrate(manifest, 'files', sourceBlocks(key, digest, blocks)), reference)
+      const load = () => sourceBlocks(key, digest, blocks)
+      pinnedSources.set(hydrate(manifest, 'files', defer ? defer(load) : load()), reference)
     }
   }
   function deferSourceLists(owners) {
@@ -241,11 +253,11 @@ export function connect(home, summarize) {
       restoreSources(key, [r])
       return r
     })
-  function read(key, metadataOnly = false, { sources = !metadataOnly } = {}) {
+  function read(key, metadataOnly = false, { sources = !metadataOnly, defer } = {}) {
     return transact(() => {
       const { project: p } = record(key)
       const all = new Map()
-      if (!metadataOnly) {
+      if (!metadataOnly && !defer) {
         for (const row of db
           .prepare('SELECT * FROM series WHERE project=? ORDER BY stream,block')
           .iterate(key)) {
@@ -261,8 +273,12 @@ export function connect(home, summarize) {
         for (const owner of list) {
           const detail = diagnostics.includes(field)
           if (detail && owner[field + 'Length'] == null) continue
-          const blocks = all.get(streamKey(kind, owner.id)) || []
-          if (!metadataOnly && owner[field + 'Length'] !== blocks.reduce((n, row) => n + row.count, 0))
+          const id = owner.id
+          const length = owner[field + 'Length']
+          const blocks = defer
+            ? defer(() => historyBlocks(key, kind, id, length))
+            : all.get(streamKey(kind, id)) || []
+          if (!metadataOnly && !defer && length !== blocks.reduce((n, row) => n + row.count, 0))
             throw Error('Missing catalog measurements for ' + owner.id)
           if (kind === 'run' || (detail && !metadataOnly) || owner.frozenLength || owner.frozenSnapshot)
             hydrate(owner, field, blocks)
@@ -272,10 +288,10 @@ export function connect(home, summarize) {
       }
       for (const r of p.runs) {
         if (metadataOnly) delete r.receiptsLength
-        else events.restore(key, r)
+        else events.restore(key, r, defer)
       }
       const owners = [...p.runs, ...p.jobs]
-      if (sources) restoreSources(key, owners, all)
+      if (sources) restoreSources(key, owners, all, defer)
       else deferSourceLists(owners)
       return p
     })
@@ -587,8 +603,11 @@ export function connect(home, summarize) {
       seen.add(stream)
       const before = cached.get(stream) || []
       cached.delete(stream)
-      if (original.has(owner) && unread(owner, field)) {
+      const pending = original.has(owner) && unread(owner, field)
+      if (pending) {
         info[field + 'Length'] = before.reduce((n, b) => n + b.count, 0)
+        if (info[field + 'Length'] !== pending.length)
+          throw Error('Missing catalog measurements for ' + owner.id)
         if (kind === 'plot') info.frozenSnapshot = true
         return
       }
@@ -622,14 +641,23 @@ export function connect(home, summarize) {
     for (const part of todo) saveBlocks(p.id, part, put, prune)
     return p
   }
+  function checkRecorders() {
+    const active = (row) =>
+      row.recorder && ['running', 'starting'].includes(row.status) && mayBeRecording(row.recorder)
+    for (const row of db.prepare(`SELECT data FROM projects WHERE instr(data, '"recorder"') > 0`).iterate()) {
+      const p = JSON.parse(row.data)
+      if (p.runs?.some(active) || p.jobs?.some(active))
+        throw Error('Finish active managed commands in the previous EpochAtlas before upgrading the catalog.')
+    }
+  }
   try {
-    const prior = current()
-    if (prior < schema) {
-      const recovery = prior ? backup('before-v' + schema) : null
+    if (current() < schema) {
       transact(() => {
         const from = current()
         if (from === schema) return
         checkLayout(db, from)
+        if (from) checkRecorders()
+        const recovery = from ? backup('before-v' + schema) : null
         if (from < 2)
           db.exec(`
          CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,data TEXT NOT NULL);
@@ -654,14 +682,6 @@ export function connect(home, summarize) {
             BEGIN SELECT RAISE(ABORT, 'Catalog upgraded. Reopen with the updated EpochAtlas.'); END;`)
         for (const { id } of db.prepare('SELECT id FROM projects').all()) {
           const p = record(id).project
-          const active = (row) =>
-            row.recorder &&
-            ['running', 'starting'].includes(row.status) &&
-            processState(row.recorder) === 'alive'
-          if (p.runs.some(active) || p.jobs.some(active))
-            throw Error(
-              'Finish active managed commands in the previous EpochAtlas before upgrading the catalog.',
-            )
           if (from === 2) {
             for (const r of p.runs) saveRecording(id, r)
             saveWithSources(p)
@@ -687,23 +707,39 @@ export function connect(home, summarize) {
       .map((r) => ({ ...JSON.parse(r.summary), revision: r.revision }))
       .sort((a, b) => b.updated.localeCompare(a.updated))
   const workloads = () => transact(() => list().map((p) => read(p.id, true)))
-  const edit = (key, fn) =>
+  const edit = (key, fn, defer) =>
     transact(() => {
-      const p = read(key)
+      const p = read(key, false, { defer })
       // A replacement object can have the same ID but come from a different
       // project or an earlier revision. Only reuse this transaction's getters.
       const original = new Set([...p.runs, ...p.plots])
       const eventRuns = new Set(p.runs.filter((r) => Object.hasOwn(r, 'receipts')).map((r) => r.id))
-      const result = fn(p)
+      const result = defer ? fn(p, (id) => events.lookup(p, id)) : fn(p)
       if (result?.then) throw Error('Async transaction')
       if (p.metrics.some((m) => m.formula)) {
         const order = plan(p.metrics)
         for (const r of p.runs) if (!original.has(r) || !unread(r, 'points')) derive(r, order)
       }
       p.updated = new Date().toISOString()
+      const response = defer ? structuredClone(result) : result
       write(p, false, eventRuns, original)
-      return result
+      return response
     }, true)
+  // Registration, job startup and settings edits rarely use old history.
+  // Keep those getters within the write transaction and detach the result
+  // before committing. A callback must never keep a live project reference.
+  function editMetadata(key, fn) {
+    let active = true
+    const defer = (load) => () => {
+      if (!active) throw Error('Catalog edit has ended')
+      return load()
+    }
+    try {
+      return edit(key, fn, defer)
+    } finally {
+      active = false
+    }
+  }
   // Check a single block at a time, including during an upgrade.
   function checkProject(key) {
     const { project: p } = record(key)
@@ -788,6 +824,7 @@ export function connect(home, summarize) {
     },
     read,
     edit,
+    editMetadata,
     backup,
     check,
     insert: (p) => transact(() => write(p, true), true),

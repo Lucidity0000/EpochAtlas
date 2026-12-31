@@ -146,6 +146,51 @@ with mlm.Run(compact=True) as r:
     print(label, result["logs"][90000:].strip(), "without extra CLI processes. Lost reply retried once.")
 
 
+def verify_windows_cancel(call, root, interpreter):
+    # The venv launcher and the training interpreter can have different PIDs.
+    # Check the interpreter's actual lifetime as well as the catalog status.
+    import _winapi
+    project = call("create", "--human", "--name", "Cancellation check")["id"]
+    script = """
+import os, time, mlm
+run = mlm.Run(compact=True)
+run.log({"loss": 0.25}, step=7)
+pending = run.output / "starting"
+pending.write_text(str(os.getpid()), encoding="ascii")
+pending.replace(run.output / "training.pid")
+deadline = time.monotonic() + 45
+while time.monotonic() < deadline and not (run.output / "release").exists():
+    time.sleep(0.1)
+"""
+    started = call("run", "--detach", "--human", "--project", project, "--cwd", str(root / "sdk"),
+                   "--", interpreter, "-c", script)
+    output = Path(started["output"])
+    pid = output / "training.pid"
+    try:
+        deadline = time.monotonic() + 20
+        while not pid.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        process = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, int(pid.read_text(encoding="ascii")))
+        try:
+            request = json.dumps({"run": started["id"], "compact": True})
+            ack = call("call", "run.cancel", request, "--human", "--project", project)
+            assert ack["id"] == started["id"] and "points" not in ack
+            assert _winapi.WaitForSingleObject(process, 15000) == _winapi.WAIT_OBJECT_0, "Training still running"
+        finally:
+            _winapi.CloseHandle(process)
+    finally:
+        (output / "release").touch()
+    deadline = time.monotonic() + 20
+    while True:
+        result = call("run", "status", "--human", "--project", project, "--run", started["id"])
+        if result["status"] != "running" or time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+    assert result["status"] == "canceled", result.get("error")
+    assert [pt["step"] for pt in result["points"]] == [7]
+    print("Windows venv cancellation stopped training and retained the last committed step.")
+
+
 def verify(root, home, *, legacy=False, sdk_loop=True):
     win = sys.platform == "win32"
     executable = root / ("EpochAtlas.exe" if win else "EpochAtlas")
@@ -176,7 +221,9 @@ def verify(root, home, *, legacy=False, sdk_loop=True):
                 with tempfile.TemporaryDirectory(prefix="training venv ") as folder:
                     subprocess.run([sys.executable, "-m", "venv", "--without-pip", folder],
                                    timeout=60, check=True)
-                    verify_sdk_loop(call, root, str(Path(folder) / "Scripts/python.exe"))
+                    interpreter = str(Path(folder) / "Scripts/python.exe")
+                    verify_sdk_loop(call, root, interpreter)
+                    verify_windows_cancel(call, root, interpreter)
     smoke = subprocess.run(
         [str(executable), *([] if win or os.getenv("DISPLAY") else ["--ozone-platform=headless"]), "--disable-gpu",
          "--user-data-dir=" + str(home / "profile"), "--smoke-test"],

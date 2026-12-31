@@ -64,6 +64,11 @@ if (mode === 'seed') {
     assert.equal(p.runs.length, 49)
     assert.equal(p.runs[0].status, 'running')
   }
+} else if (mode === 'register') {
+  const result = await ctx.dispatch('run.register', {
+    run: 'new-attempt', eventId: 'registration', compact: true,
+  })
+  assert.equal(result.id, 'new-attempt')
 } else if (mode === 'record') {
   for (let step = 50000; step < 50032; step++) {
     const result = await ctx.dispatch('run.metric', {
@@ -129,7 +134,7 @@ def benchmark(root, folder, label, *, desktop=False):
     if not seed.exists():
         run("seed", seed)
     run("verify", seed)  # Complete any upgrade outside the measured processes.
-    for mode in ("metadata", "record"):
+    for mode in ("metadata", "register", "record"):
         trials = []
         for _ in range(3):
             with tempfile.TemporaryDirectory(dir=folder) as tmp:

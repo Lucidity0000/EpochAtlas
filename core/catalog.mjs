@@ -167,6 +167,7 @@ export function open(home = defaultHome(), desktop) {
       read,
       metadata,
       edit,
+      editMetadata: (fn) => store.editMetadata(key, fn),
       event,
       dispatch,
       list,
@@ -222,7 +223,7 @@ export function open(home = defaultHome(), desktop) {
         .all(ctx.projectId)
         .map((r) => JSON.parse(r.data))
     if (action === 'project.update')
-      return edit((p) => {
+      return ctx.editMetadata((p) => {
         if (Object.hasOwn(a, 'name') && !a.name?.trim()) throw Error('Project name is required')
         if (a.metric && !p.metrics.some((m) => m.key === a.metric)) throw Error('Unknown metric')
         if (a.baseline && !p.runs.some((r) => r.id === a.baseline)) throw Error('Unknown baseline')
