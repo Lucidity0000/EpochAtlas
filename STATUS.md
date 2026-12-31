@@ -1,13 +1,14 @@
 # Verification and release status
 
-**EpochAtlas 1.0.0-rc.1** targets Windows x64 and Linux x64, including Ubuntu amd64. The deliverables are unsigned. Native installer qualification, hardware checks and live-service tests remain open. The included [specification](SPEC.md) defines the acceptance scenarios.
+**EpochAtlas 1.0.0-rc.1** targets Windows x64 and Linux x64, including Ubuntu amd64. The deliverables are unsigned. Native installer smoke tests passed on GitHub-hosted Windows and Ubuntu runners. Upgrades, hardware checks and live-service tests remain open. The included [specification](SPEC.md) defines the acceptance scenarios.
 
-## Evidence from the Linux build host
+## Verification results
 
 - On Debian 13 x64, the Node 24 test suite with `MLM_LOOPBACK_TESTS=1` passed all 103 tests, with no skipped tests. The installed dependency audit reported zero known vulnerabilities at build time.
 - Three headless Chromium workflows passed. They covered the desktop, chart selection and exports, report privacy and offline interaction, dataset registration, journal links and a real CPU checkpoint evaluation.
 - Packaging uses Electron 42.11.18 and checksums for both runtime archives. The Linux desktop smoke test checks the main view. The packaged CLI test creates a fresh project, runs the Python example, checks twenty observations and four complete checkpoints and scans its output.
-- The native installer workflow in `.github/workflows/native-install.yml` runs install, launch, train, uninstall and catalog-retention checks on fresh Windows and Ubuntu runners. Those native jobs have not run on this build host.
+- [Native installer checks for the tagged commit](https://github.com/Lucidity0000/EpochAtlas/actions/runs/52867469321) passed on `windows-latest` and `ubuntu-24.04`. Both runners installed the app, opened the desktop, ran a CPU training example and uninstalled the app. After removal, the SQLite catalog passed its integrity check and all four checkpoints remained on disk. Ubuntu used a virtual display.
+- The bundled copy of this document predates the hosted checks. The [current verification record](https://github.com/Lucidity0000/EpochAtlas/blob/main/STATUS.md) includes the results.
 
 | Acceptance scenarios | Evidence | Remaining qualification |
 | --- | --- | --- |
