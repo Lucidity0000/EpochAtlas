@@ -177,7 +177,107 @@ def check(page, tmp):
     hits.first.wait_for()
     page.keyboard.press("ArrowDown")
     assert hits.nth(1).get_attribute("aria-selected") == "true"
+    # Refining a search keeps the chosen category until the query is cleared.
+    page.locator(".scopes button").filter(has_text="File").click()
+    page.get_by_role("combobox", name="Search catalog").fill("R006")
+    hits.first.wait_for()
+    assert all("File" in item for item in hits.all_text_contents())
+    page.get_by_role("combobox", name="Search catalog").clear()
+    page.get_by_role("combobox", name="Search catalog").fill("R006")
+    hits.first.filter(has_text="Run").wait_for()
     page.keyboard.press("Escape")
+    check_editing(page, tmp)
+
+
+def check_editing(page, tmp):
+    def nav(name):
+        page.locator("nav").get_by_text(name, exact=True).click()
+    def button(name):
+        return page.get_by_role("button", name=name, exact=True).first
+
+    nav("Overview")
+    button("New run").click()
+    dialog = page.get_by_role("dialog", name="New run")
+    def field(name):
+        return dialog.locator(f'[name="{name}"]')
+    assert field("experiment").evaluate("el => el === document.activeElement")
+    values = {"experiment": "A draft", "cwd": str(tmp), "command": "python train.py",
+              "config": '{"partial":', "inputs": "labels.csv", "seeds": "12, 34"}
+    for key, value in values.items():
+        field(key).fill(value)
+    page.keyboard.press("Control+k")
+    assert dialog.is_visible()
+    for mode in ("Launch", "Register", "Propose", "Queue"):
+        dialog.get_by_role("button", name=mode, exact=True).click()
+        assert field("seeds").count() == int(mode == "Queue")
+        assert field("command").count() == int(mode in ("Queue", "Launch"))
+        assert field("experiment").input_value() == values["experiment"]
+    for key, value in values.items():
+        assert field(key).input_value() == value
+    page.keyboard.press("Escape")
+    assert button("New run").evaluate("el => el === document.activeElement")
+
+    nav("Runs")
+    page.get_by_label("Select R006").check()
+    select_all = page.get_by_label("Select all", exact=True)
+    select_all.check()
+    page.get_by_placeholder("Search runs, descriptions and tags…").fill("R004")
+    select_all.uncheck()
+    page.get_by_placeholder("Search runs, descriptions and tags…").clear()
+    assert not page.get_by_label("Select R004").is_checked()
+    assert page.get_by_label("Select R006").is_checked()
+    button("Clear selection").click()
+    assert page.locator("main").get_by_role("button", name="Compare", exact=True).is_disabled()
+
+    # A folder import exercises the actual project, scanner, and run table.
+    root = tmp / "training"
+    for name, value in [("alpha", 0.9), ("beta", 0.15)]:
+        folder = root / name
+        folder.mkdir(parents=True)
+        (folder / "metrics.csv").write_text(f"epoch,val_loss\n1,{value}\n")
+    page.locator(".brand").click()
+    button("Scan existing folders").click()
+    page.get_by_label("Project name").fill("long_project_name_" * 7)
+    button("Create and scan").click()
+    page.get_by_label("Training folder").fill(str(root))
+    assert not page.get_by_role("button", name="Browse", exact=True).count()
+    button("Preview scan").click()
+    page.get_by_text("2 of 2 runs selected", exact=True).wait_for()
+    button("Import selected runs").click()
+    sort = page.locator("th").get_by_text("Validation loss")
+    sort.click()
+    assert page.locator(".runName").all_text_contents() == ["beta", "alpha"]
+    sort.click()
+    assert page.locator(".runName").all_text_contents() == ["alpha", "beta"]
+    nav("Overview")
+    for width in (1260, 940, 390):
+        page.set_viewport_size({"width": width, "height": 800})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.set_viewport_size({"width": 1260, "height": 850})
+
+    # A failed refresh after a successful write must not invite a duplicate submission.
+    nav("Research journal")
+    button("New entry").click()
+    page.locator('dialog textarea[name="text"]').fill("Saved through a refresh failure")
+    writes = []
+    interrupted = False
+    def interrupt_read(route):
+        nonlocal interrupted
+        action = route.request.post_data_json["action"]
+        if action == "note":
+            writes.append(action)
+        if writes and not interrupted and action == "get":
+            interrupted = True
+            route.fulfill(content_type="application/json", body="{")
+        else:
+            route.fallback()
+    page.route("**/api", interrupt_read)
+    button("Save note").click()
+    page.get_by_text("Action completed. Retrying the catalog refresh…", exact=True).wait_for()
+    assert not page.get_by_role("dialog").count()
+    page.get_by_text("Saved through a refresh failure", exact=True).wait_for(timeout=10000)
+    page.unroute("**/api", interrupt_read)
+    assert interrupted and writes == ["note"]
 
 def main():
     with TemporaryDirectory() as tmp, sync_playwright() as runner:

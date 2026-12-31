@@ -94,7 +94,7 @@ export function Runs() {
       set({ ...view, ...d })
     },
     m = metric(p, view.metric)
-  const value = (r, k) => (k === 'metric' ? score(r, m) : r[k])
+  const value = (r, k) => (k === 'metric' ? score(r, m) : k === 'name' ? r.name || r.experiment : r[k])
   const columns = ['metric', ...filters, 'duration', 'gpuHours', 'vram', 'created', 'seed', 'tags']
   const runs = p.runs
     .filter(
@@ -118,13 +118,17 @@ export function Runs() {
           .toLowerCase()
           .includes(view.q.toLowerCase()),
     )
-    .sort(
-      (a, b) =>
-        (view.asc ? 1 : -1) *
-        String(value(a, view.sort) ?? '').localeCompare(String(value(b, view.sort) ?? ''), undefined, {
-          numeric: true,
-        }),
-    )
+    .sort((a, b) => {
+      const x = value(a, view.sort),
+        y = value(b, view.sort)
+      if (x == null || y == null) return Number(x == null) - Number(y == null)
+      const order =
+        finite(x) && finite(y) ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true })
+      return view.asc ? order : -order
+    })
+  const matches = new Set(runs.map((r) => r.id))
+  const chosen = new Set(selected)
+  const allSelected = matches.size > 0 && runs.every((r) => chosen.has(r.id))
   const save = () =>
     form('Save table view', [['name', 'Name', 'input', '', '', true]], (d) =>
       act('project.update', { views: [...(p.views || []), { ...view, ...d }] }),
@@ -264,11 +268,23 @@ export function Runs() {
         )}
         <div className="row wrap">
           <CheckBox
-            checked={runs.length > 0 && runs.every((r) => selected.includes(r.id))}
-            change={() => select(selected.length ? [] : runs.map((r) => r.id))}
+            checked={allSelected}
+            disabled={!matches.size}
+            change={() =>
+              select(
+                allSelected
+                  ? selected.filter((id) => !matches.has(id))
+                  : [...new Set([...selected, ...matches])],
+              )
+            }
           >
             Select all
           </CheckBox>
+          {!!selected.length && (
+            <button className="link" onClick={() => select([])}>
+              Clear selection
+            </button>
+          )}
           <div className="grow" />
           <Btn icon={GitCompare} disabled={!selected.length} onClick={() => go('Compare', selected)}>
             Compare
@@ -282,7 +298,7 @@ export function Runs() {
       {Object.entries(groups).map(([key, group]) => {
         const name = (k) => (k === 'metric' ? m.name : label(k))
         const sort = (k) => (
-          <button onClick={() => update({ sort: k, asc: !view.asc })}>
+          <button onClick={() => update({ sort: k, asc: view.sort !== k || !view.asc })}>
             {name(k)} {view.sort === k ? (view.asc ? '↑' : '↓') : ''}
           </button>
         )
@@ -313,7 +329,8 @@ export function Runs() {
                   [
                     <div className="row">
                       <CheckBox
-                        checked={selected.includes(r.id)}
+                        aria-label={'Select ' + r.id}
+                        checked={chosen.has(r.id)}
                         change={() => select(toggle(selected, r.id))}
                       />
                       <button title="Expand checkpoints" onClick={() => expand(toggle(expanded, r.id))}>
@@ -795,6 +812,7 @@ export function RunDetail() {
     [key, change] = useState(p.metric)
   if (!r) return <Empty>Run unavailable</Empty>
   const parent = p.runs.find((x) => x.id === r.parent),
+    remoteJob = p.remoteJobs?.find((j) => j.run === r.id),
     m = metric(p, key),
     growth = forecast(r)
   const q = { runs: [r.id], metrics: [key], x: r.points.some((pt) => pt.epoch != null) ? 'epoch' : 'step' }
@@ -898,13 +916,18 @@ export function RunDetail() {
             >
               Record observation
             </Btn>
-            {!r.job && <Btn onClick={() => act('run.finalize', { run: r.id })}>Mark complete</Btn>}
-            <Btn
-              disabled={!!r.cancelRequested}
-              onClick={() => act(r.job ? 'run.cancel' : 'run.interrupt', { run: r.id })}
-            >
-              {r.job ? 'Cancel command' : 'Mark interrupted'}
-            </Btn>
+            {remoteJob ? (
+              <Btn onClick={() => go('Queue', { remoteJob: remoteJob.id })}>View scheduler job</Btn>
+            ) : r.job ? (
+              <Btn disabled={!!r.cancelRequested} onClick={() => act('run.cancel', { run: r.id })}>
+                Cancel command
+              </Btn>
+            ) : (
+              <>
+                <Btn onClick={() => act('run.finalize', { run: r.id })}>Mark complete</Btn>
+                <Btn onClick={() => act('run.interrupt', { run: r.id })}>Mark interrupted</Btn>
+              </>
+            )}
           </div>
         )}
       </Card>
@@ -1165,6 +1188,22 @@ export function RunForm() {
     go,
   } = useApp()
   const [mode, change] = useState(draft ? 'Approve' : config ? 'Propose' : 'Queue')
+  const form = useRef()
+  const [saved, remember] = useState({})
+  function chooseMode(next) {
+    if (next === mode || form.current.ariaBusy === 'true') return
+    // Keep the fields that unmount when changing modes. Only mounted fields
+    // are submitted, so a hidden batch of seeds can never start extra runs.
+    const data = new FormData(form.current)
+    if (command)
+      remember({
+        cwd: data.get('cwd'),
+        command: data.get('command'),
+        inputs: data.get('inputs'),
+        seeds: data.get('seeds') ?? saved.seeds,
+      })
+    change(next)
+  }
   const command = ['Queue', 'Launch', 'Approve'].includes(mode)
   const restore = c?.files.some((f) => f.status === 'drive')
   const fields = [
@@ -1192,12 +1231,12 @@ export function RunForm() {
       : []),
     ...(command
       ? [
-          ['cwd', 'Working directory', 'path', draft?.cwd || r?.root || '', null, true],
+          ['cwd', 'Working directory', 'path', saved.cwd ?? draft?.cwd ?? r?.root ?? '', null, true],
           [
             'command',
             'Command and arguments',
             'input',
-            draft?.command || r?.command || '',
+            saved.command ?? draft?.command ?? r?.command ?? '',
             'python train.py --output {output}',
             true,
           ],
@@ -1205,11 +1244,19 @@ export function RunForm() {
             'inputs',
             'Required input paths',
             'tags',
-            draft?.inputs?.map((i) => i.path || i).join(', '),
+            saved.inputs ?? draft?.inputs?.map((i) => i.path || i).join(', '),
             'Comma-separated',
           ],
           ...(mode === 'Queue'
-            ? [['seeds', 'Matched seeds · optional, replaces single seed', 'tags', '', '11, 22, 33']]
+            ? [
+                [
+                  'seeds',
+                  'Matched seeds · optional, replaces single seed',
+                  'tags',
+                  saved.seeds || '',
+                  '11, 22, 33',
+                ],
+              ]
             : []),
         ]
       : []),
@@ -1234,7 +1281,7 @@ export function RunForm() {
       title={c ? 'Branch from ' + c.id : r ? 'Clone ' + r.id : draft ? 'Review draft' : 'New run'}
       close={close}
     >
-      {!draft && <Tabs values={['Queue', 'Launch', 'Register', 'Propose']} value={mode} set={change} />}
+      {!draft && <Tabs values={['Queue', 'Launch', 'Register', 'Propose']} value={mode} set={chooseMode} />}
       <p className="muted small">
         {
           {
@@ -1249,7 +1296,7 @@ export function RunForm() {
         }
       </p>
       <Form
-        key={mode}
+        ref={form}
         fields={fields}
         submit={mode === 'Launch' ? 'Launch command' : mode === 'Queue' ? 'Add to queue' : mode}
         save={async (data) => {

@@ -1,4 +1,5 @@
 import { calculate, metric } from './analytics.mjs'
+import { validMetricKey } from './measurements.mjs'
 const symbols = (expr) => [...new Set(expr.match(/[A-Za-z_]\w*/g) || [])]
 export function plan(metrics) {
   const byName = new Map(metrics.map((m) => [m.key, m]))
@@ -51,8 +52,12 @@ export function saveMetric(p, a, actor) {
   if (!Number.isInteger(a.precision ?? 3) || (a.precision ?? 3) < 0 || (a.precision ?? 3) > 10)
     throw Error('Precision must be an integer from 0 to 10')
   const prior = p.metrics.find((m) => m.key === a.key)
-  if ((!prior && !/^[a-zA-Z_]\w*$/.test(a.key)) || !a.key || Object.hasOwn(Object.prototype, a.key))
-    throw Error('Choose a stable key such as val_accuracy')
+  if (
+    (!prior && (!validMetricKey(a.key) || !/^[a-zA-Z_]\w*$/.test(a.key))) ||
+    !a.key ||
+    Object.hasOwn(Object.prototype, a.key)
+  )
+    throw Error('Choose a stable key up to 160 characters such as val_accuracy')
   const item = { ...metric(p, a.key) }
   for (const k of [
     'name',
@@ -78,6 +83,13 @@ export function saveMetric(p, a, actor) {
   if (!item.name?.trim() || !['min', 'max'].includes(item.direction))
     throw Error('Name and direction are required')
   item.version = (prior?.version || 0) + 1
+  // Imported runs can already use the next version for a different
+  // definition. Editing the local display must preserve that distinction.
+  if (!item.formula) {
+    const versions = new Set(p.runs.map((r) => r.metricVersions?.[item.key]))
+    while (Number.isSafeInteger(item.version) && versions.has(item.version)) item.version++
+  }
+  if (!Number.isSafeInteger(item.version)) throw Error('Invalid metric version')
   item.source = isEvaluationMetric(p, prior) ? 'Evaluation' : actor
   if (prior) (p.metricHistory ??= []).push(prior)
   p.metrics = prior ? p.metrics.map((m) => (m === prior ? item : m)) : [...p.metrics, item]
@@ -86,7 +98,8 @@ export function saveMetric(p, a, actor) {
     if (item.formula && prior?.group !== item.group && prior?.formula)
       for (const pt of r.points) delete pt.values[item.key]
     if (order.length) derive(r, order)
-    if (!item.formula) (r.metricVersions ??= {})[item.key] = item.version
+    if (!item.formula && (r.metricVersions?.[item.key] ?? 1) === (prior?.version ?? 1))
+      (r.metricVersions ??= {})[item.key] = item.version
   }
   return item
 }

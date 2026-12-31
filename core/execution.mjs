@@ -1,6 +1,5 @@
 import fs from 'node:fs'
 import { validMetricKey, validMetricValue } from './measurements.mjs'
-import { remoteAction, serviceRemote } from './remote.mjs'
 import { referenceAction, prepareEnvironment } from './reproduction.mjs'
 import { score, metric as definition } from './analytics.mjs'
 import fsp from 'node:fs/promises'
@@ -283,6 +282,20 @@ function finish(p, r, status, a = {}) {
   warn(p, r, status, r.name + ' ' + status + (r.error ? ' · ' + r.error : ''))
 }
 
+// The last scheduler page and the attempt must commit together. Older clients
+// could have saved the close receipt just before losing the link update.
+export function finishScheduled(p, r, link, data) {
+  const eventId = 'close:' + link.id
+  if (r.receipts?.some((e) => e.id === eventId)) return
+  finish(p, r, data.status, {
+    error: data.error,
+    gpuHours: data.gpuHours,
+    transferStatus: data.transferStatus || 'Received',
+    exit: data.exit,
+  })
+  receipt(r, { eventId }, 'run.' + data.status)
+}
+
 async function checkpoint(ctx, a) {
   const p = ctx.read()
   const r = run(p, who(a))
@@ -536,6 +549,14 @@ function rootFor(ctx, id) {
   if (!/^[a-f0-9-]{36}$/.test(id)) throw Error('Invalid job directory')
   return path.resolve(ctx.home, 'jobs', id)
 }
+
+// Only a fresh, exclusively created directory can be removed on failure.
+// Release the cleanup once the catalog or the running process owns its files.
+async function stagedDirectory(dir, cleanup) {
+  await fsp.mkdir(dir, { mode: 0o700 })
+  cleanup.defer(() => fsp.rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(unused))
+}
+
 const draftFields = [...properties, 'cwd', 'bytes', 'gpuHours', 'inputs', 'maxSeconds']
 function proposal(ctx, a) {
   const cmd = a.command ? argv(a.command) : []
@@ -632,7 +653,8 @@ async function prepare(ctx, a, direct) {
   const id = randomUUID(),
     dir = rootFor(ctx, id)
   await fsp.mkdir(path.dirname(dir), { recursive: true, mode: 0o700 })
-  await fsp.mkdir(dir, { mode: 0o700 })
+  await using cleanup = new AsyncDisposableStack()
+  await stagedDirectory(dir, cleanup)
   const output = path.join(dir, 'output')
   const deps = await dependencies(ctx, p, { ...a, cwd })
   const capture = await snapshot(cwd, path.join(dir, 'source'), ctx.home).catch((error) => {
@@ -683,6 +705,7 @@ async function prepare(ctx, a, direct) {
     project.jobs.unshift(j)
     return j
   })
+  if (result.id === id) cleanup.move()
   return result
 }
 
@@ -698,7 +721,7 @@ async function verifyInputs(j) {
   }
 }
 
-async function stage(ctx, j) {
+async function stage(ctx, j, cleanup) {
   const dir = rootFor(ctx, j.id)
   if (
     j.machine !== os.hostname() ||
@@ -708,7 +731,7 @@ async function stage(ctx, j) {
     throw Error('This job belongs to a different workspace')
   const work = path.join(dir, 'work-' + randomUUID())
   if (!j.direct) {
-    await fsp.mkdir(work, { mode: 0o700 })
+    await stagedDirectory(work, cleanup)
     for (const item of j.manifest.files) {
       if (path.isAbsolute(item.path) || item.path.split(/[\\/]/).includes('..'))
         throw Error('Invalid snapshot path')
@@ -995,7 +1018,8 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batch
   })
   let child, log
   try {
-    const cwd = await stage(ctx, j)
+    await using cleanup = new AsyncDisposableStack()
+    const cwd = await stage(ctx, j, cleanup)
     const command = substitute(j, rawCommand || j.argv, cwd)
     const hardware = machine()
     const telemetry = await sample(path.dirname(j.output))
@@ -1055,6 +1079,7 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batch
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       })
+      cleanup.move()
       Object.assign(r, {
         started: now(),
         status: 'running',
@@ -1173,7 +1198,7 @@ function reconcile(ctx) {
 
 export async function handle(ctx, action, a = {}) {
   if (action.startsWith('queue.remote.') || action.startsWith('queue.webhook.'))
-    return remoteAction(ctx, action, a)
+    return (await import('./remote.mjs')).remoteAction(ctx, action, a)
   if (action.startsWith('run.reference.')) return referenceAction(ctx, action, a)
   if (action === 'queue.environment') return prepareEnvironment(ctx, a)
   if (action === 'queue.repeat') return repeat(ctx, a)
@@ -1213,7 +1238,7 @@ export async function handle(ctx, action, a = {}) {
     case 'run.interrupt':
       return mutateRun(ctx, a, action, (p, r) => {
         if (r.job) throw Error('Only the command recorder can finalize a managed launch')
-        if (p.remoteJobs?.some((j) => j.run === r.id) && !ctx.human)
+        if (p.remoteJobs?.some((j) => j.run === r.id))
           throw Error('Linked scheduler attempts are reconciled by the scheduler')
         finish(
           p,
@@ -1374,7 +1399,8 @@ async function repeat(ctx, a, template) {
   }
   const id = randomUUID(),
     dir = rootFor(ctx, id)
-  await fsp.mkdir(dir, { mode: 0o700 })
+  await using cleanup = new AsyncDisposableStack()
+  await stagedDirectory(dir, cleanup)
   await fsp.mkdir(path.join(dir, 'source'), { mode: 0o700 })
   for (const item of source.manifest.files) {
     if (path.isAbsolute(item.path) || item.path.split(/[\\/]/).includes('..'))
@@ -1415,7 +1441,7 @@ async function repeat(ctx, a, template) {
       throw Error('Supply a configuration object')
     delete j.verification
   }
-  return ctx.edit((project) => {
+  const result = ctx.edit((project) => {
     const r = register(project, ctx, { ...j, id: undefined, host: undefined, remoteId: undefined }, 'queued')
     Object.assign(r, {
       root: j.cwd,
@@ -1431,6 +1457,8 @@ async function repeat(ctx, a, template) {
     project.jobs.unshift(j)
     return j
   })
+  cleanup.move()
+  return result
 }
 
 // Automation applies to an exact reviewed set. A proposal arriving tomorrow cannot
@@ -1590,7 +1618,8 @@ export function startExecution(ctx) {
       if (closed) return
       if (!remote && (p.scheduler || p.webhook)) {
         remote = true
-        serviceRemote(ctx)
+        import('./remote.mjs')
+          .then(({ serviceRemote }) => serviceRemote(ctx))
           .catch((e) => {
             if (!closed) ctx.event('scheduler.service', p.id, { outcome: 'error', message: scrub(e.message) })
           })

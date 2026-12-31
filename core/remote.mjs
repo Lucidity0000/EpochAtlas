@@ -2,6 +2,7 @@
 // An encrypted credential survives restart only when the OS vault is available.
 import { randomUUID } from 'node:crypto'
 import { canonical } from './analytics.mjs'
+import { finishScheduled } from './execution.mjs'
 import { digest, sanitized, scrub } from './recorder.mjs'
 const credentials = new Map()
 const now = () => new Date().toISOString()
@@ -342,37 +343,32 @@ async function poll(ctx, id, send, auto = false) {
   const route = slurm
     ? '/job/' + resource
     : '/jobs/' + resource + '?cursor=' + encodeURIComponent(link.cursor || '')
+  // Manual and background polls can overlap. Ignore a superseded response
+  // before it can append measurements, advance the cursor or report an error.
+  const outdated = (p, row) =>
+    p.scheduler?.id !== c.id || !row || terminal.includes(row.status) || row.cursor !== link.cursor
   try {
     const result = await request(ctx, c, route, 'GET', null, send)
+    const latest = ctx.read()
+    const current = latest.remoteJobs?.find((j) => j.id === id)
+    if (outdated(latest, current)) return current || link
     const data = slurm ? normalizeSlurm(result, link) : result
     need([...terminal, 'running', 'queued', 'submitted'].includes(data.status), 'Unknown scheduler state')
     need(
       !data.cursor || (typeof data.cursor === 'string' && data.cursor.length < 2048),
       'Invalid scheduler cursor',
     )
-    if (ctx.read().scheduler?.id !== c.id) return link
     await applyEvents(ctx, link, data)
     const ended = terminal.includes(data.status) && !data.more
-    const status = ended ? data.status : data.more ? 'running' : data.status
-    if (ended)
-      await ctx.dispatch(
-        data.status === 'completed'
-          ? 'run.finalize'
-          : data.status === 'failed'
-            ? 'run.fail'
-            : 'run.interrupt',
-        {
-          run: link.run,
-          eventId: 'close:' + link.id,
-          error: data.error,
-          gpuHours: data.gpuHours,
-          transferStatus: data.transferStatus || 'Received',
-          exit: data.exit,
-        },
-      )
+    const status = data.more ? 'running' : data.status
     return ctx.edit((p) => {
       const row = p.remoteJobs.find((j) => j.id === id)
-      if (terminal.includes(row.status) || row.cursor !== link.cursor) return row
+      if (outdated(p, row)) return row || link
+      const r = p.runs.find((r) => r.id === link.run)
+      if (ended) {
+        finishScheduled(p, r, row, data)
+        ctx.event('run.' + status, r.id, { outcome: 'ok' })
+      }
       Object.assign(row, {
         status,
         lastPoll: now(),
@@ -381,7 +377,6 @@ async function poll(ctx, id, send, auto = false) {
         nextPoll: Date.now() + (data.more ? 0 : c.interval * 1000),
         failures: 0,
       })
-      const r = p.runs.find((r) => r.id === link.run)
       if (data.host && typeof data.host === 'string') {
         r.executionHost = scrub(data.host)
         r.location = r.executionHost
@@ -389,14 +384,13 @@ async function poll(ctx, id, send, auto = false) {
       if (data.environment && typeof data.environment === 'string') r.environment = scrub(data.environment)
       if (data.transferStatus) r.transferStatus = scrub(data.transferStatus)
       if (data.results) r.remoteResults = sanitized(data.results)
-      if (status === 'canceled' && r.status === 'interrupted') r.status = 'canceled'
       if (!ended) r.heartbeat = now()
       return row
     })
   } catch (e) {
     ctx.edit((p) => {
       const row = p.remoteJobs.find((j) => j.id === id)
-      if (!row || terminal.includes(row.status)) return
+      if (outdated(p, row)) return
       row.error = scrub(e.message)
       row.failures = (row.failures || 0) + 1
       row.nextPoll = Date.now() + 1000 * Math.min(3600, c.interval * 2 ** Math.min(row.failures, 8))
@@ -440,6 +434,7 @@ export async function remoteAction(ctx, action, a, send = fetch) {
         c && job && c.namespace === job.namespace && a.confirm === true,
         'Review the linked job before requesting cancellation',
       )
+      need(!terminal.includes(job.status), 'This scheduler job has already ended')
       await request(
         ctx,
         c,

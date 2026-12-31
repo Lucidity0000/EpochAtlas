@@ -95,6 +95,27 @@ test('Metadata sync preserves SDK metric keys containing slashes and their defin
   assert.ok(replica.metrics.some((m) => m.key === 'val/loss'))
 })
 
+test('Sync cannot silently replace an incoming score with a local calculated metric', async (t) => {
+  const { a, b, link, record } = await fixture(t)
+  await record('training', ['cp'])
+  await a.dispatch('metric', { key: 'score', name: 'Score', formula: 'val_accuracy - 10' })
+  await link()
+  assert.equal(b.read().runs[0].points[0].values.score, 76)
+  // Sending the original calculated values back with an unrelated edit is safe.
+  await b.dispatch('project.update', { objective: 'Reviewed on replica' })
+  await b.dispatch('drive.sync.now')
+  await a.dispatch('drive.sync.now')
+  assert.equal(a.read().objective, 'Reviewed on replica')
+  const run = 'new-attempt'
+  await b.dispatch('run.register', { run })
+  await b.dispatch('run.metric', { run, values: { val_accuracy: 80, score: 99 } })
+  await b.dispatch('run.finalize', { run })
+  await b.dispatch('drive.sync.now')
+  await assert.rejects(a.dispatch('drive.sync.now'), /score.*formula/i)
+  assert.equal(a.read().runs.length, 1)
+  assert.equal(b.read().runs.find((r) => r.id === run).points[0].values.score, 99)
+})
+
 test('Metadata sync keeps a test-split observation out of a validation ranking', async (t) => {
   const { a, b, link } = await fixture(t)
   for (const [run, split, accuracy] of [

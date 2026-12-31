@@ -135,7 +135,7 @@ export function SearchView() {
           aria-controls="catalogHits"
           aria-activedescendant={items.length ? 'hit-' + index : undefined}
           onKeyDown={navigate}
-          onChange={(e) => change(e.target.value, '')}
+          onChange={(e) => change(e.target.value, e.target.value.trim() ? kind : '')}
           placeholder="Run ID, checkpoint, file, brief, metric or setting…"
         />
       </div>

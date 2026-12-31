@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   ArrowUpRight,
   Bot,
@@ -356,7 +356,7 @@ export function Queue() {
       <Title
         name="Queue"
         subtitle={
-          p.jobs.filter((j) => j.status === 'running').length +
+          p.jobs.filter((j) => ['starting', 'running'].includes(j.status)).length +
           ' of ' +
           slots +
           ' local slots in use · ' +
@@ -1093,7 +1093,7 @@ function BatchControls() {
   const waiting = p.jobs
     .filter((j) => j.status === 'queued' && !j.direct && j.approvalHash && !j.batchId)
     .reverse()
-  const pending = p.jobs.filter((j) => j.status === 'queued' && j.batchId)
+  const pending = p.jobs.filter((j) => ['queued', 'starting'].includes(j.status) && j.batchId)
   if (!waiting.length && !pending.length) return null
   const review = () =>
     form(
@@ -1134,7 +1134,7 @@ function BatchControls() {
         </p>
       </div>
       {!!pending.length && (
-        <Btn onClick={() => act('queue.pause', {}, 'Waiting jobs paused. Running jobs continue.')}>
+        <Btn onClick={() => act('queue.pause', {}, 'Automatic starts paused. Running jobs continue.')}>
           Pause starts
         </Btn>
       )}
@@ -1297,7 +1297,12 @@ function ExecutionTools() {
   )
 }
 function RemoteCompute() {
-  const { p, form, act, call, show } = useApp()
+  const { p, param, form, act, call, show } = useApp()
+  const match = useRef()
+  useEffect(() => {
+    match.current?.focus({ preventScroll: true })
+    match.current?.scrollIntoView({ block: 'center' })
+  }, [param?.remoteJob])
   const s = p.scheduler
   const connect = () =>
     form(
@@ -1462,6 +1467,7 @@ function RemoteCompute() {
                 <div className="row">
                   <button
                     className="link"
+                    ref={param?.remoteJob === j.id ? match : undefined}
                     onClick={() =>
                       show({
                         type: 'json',

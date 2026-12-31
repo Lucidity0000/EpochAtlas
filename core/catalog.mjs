@@ -11,6 +11,7 @@ import fs from 'node:fs'
 import { example, project, now, id } from './example.mjs'
 import {
   best,
+  projectBrief,
   compare,
   compareCheckpoints,
   metric,
@@ -348,11 +349,15 @@ export function open(home = defaultHome(), desktop) {
           evidence,
         }
         if (typeof entry.text !== 'string' || !entry.text.trim()) throw Error('Write a note first')
+        const revisingBrief = prior && projectBrief(p) === prior
         p.notes.push(entry)
-        if (
-          (ctx.human && (a.featured || (prior && (p.featured === prior.id || p.brief === prior.text)))) ||
-          !p.brief
-        ) {
+        if (ctx.human && a.featured === false) {
+          if (revisingBrief) {
+            p.brief = ''
+            p.next = ''
+            delete p.featured
+          }
+        } else if ((ctx.human && (a.featured || revisingBrief)) || !p.brief) {
           p.brief = entry.text
           p.next = entry.next || ''
           p.featured = entry.id

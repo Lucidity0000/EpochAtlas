@@ -7,6 +7,7 @@ import { open } from '../core/catalog.mjs'
 import { project } from '../core/example.mjs'
 import {
   best,
+  calculate,
   checkpointScores,
   compare,
   compareCheckpoints,
@@ -79,6 +80,74 @@ test('Quick Plot cannot form a confidence interval from one validation and one t
     .filter((row) => row.n != null && row.n >= 2)
     .map(({ run, n, mean, lower, upper }) => ({ run, n, mean, lower, upper }))
   assert.deepEqual(estimates, [])
+})
+
+test('Last N checks the same usable measurements it scores for the baseline and candidate', () => {
+  const { p, q } = mismatchedSplit()
+  for (const r of p.runs) {
+    r.checkpoints.push({ id: r.id + '-cp', epoch: 1 })
+    r.points.push(
+      { epoch: 1, values: { val_accuracy: 93 } },
+      { epoch: 1, split: 'test', values: { val_accuracy: 95 }, stale: true },
+      { epoch: 1, split: 'test', values: { val_accuracy: 'NaN' } },
+    )
+  }
+  for (const baseline of q.runs) {
+    assert.equal(compare(p, q.runs, baseline)[1].comparable, false)
+    assert.ok(compare(p, q.runs, baseline, p.metric, 1).every((d) => d.comparable && d.value === 93))
+    const ids = ['A-cp', 'B-cp']
+    const rows = compareCheckpoints(p, ids, baseline + '-cp', p.metric, 1)
+    assert.ok(rows.every((d) => d.comparable && d.value === 93))
+  }
+})
+
+test('Changing display settings cannot make different imported measurement versions comparable', () => {
+  const { p, q } = mismatchedSplit()
+  const [a, b] = p.runs
+  b.points[0].split = b.split
+  b.metricVersions = { val_accuracy: 2 }
+  const versionWarning = () => compare(p, q.runs)[1].warnings
+  assert.deepEqual(versionWarning(), ['metric version mismatch'])
+  for (const precision of [2, 3]) {
+    const edited = saveMetric(p, { key: p.metric, precision }, 'Reviewer')
+    assert.equal(a.metricVersions[p.metric], edited.version)
+    assert.equal(b.metricVersions[p.metric], 2)
+    assert.deepEqual(versionWarning(), ['metric version mismatch'])
+    assert.ok(plotRows(p, { ...q, band: 'ci' }).every((d) => d.n === null))
+  }
+})
+
+test('An invalid intermediate formula result cannot become a finite score', () => {
+  assert.equal(calculate('1 / (a / b)', { a: 2, b: 0 }), null)
+  assert.equal(calculate('1 / (a * a)', { a: Number.MAX_VALUE }), null)
+  assert.equal(calculate('1 / (a / b)', { a: 2, b: 6 }), 3)
+  assert.throws(() => calculate('1 / (a / b) +', { a: 2, b: 0 }))
+})
+
+test('New metric keys must be recordable while existing tracker paths stay editable', () => {
+  const p = project('Metric editor')
+  for (const key of ['prototype', 'a'.repeat(161)]) {
+    assert.throws(() => saveMetric(p, { key, name: 'Score' }, 'Reviewer'), /stable key/)
+  }
+  p.metrics.push({ key: 'val/loss', name: 'Loss', direction: 'min', version: 1 })
+  assert.equal(saveMetric(p, { key: 'val/loss', precision: 2 }, 'Reviewer').precision, 2)
+})
+
+test('Scatter plots use the selected numeric metric even when its name matches observation metadata', () => {
+  const { p, q } = mismatchedSplit()
+  const [a, b] = p.runs
+  a.points[0].id = 'observation-1'
+  a.points[0].values.id = 10
+  b.points[0].id = 99
+  const rows = plotRows(p, { ...q, x: 'id', kind: 'scatter' })
+  assert.deepEqual(
+    rows.map((d) => d.x),
+    [10, null],
+  )
+  assert.deepEqual(
+    rows.map((d) => d.plotted),
+    [90, null],
+  )
 })
 
 test('Best checkpoint agrees with Compare when a checkpoint has repeated measurements', () => {
