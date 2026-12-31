@@ -1,0 +1,224 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { hostname, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { test } from 'node:test'
+import { deflateRawSync } from 'node:zlib'
+import { open } from '../core/catalog.mjs'
+import { example } from '../core/example.mjs'
+import { digest, processStamp } from '../core/recorder.mjs'
+
+// Reproduce the on-disk schema used by previous Windows installers without
+// requiring a checkout of an old build or writing to the operator's catalog.
+function legacy(t, change = () => {}) {
+  const home = mkdtempSync(join(tmpdir(), 'epochatlas upgrade Δ '))
+  const file = join(home, 'catalog.sqlite')
+  const db = new DatabaseSync(file)
+  const handles = [db]
+  t.after(() => {
+    for (const handle of handles.reverse()) handle.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+  db.exec(`
+    CREATE TABLE projects(id TEXT PRIMARY KEY,data TEXT NOT NULL,summary TEXT,revision INTEGER NOT NULL);
+    CREATE TABLE audit(id TEXT PRIMARY KEY,project TEXT,data TEXT NOT NULL);
+    CREATE TABLE preferences(id INTEGER PRIMARY KEY,data TEXT NOT NULL);
+    CREATE TABLE migrations(version INTEGER PRIMARY KEY,created TEXT,backup TEXT);
+    CREATE TABLE series(project TEXT NOT NULL REFERENCES projects(id),stream TEXT NOT NULL,block INTEGER NOT NULL,
+      count INTEGER NOT NULL,digest TEXT NOT NULL,content BLOB NOT NULL,PRIMARY KEY(project,stream,block)) WITHOUT ROWID;
+    PRAGMA user_version=2;
+  `)
+  const p = example()
+  const r = p.runs[0]
+  r.logs = 'loss ↘\rstep 1\n'
+  r.telemetry = [{ time: r.created, host: 'local', cpu: 12 }]
+  r.receipts = Array.from({ length: 2050 }, (_, i) => ({
+    id: 'event-' + i,
+    time: r.created,
+    action: 'run.metric',
+  }))
+  Object.assign(p.runs[1], { logs: '', telemetry: [], receipts: [] })
+  p.plots = [{ id: 'test', frozen: [{ value: 0.25 }] }, { id: 'empty', frozen: [] }, { id: 'live' }]
+  change(p)
+  const original = JSON.parse(JSON.stringify(p))
+  db.prepare("INSERT INTO projects VALUES(?,'{}','{}',7)").run(p.id)
+  const block = db.prepare('INSERT INTO series VALUES(?,?,?,?,?,?)')
+  for (const [field, kind, items] of [
+    ['points', 'run', p.runs],
+    ['frozen', 'plot', p.plots],
+  ]) {
+    for (const item of items) {
+      if (item.frozen) item.frozenSnapshot = true
+      const rows = item[field] || []
+      item[field + 'Length'] = rows.length
+      if (rows.length) {
+        const raw = JSON.stringify(rows)
+        block.run(p.id, JSON.stringify([kind, item.id]), 0, rows.length, digest(raw), deflateRawSync(raw))
+      }
+      delete item[field]
+    }
+  }
+  db.prepare('UPDATE projects SET data=? WHERE id=?').run(JSON.stringify(p), p.id)
+  const connect = () => {
+    const catalog = open(home)
+    handles.push(catalog)
+    return catalog.context(p.id)
+  }
+  const data = () => JSON.parse(db.prepare('SELECT data FROM projects').get().data)
+  return { connect, db, data, original, handles }
+}
+
+test('Schema 2 upgrade backs up inline history, preserves exact receipts and protects against old writers', async (t) => {
+  const { db, data, original, handles, connect } = legacy(t)
+  const before = data()
+  const measurements = db.prepare(
+    'SELECT stream,digest FROM series WHERE stream LIKE \'["run",%\' ORDER BY stream',
+  )
+  const digests = measurements.all()
+  const ctx = connect()
+  const check = await ctx.dispatch('catalog.check')
+  assert.equal(check.schema, 3)
+  const backup = new DatabaseSync(check.migrations.at(-1).backup, { readOnly: true })
+  handles.push(backup)
+  assert.equal(backup.prepare('PRAGMA user_version').get().user_version, 2)
+  assert.deepEqual(JSON.parse(backup.prepare('SELECT data FROM projects').get().data), before)
+  assert.deepEqual(ctx.read(), original)
+  assert.deepEqual(measurements.all(), digests)
+  const after = data().runs[0]
+  assert.equal(after.receiptsLength, 2050)
+  assert.equal(after.telemetryLength, 1)
+  assert.equal(after.logsLength, 1)
+  for (const field of ['logs', 'telemetry', 'receipts']) {
+    assert.ok(!Object.hasOwn(after, field))
+    assert.ok(!Object.hasOwn(ctx.metadata().runs[0], field))
+  }
+  assert.throws(
+    () => db.prepare("UPDATE projects SET data=?,summary='{}'").run(JSON.stringify(before)),
+    /upgraded/,
+  )
+  const revision = ctx.list()[0].revision
+  const other = connect()
+  for (const eventId of ['event-0', 'event-1024', 'event-2049']) {
+    const replay = await other.dispatch('run.metric', {
+      run: 'R005',
+      compact: true,
+      eventId,
+      values: { x: 1 },
+    })
+    assert.equal(replay.id, 'R004')
+  }
+  assert.equal(ctx.list()[0].revision, revision)
+  assert.deepEqual(ctx.read(), original)
+})
+
+test('An interrupted upgrade keeps the older schema and inline records usable', (t) => {
+  const { db, data, connect } = legacy(t)
+  const before = data()
+  db.exec("UPDATE series SET digest='invalid' WHERE block=0")
+  assert.throws(connect, /integrity/)
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2)
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='run_events'").get(), undefined)
+  assert.deepEqual(data(), before)
+})
+
+test(
+  'A running managed recorder prevents migration of its catalog',
+  { skip: !processStamp(process.pid) },
+  (t) => {
+    const { db, connect } = legacy(t, (p) => {
+      p.jobs.push({
+        status: 'starting',
+        recorder: {
+          host: hostname(),
+          pid: process.pid,
+          processStamp: processStamp(process.pid),
+        },
+      })
+    })
+    assert.throws(connect, /Finish active managed commands/)
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2)
+  },
+)
+
+test('Changed diagnostics, rejected batches, corrections and run removal preserve exactly the right records', async (t) => {
+  const { db, connect, original } = legacy(t)
+  const ctx = connect()
+  const writer = connect()
+  const pinned = ctx.readRun('R004')
+  const event = { run: 'R004', compact: true, eventId: 'retry-Δ' }
+  await assert.rejects(
+    writer.dispatch('run.metric', {
+      ...event,
+      observations: [
+        { logs: 'rejected', telemetry: { cpu: 9 }, values: { val_loss: 2 } },
+        { values: { val_loss: 'oops' } },
+      ],
+    }),
+    /numbers/,
+  )
+  assert.deepEqual(ctx.read(), original)
+  const row = { ...event, logs: 'next\n', telemetry: { cpu: 10 }, values: { val_loss: 'NaN' } }
+  const reply = await writer.dispatch('run.metric', row)
+  assert.deepEqual(await ctx.dispatch('run.metric', row), reply)
+  await ctx.dispatch('correct', { run: 'R004', brief: 'Saved' })
+  const latest = await ctx.dispatch('run.status', { run: 'R004' })
+  assert.equal(latest.receipts.length, 2051)
+  assert.equal(latest.receipts.at(-1).id, event.eventId)
+  assert.equal(latest.logs, original.runs[0].logs + 'next\n')
+  assert.equal(latest.telemetry.length, 2)
+  const alert = ctx.metadata().alerts[0]
+  assert.equal(alert.logs, latest.logs)
+  assert.deepEqual(alert.telemetry, latest.telemetry)
+  assert.deepEqual(pinned, original.runs[0])
+  ctx.edit((p) => {
+    p.runs[0].receipts.splice(1, 1)
+    delete p.runs[0].logs
+    p.runs[0].telemetry = []
+  })
+  assert.equal(ctx.receipt('event-1'), undefined)
+  assert.equal(ctx.readRun('R004').logs, undefined)
+  assert.deepEqual(ctx.readRun('R004').telemetry, [])
+  ctx.edit((p) => p.runs.shift())
+  assert.equal(db.prepare('SELECT count(*) AS n FROM run_events').get().n, 0)
+  assert.equal((await ctx.dispatch('catalog.check')).result, 'ok')
+})
+
+test('Unrelated histories stay off the compact path, and integrity checks detect missing receipts or bad logs', async (t) => {
+  const { db, connect } = legacy(t)
+  const ctx = connect()
+  const stream = JSON.stringify(['logs', 'R004'])
+  const sha = db.prepare('SELECT digest FROM series WHERE stream=?').get(stream).digest
+  const overwrite = db.prepare('UPDATE series SET digest=? WHERE stream=?')
+  overwrite.run('invalid', stream)
+  const event = { run: 'R005', compact: true, values: { val_loss: 0.1 }, eventId: 'other' }
+  await ctx.dispatch('run.metric', event)
+  assert.equal(ctx.readRun('R005').receipts.length, 1)
+  const wire = JSON.parse([...ctx.snapshot([], { detailRun: null, metadataOnly: true }).json()].join(''))
+  assert.ok(wire.project.runs[0].diagnosticsDeferred)
+  assert.throws(() => ctx.readRun('R004').logs, /integrity/)
+  await assert.rejects(ctx.dispatch('catalog.check'), /integrity/)
+  overwrite.run(sha, stream)
+  db.exec("DELETE FROM run_events WHERE run='R004' AND position=100")
+  await assert.rejects(ctx.dispatch('catalog.check'), /receipt/)
+  assert.throws(() => ctx.readRun('R004'), /receipt/)
+})
+
+test('Full and compact clients share exact event IDs, including escaped and unusual Unicode strings', async (t) => {
+  const { connect } = legacy(t)
+  const a = connect()
+  const b = connect()
+  const ids = ['a', 'a\u0000b', 'a\u0000c', '\ud800', '\ud801', 'üλ\\"🚀']
+  for (const [step, eventId] of ids.entries()) {
+    const event = { eventId, run: 'R005', values: { val_loss: step }, step }
+    const first = await a.dispatch('run.metric', { ...event, compact: step % 2 === 0 })
+    const version = a.list()[0].revision
+    const again = await b.dispatch('run.metric', event)
+    assert.equal(again.id, first.id)
+    assert.equal(again.receipts.length, step + 1)
+    assert.equal(again.points.at(-1).step, step)
+    assert.equal(again.receipts.at(-1).id, eventId)
+    assert.equal(a.list()[0].revision, version)
+  }
+  assert.equal((await a.dispatch('catalog.check')).result, 'ok')
+})

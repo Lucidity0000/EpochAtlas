@@ -12,6 +12,8 @@ Moving from the Python ML Experiment Manager 0.1 build? [Compare the builds](STA
 
 ## Daily training with the current source
 
+**Before first launch**, finish managed jobs, save a catalog snapshot and close older clients. This source upgrades older EpochAtlas catalogs to schema 3 and saves a verified copy first. Use matching desktop, CLI and Lite builds with the upgraded catalog. See [upgrade and rollback](STORAGE.md#upgrading-the-local-training-catalog).
+
 In the **full desktop**, leave **Queue** open to monitor a long job. Queue and Projects use project metadata and skip measurement histories. Open a run for its console and device samples, or select a frozen figure to retrieve its original rows. Returning to an analysis view reloads measurements from the local catalog. Minimizing the desktop pauses the Queue display's hardware sampling. Recorders, job scheduling, alerts and configured watches keep working while the app is open.
 
 For managed Windows and Linux jobs launched directly with Python, the bundled SDK can send compact measurements to the running recorder without starting a process on every step. Acknowledgments still wait for the catalog write. See the [SDK guide](sdk/README.md#frequent-measurements) for compatibility and fallback behavior.
@@ -29,7 +31,7 @@ The ZIP in `out/` includes the local browser interface, CLI, SDK, guides and run
 
 For long runs use [`Run(compact=True)` and `run.log_many(...)`](sdk/README.md#frequent-measurements). Submit up to 128 observations together when a short delay before alerts is acceptable. The running and completed attempts appear in training curves. The chart can show a recorded metric when the preferred metric has no readings. Rankings still use the preferred metric and exclude incomplete runs.
 
-These source changes are newer than the published RC3 installers. See [resource measurements and limits](STATUS.md#daily-training-checks).
+These source changes are newer than the published installers. See [resource measurements and limits](STATUS.md#daily-training-checks).
 
 ## What changed in RC3
 
@@ -126,7 +128,7 @@ Once a local managed command starts, a separate recorder can keep collecting log
 ## Data and privacy
 
 - The default private working directory is `~/.mlm` on Linux and `%USERPROFILE%\.mlm` on Windows. Set the absolute environment variable `MLM_HOME` before startup to choose a different directory. The desktop, CLI, Python recorder and MCP service must use the same local directory.
-- Under **Settings → Catalog maintenance**, check integrity or save a verified database snapshot. Schema upgrades from version 1 create a snapshot in `backups` automatically. The snapshot includes measurements and frozen figures. Model files, private evaluation sets and job directories are separate.
+- Under **Settings → Catalog maintenance**, check integrity or save a verified database snapshot. Schema upgrades from versions 1 and 2 create a snapshot in `backups` automatically. The snapshot includes measurements and frozen figures. Model files, private evaluation sets and job directories are separate.
 - Use a local filesystem supporting SQLite locks. Avoid network shares and synchronized folders for the working catalog. Back up the entire directory with all clients closed. The live database should never be exchanged between machines.
 - **Discovery** indexes files in place. It does not execute training code or load pickled model objects. Opaque checkpoints have unknown capabilities until evidence is provided. Scripts you explicitly launch are trusted code and can write outside the new folder.
 - See [Storage and recovery](STORAGE.md) for destinations, verified transfers, portable receipts, migration, reversible quarantine and report sharing. Review sensitive content, paths and credentials before export. Data is not encrypted by the app.

@@ -4,7 +4,7 @@
 
 ## Comparing the two builds
 
-Both builds target the same specification. RC3 extends the EpochAtlas repository and keeps its existing file formats, release tools and public command names.
+Both builds target the same specification. The current source keeps the release tools, portable archive format and public command names. It [upgrades the local SQLite catalog](STORAGE.md#upgrading-the-local-training-catalog).
 
 | Workflow | Python ML Experiment Manager 0.1 | EpochAtlas RC1 | EpochAtlas RC3 |
 | --- | --- | --- | --- |
@@ -20,7 +20,7 @@ Both builds target the same specification. RC3 extends the EpochAtlas repository
 
 RC3 adds regression coverage for column mapping conflicts, JSON round trips, shared files across projects, selective restore, dependency ordering during backup, previously synced checkpoints, overlapping and out-of-order archive receipts, metric names, comparison evidence, seed conflicts, repeated measurements, paused starts and scheduler reconnection. See the [upgrade checks for existing archives](STORAGE.md#check-existing-archives-after-upgrading).
 
-- EpochAtlas keeps its Electron desktop, SQLite schema 2, native installers, SDK, CLI, agent protocol and archive format. The Python ML Experiment Manager 0.1 project uses a different schema. Its [reviewed import](STORAGE.md#bring-over-an-ml-experiment-manager-01-project) copies supported records into a separate project and leaves the source intact. Imported file references start offline.
+- EpochAtlas uses an Electron desktop, SQLite schema 3, native installers, SDK, CLI and agent protocol. The Python ML Experiment Manager 0.1 project uses a different schema. Its [reviewed import](STORAGE.md#bring-over-an-ml-experiment-manager-01-project) copies supported records into a separate project and leaves the source intact. Imported file references start offline.
 - On Debian 13 x64, all 180 Node 24 regression tests passed with loopback fixtures enabled. Run `MLM_LOOPBACK_TESTS=1 npm test` to include transfer, agent and scheduling exercises without external accounts. The locked dependency audit reported zero known vulnerabilities during RC3 development.
 - After `npm run build`, the three headless Chromium workflows cover navigation, exact checkpoint comparisons, the archive preview, chart exports, frozen gallery figures, report privacy, journal evidence and a real CPU evaluation.
 - The package verifier compares both native installer payloads with their portable counterparts and checks the application sources, guides and screenshot. Electron 42.11.18 and the installer tool archives are checked against pinned checksums.
@@ -71,8 +71,8 @@ Run `MLM_LOOPBACK_TESTS=1 npm test` and, after building, `python3 test/large-ui.
 
 ## Operational limits
 
-- SQLite stores compressed, checksummed chunks for observations and frozen rows. Projects and Queue skip observation histories. Analysis views still load the selected project's measurements and reuse unchanged chunks on refresh. Frozen figures load when opened. Large scans, full exports, changes to formulas and detailed plots can still require memory proportional to the selected data. The server still parses project metadata, including console histories, when preparing a changed snapshot.
-- Compact writes update project metadata, including event receipts, and read at most two blocks of observations for the target run. The direct recorder connection is available to managed Python commands on Linux. Other online SDK calls use the CLI. Streaming discovery caps individual records and non-streamable sidecars at 8 MiB. See [import limits](DISCOVERY.md).
+- SQLite stores compressed, checksummed chunks for observations, frozen rows, console tails and telemetry. Projects and Queue skip observation histories. Analysis views reuse unchanged chunks on refresh. Frozen figures load when opened. Large scans, full exports, changes to formulas and detailed plots can still require memory proportional to the selected data.
+- Compact writes update project metadata and look up retry IDs in an index. They decode at most two blocks of observations for the target run. The direct recorder connection is available to managed Python commands on Windows and Linux. Other online SDK calls use the CLI. Streaming discovery caps individual records and non-streamable sidecars at 8 MiB. See [import limits](DISCOVERY.md).
 - Protocol equivalence depends on recorded versions and instrumentation. Opaque model formats remain opaque. The bundled evaluator is for the example model. Other models need the researcher's trusted evaluator. See [research workflows](RESEARCH.md).
 - Child processes run with the user's privileges. Review arguments, snapshots, exclusion lists and mutable dependencies. Python environment preparation uses local, hash-locked wheels. Drivers, system packages and remote file staging remain external. A disconnected child can outlive a recorder.
 - Google Drive needs an authorized desktop OAuth client and an unlocked OS keyring for durable credentials, or a temporary token. The application provides no shared cloud credentials. Remote gateways, Slurm and HTTPS webhooks are opt-in. Network and OS keyring tests used substitutes.

@@ -72,10 +72,10 @@ function mutateRun(ctx, a, action, fn) {
     receipt(r, a, action)
     return recordingResult(r, a)
   }
-  if (a.compact !== true) return ctx.edit((p) => previous(p, a) || update(p))
-  return ctx.appendMetrics(who(a), update, (p) => {
-    const prior = previous(p, a)
-    if (prior) return recordingResult(prior, a)
+  return ctx.appendMetrics(who(a), update, {
+    eventId: eventID(a),
+    full: a.compact !== true,
+    replay: (prior) => recordingResult(prior, a),
   })
 }
 
@@ -987,7 +987,7 @@ async function launch(ctx, id, wait, { command, batchId } = {}) {
       try {
         if (rid !== j.run) throw Error('Unexpected recorder response')
         if (!j.direct) return done(null, job(ctx.metadata(), j.id))
-        const result = run(ctx.read(), rid)
+        const result = ctx.readRun(rid)
         if (check) result.check = check
         done(null, result)
       } catch (e) {
@@ -1273,16 +1273,15 @@ export async function handle(ctx, action, a = {}) {
   const key = who(a)
   // The transaction already checks receipts. Avoid a second catalog read
   // on high-frequency SDK writes, but still deduplicate before hashing files.
-  const compactWrite = a.compact === true && (action === 'run.metric' || action === 'run.heartbeat')
-  if (!compactWrite && eventID(a) && action.startsWith('run.')) {
-    const match = previous(a.compact === true ? ctx.metadata() : ctx.read(), a)
+  if (!['run.metric', 'run.heartbeat'].includes(action) && eventID(a) && action.startsWith('run.')) {
+    const match = ctx.receipt(eventID(a), a.compact !== true)
     if (match) return recordingResult(match, a)
   }
   switch (action) {
     case 'run.system':
       return sample(ctx.home)
     case 'run.status':
-      return run(ctx.read(), key)
+      return ctx.readRun(key)
     case 'run.register':
       return ctx.edit((p) => recordingResult(register(p, ctx, a), a))
     case 'run.metric':
