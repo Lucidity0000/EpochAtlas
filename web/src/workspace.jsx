@@ -445,7 +445,7 @@ export function Journal() {
   )
 }
 export function SettingsPage() {
-  const { p, act, form, show } = useApp()
+  const { p, act, form, show, location } = useApp()
   function editMetric(current = {}) {
     function preview(data, node) {
       const output = node.querySelector('output')
@@ -617,6 +617,7 @@ export function SettingsPage() {
       <Roots />
       <BudgetSettings />
       <Card title="Catalog maintenance">
+        <p style={{ overflowWrap: 'anywhere' }}>{location.filename}</p>
         <p className="muted">
           Check all projects or save a verified SQLite copy in the local backups folder. Model files and
           private evaluation inputs are stored separately.
@@ -630,6 +631,7 @@ export function SettingsPage() {
               {title}
             </Btn>
           ))}
+          <Btn onClick={() => show({ type: 'managerImport' })}>Import earlier catalog</Btn>
         </div>
       </Card>
     </>

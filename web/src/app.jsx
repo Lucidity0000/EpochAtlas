@@ -75,6 +75,7 @@ import { Journal, SettingsPage, NoteForm } from './workspace.jsx'
 import { Agents, Queue, ActivityView } from './Automation.jsx'
 import { Lineage } from './Lineage.jsx'
 import { Scan } from './Scan.jsx'
+import { ManagerImport } from './ManagerImport.jsx'
 import { Backups, Storage } from './Backups.jsx'
 import './style.css'
 const nav = [
@@ -130,11 +131,11 @@ class ViewBoundary extends React.Component {
     return this.props.children
   }
 }
-function App({ prefs }) {
+function App({ prefs, location }) {
   const [projects, all] = useState([]),
     [current, setProject] = useState(prefs.current || 'transformer'),
     [p, update] = useState(),
-    [view, setView] = useState(prefs.view || 'Overview'),
+    [view, setView] = useState(prefs.view || (location.legacy ? 'Projects' : 'Overview')),
     [param, setParam] = useState(prefs.run),
     [modal, show] = useState(),
     [alert, toast] = useState(''),
@@ -227,6 +228,7 @@ function App({ prefs }) {
   const backup = (checkpoints, runs) => go('Drive backups', { checkpoints, runs })
   const ctx = {
     p,
+    location,
     projects,
     current,
     select,
@@ -356,6 +358,7 @@ function App({ prefs }) {
         </Modal>
       )}
       {modal?.type === 'search' && <SearchView />}
+      {modal?.type === 'managerImport' && <ManagerImport />}
       {modal?.type === 'note' && <NoteForm />}
       {modal?.type === 'checkpoint' && <CheckpointView />}
       {modal?.type === 'newrun' && <RunForm />}
@@ -426,6 +429,17 @@ function Home() {
           New project
         </Btn>
       </Title>
+      {ctx.location.legacy && (
+        <Card title="ML Experiment Manager catalog found">
+          <p>
+            EpochAtlas opened a separate catalog. Preview the earlier projects to bring their runs and results
+            here.
+          </p>
+          <Btn icon={FolderOpen} onClick={() => show({ type: 'managerImport' })}>
+            Review earlier catalog
+          </Btn>
+        </Card>
+      )}
       <Card title="Starred and recent" className="flush">
         <Table
           headers={['Project', 'Runs', 'Running', 'Locations', 'Storage', 'Warnings', 'Last activity']}
@@ -446,7 +460,12 @@ function Home() {
             ])}
         />
       </Card>
-      <div>
+      <div className="row wrap">
+        {!ctx.location.legacy && (
+          <Btn icon={FolderOpen} onClick={() => show({ type: 'managerImport' })}>
+            Import earlier catalog
+          </Btn>
+        )}
         <Btn icon={Box} onClick={async () => select((await call('create', { example: true })).id)}>
           Import example project
         </Btn>
@@ -752,6 +771,6 @@ function Kpi({ icon: Icon, tone, title, value, children, onClick }) {
   )
 }
 const root = createRoot(document.getElementById('app'))
-api(null, 'preferences')
-  .then((prefs) => root.render(<App prefs={prefs} />))
+Promise.all([api(null, 'preferences'), api(null, 'catalog.location')])
+  .then(([prefs, location]) => root.render(<App prefs={prefs} location={location} />))
   .catch((e) => root.render(<Empty>{e.message}</Empty>))

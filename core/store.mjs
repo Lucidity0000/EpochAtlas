@@ -13,6 +13,45 @@ const blockSize = 1024
 const hash = (data) => createHash('sha256').update(data).digest('hex')
 const streamKey = (kind, owner) => JSON.stringify([kind, owner])
 const lazy = new WeakMap()
+// Both the Python ML Experiment Manager and early EpochAtlas releases used
+// ~/.mlm/catalog.sqlite with user_version=1. Identify the former by its own
+// schema before opening a writable handle or trying our v1 migration.
+export function isManagerCatalog(db) {
+  if (db.prepare('PRAGMA user_version').get().user_version !== 1) return false
+  const tables = db
+    .prepare("SELECT name FROM sqlite_schema WHERE type='table'")
+    .all()
+    .map((r) => r.name)
+  const fields = (name, expected) => {
+    if (!tables.includes(name)) return false
+    const columns = db
+      .prepare('SELECT name FROM pragma_table_info(?)')
+      .all(name)
+      .map((r) => r.name)
+    return expected.every((key) => columns.includes(key))
+  }
+  return (
+    fields('projects', ['id', 'data']) &&
+    fields('tasks', ['id', 'project', 'data']) &&
+    fields('audit', ['ts', 'actor', 'fields', 'result']) &&
+    fields('migrations', ['version', 'applied'])
+  )
+}
+
+function databaseLocation(home) {
+  const primary = path.join(home, 'catalog.sqlite')
+  const sibling = path.join(home, 'epochatlas.sqlite')
+  if (!fs.existsSync(primary)) return { filename: fs.existsSync(sibling) ? sibling : primary }
+  const probe = new DatabaseSync(primary, { readOnly: true })
+  try {
+    probe.exec('PRAGMA busy_timeout=15000; PRAGMA trusted_schema=OFF')
+    if (isManagerCatalog(probe)) return { filename: sibling, legacy: primary }
+  } finally {
+    probe.close()
+  }
+  return { filename: primary }
+}
+
 function hydrate(object, field, blocks) {
   let rows
   const isPending = () => rows === undefined
@@ -43,9 +82,14 @@ function hydrate(object, field, blocks) {
 
 export function connect(home, summarize) {
   fs.mkdirSync(home, { recursive: true, mode: 0o700 })
-  const db = new DatabaseSync(path.join(home, 'catalog.sqlite'))
+  const location = databaseLocation(home)
+  const db = new DatabaseSync(location.filename)
   db.exec('PRAGMA busy_timeout=15000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;')
   const current = () => db.prepare('PRAGMA user_version').get().user_version
+  if (isManagerCatalog(db)) {
+    db.close()
+    throw Error('This location contains another ML Experiment Manager catalog. Choose a separate MLM_HOME.')
+  }
   if (current() > schema) {
     db.close()
     throw Error('This catalog was created by a newer version of EpochAtlas. Update before opening it.')
@@ -266,6 +310,7 @@ export function connect(home, summarize) {
   }
   return {
     db,
+    location,
     list,
     workloads,
     read,

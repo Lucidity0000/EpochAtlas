@@ -4,6 +4,8 @@ An offline desktop catalog for existing training folders, new attempts, experime
 
 The desktop, CLI and Python SDK now use the EpochAtlas name. Existing `mlm` scripts, `MLM_*` variables, the `mlm-wsl` bridge and local catalogs remain compatible. The original project specification retains its working title.
 
+Moving from the Python ML Experiment Manager 0.1 build? [Preview and import an earlier project](STORAGE.md#bring-over-an-ml-experiment-manager-01-project) without changing its original database.
+
 [Download the Windows and Linux builds](https://github.com/Lucidity0000/EpochAtlas/releases) · [Native installer checks](https://github.com/Lucidity0000/EpochAtlas/actions/workflows/native-install.yml)
 
 ![EpochAtlas showing the Transformer Lab example project](docs/EpochAtlas-overview.png)

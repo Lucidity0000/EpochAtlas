@@ -61,6 +61,8 @@ export function open(home = defaultHome(), desktop) {
           'run.system',
           'scan.status',
           'scan.formats',
+          'catalog.location',
+          'catalog.previewImport',
           'file.preview',
         ].includes(action)
       try {
@@ -121,6 +123,9 @@ export function open(home = defaultHome(), desktop) {
     if (action === 'readiness.check') return (await import('./readiness.mjs')).checkReadiness(ctx, a)
     if (action === 'catalog.check') return store.check()
     if (action === 'catalog.backup') return store.backup()
+    if (action === 'catalog.location') return store.location
+    if (action === 'catalog.previewImport' || action === 'catalog.import')
+      return (await import('./manager-import.mjs')).managerImport(store, a, action === 'catalog.import')
     if (action === 'list') return list()
     if (action === 'preferences') {
       if (a.view)

@@ -3,6 +3,7 @@ from pathlib import Path
 from subprocess import Popen, PIPE
 from tempfile import TemporaryDirectory
 import csv
+import json
 import os
 from playwright.sync_api import sync_playwright
 
@@ -86,6 +87,23 @@ def check(page, tmp):
         page.wait_for_timeout(150)
         assert page.locator("h1").count() > 0
         assert page.locator("body").evaluate("(e)=>e.scrollWidth<=window.innerWidth")
+    exported = tmp / "earlier catalog.json"
+    source = {
+        "id":"transformer", "name":"Earlier study", "metric":"val_accuracy", "baseline":"attempt",
+        "metrics":[{"key":"val_accuracy","unit":"%","precision":1}], "files":[],
+        "runs":[{"id":"attempt","experiment":"Legacy run","status":"completed",
+                 "dataset":"d","split":"A","evaluation":"acc","preprocessing":"p",
+                 "observations":[{"metric":"val_accuracy","epoch":5,"value":71.2}]}]
+    }
+    exported.write_text(json.dumps({"schema":1,"project":source,"revision":1}))
+    button("Import earlier catalog")
+    page.get_by_label("Source file").fill(str(exported))
+    button("Preview import")
+    wait("Earlier study")
+    button("Import as new project")
+    wait("71.2%")
+    page.locator("table").get_by_text("attempt", exact=True).click()
+    page.get_by_role("heading",name="Legacy run").first.wait_for()
 
 def main():
     with TemporaryDirectory() as tmp, sync_playwright() as runner:

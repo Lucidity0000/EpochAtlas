@@ -160,6 +160,8 @@ export function compare(p, ids, baseline = p.baseline, key = p.metric, window = 
     }
     if ((r.metricVersions?.[key] ?? 1) !== (base?.metricVersions?.[key] ?? 1))
       warnings.push('metric version mismatch')
+    if (r.mixedMetrics?.includes(key) || base?.mixedMetrics?.includes(key))
+      warnings.push('mixed metric definitions')
     if (base && base.status !== 'completed' && r !== base) warnings.push('baseline incomplete')
     if (m.group && r.experiment !== m.group) warnings.push('different experiment group')
     if (base && !finite(ref) && r !== base) warnings.push('baseline unavailable')
@@ -252,6 +254,10 @@ export function matchedSeeds(runs, m) {
       bySeed = new Map()
     for (const r of group) {
       if (r.status !== 'completed') continue
+      if (r.mixedMetrics?.includes(m.key)) {
+        warnings.add('Mixed metric definitions')
+        continue
+      }
       if (
         !r.dataset ||
         !r.split ||
