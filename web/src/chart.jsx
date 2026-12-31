@@ -851,7 +851,18 @@ export function QuickPlot() {
     }),
     [report, preview] = useState(null),
     ref = useRef()
-  const [tab, mode] = useState('Training charts')
+  const [tab, mode] = useState(query.gallery ? 'Advanced charts' : 'Training charts')
+  const [openCount, reopen] = useState(0)
+  function openFigure(figure) {
+    set(figure)
+    mode(figure.gallery ? 'Advanced charts' : 'Training charts')
+    reopen((n) => n + 1)
+  }
+  function chooseTab(tab) {
+    if (tab === 'Training charts' && query.gallery) set({ ...basePlot(p), runs: query.runs })
+    mode(tab)
+  }
+
   const drafted = useRef(false)
   useEffect(() => {
     if (query.reportDraft && ref.current && !drafted.current && rows.length) {
@@ -869,7 +880,7 @@ export function QuickPlot() {
     update = (change) => set({ ...query, ...change }),
     runs = p.runs.filter((r) => q.runs.includes(r.id)),
     m = metric(p, q.metrics[0])
-  const rows = useMemo(() => q.frozen || plotRows(p, q), [p, q])
+  const rows = useMemo(() => (tab === 'Advanced charts' ? [] : q.frozen || plotRows(p, q)), [p, q, tab])
   const fields = q.definitions || p.metrics
   const markers = useMemo(
     () => Object.fromEntries(runs.map((r) => [r.id, { best: best(r, m)?.id, latest: latest(r)?.id }])),
@@ -974,38 +985,46 @@ export function QuickPlot() {
           </>
         )}
       </Title>
-      {!q.frozen && <Tabs values={['Training charts', 'Advanced charts']} value={tab} set={mode} />}
+      {!q.frozen && <Tabs values={['Training charts', 'Advanced charts']} value={tab} set={chooseTab} />}
+      {p.plots.length > 0 && (
+        <div className="row wrap">
+          Saved figures{' '}
+          {p.plots.map((pl) => (
+            <Btn key={pl.id} onClick={() => openFigure(pl)}>
+              {pl.name}
+              {pl.frozen ? ' · Frozen' : ''}
+            </Btn>
+          ))}
+        </div>
+      )}
       {tab === 'Advanced charts' ? (
         <div className="stack">
-          <Card>
-            <div className="row wrap">
-              <b>Runs</b>
-              {p.runs.map((r) => (
-                <CheckBox
-                  key={r.id}
-                  checked={q.runs.includes(r.id)}
-                  change={() => update({ runs: toggle(q.runs, r.id), checkpoints: undefined })}
-                >
-                  {r.id}
-                </CheckBox>
-              ))}
-            </div>
-          </Card>
-          <Advanced p={p} runs={runs} />
+          {!q.frozen && (
+            <Card>
+              <div className="row wrap">
+                <b>Runs</b>
+                {p.runs.map((r) => (
+                  <CheckBox
+                    key={r.id}
+                    checked={q.runs.includes(r.id)}
+                    change={() => update({ runs: toggle(q.runs, r.id), checkpoints: undefined })}
+                  >
+                    {r.id}
+                  </CheckBox>
+                ))}
+              </div>
+            </Card>
+          )}
+          <Advanced
+            key={openCount}
+            p={p}
+            runs={runs}
+            plot={q}
+            openLive={() => openFigure({ ...q, frozen: null, definitions: null })}
+          />
         </div>
       ) : (
         <>
-          {p.plots.length > 0 && (
-            <div className="row wrap">
-              Saved figures{' '}
-              {p.plots.map((pl) => (
-                <Btn key={pl.id} onClick={() => set(pl)}>
-                  {pl.name}
-                  {pl.frozen ? ' · Frozen' : ''}
-                </Btn>
-              ))}
-            </div>
-          )}
           <div className="plotLayout">
             <Card className="stack">
               {q.frozen ? (

@@ -225,9 +225,11 @@ function makeReport(p, runs, cps, mode, filter) {
                 a.files.some((f) => allowed.has(f.checkpoint)),
             )
             .map((a) => pick(a, 'id object')),
-          plots: (p.plots || []).map((plot) =>
-            pick(plot, 'id name metrics runs checkpoints kind x y created pinned'),
-          ),
+          // Gallery figures can contain resolved parameter values and do not
+          // round-trip as training queries in the portable report format.
+          plots: (p.plots || [])
+            .filter((plot) => !plot.gallery)
+            .map((plot) => pick(plot, 'id name metrics runs checkpoints kind x y created pinned')),
           history: (p.events || [])
             .filter((e) => !e.action?.startsWith('drive.'))
             .map((e) => pick(e, 'id time timestamp actor action outcome')),

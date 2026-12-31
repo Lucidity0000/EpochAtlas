@@ -59,6 +59,7 @@ def check(page, folder):
         page.locator(".advanced-canvas svg").wait_for()
         records = list(csv.DictReader(exported("CSV").read_text().splitlines()))
         assert any(r["run"] == "R006" and r["unit"] == "%" for r in records)
+        assert any(r["checkpoint"] == "R006-E75" and r["plotted"] == "true" for r in records)
         svg = exported("SVG").read_text()
         assert "<svg" in svg and "var(--" not in svg
         assert exported("PNG").read_bytes().startswith(b"\x89PNG")
@@ -66,6 +67,22 @@ def check(page, folder):
         click("Copy")
         page.get_by_text("Copied plot", exact=True).wait_for()
         assert page.evaluate("async () => (await navigator.clipboard.read())[0].types.includes('image/png')")
+        click("Pin")
+        dialog.get_by_label("Plot name").fill("Review " + kind)
+        dialog.get_by_text("Freeze source values and definitions", exact=True).click()
+        dialog.get_by_role("button",name="Save",exact=True).click()
+        click("Review " + kind + " · Frozen")
+        assert page.locator(".advanced select").first.is_disabled()
+        assert page.locator(".advanced select").first.input_value() == kind
+        assert list(csv.DictReader(exported("CSV").read_text().splitlines())) == records
+        click("Open live version")
+        assert page.locator(".advanced select").first.is_enabled()
+    page.locator("nav").get_by_text("Overview", exact=True).click()
+    click("Review Radar")
+    assert page.locator(".advanced select").first.input_value() == "Radar"
+    click("Open live version")
+    click("Training charts")
+    page.locator(".plot-chart svg").first.wait_for()
 
 
 def main():

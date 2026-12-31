@@ -152,7 +152,12 @@ export function findRecords(projects, { query, kind, limit = 60 } = {}, supersed
         'Plot',
         q.id,
         q.name || 'Untitled figure',
-        join([Object.hasOwn(q, 'frozen') ? 'Frozen' : 'Live', ...(q.metrics || []), ...(q.runs || [])]),
+        join([
+          Object.hasOwn(q, 'frozen') ? 'Frozen' : 'Live',
+          q.gallery?.kind,
+          ...(q.metrics || []),
+          ...(q.runs || []),
+        ]),
       )
     for (const m of p.metrics) add('Metric', m.key, m.name || m.key, join([m.key, m.unit, m.description]))
   }

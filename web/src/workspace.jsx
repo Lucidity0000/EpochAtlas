@@ -346,7 +346,7 @@ export function Journal() {
               </button>,
               date(f.created),
               f.frozen ? 'Frozen' : 'Live',
-              f.metrics.join(', '),
+              f.gallery?.kind || f.metrics.join(', '),
             ])}
           />
         </Card>

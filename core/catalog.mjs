@@ -370,6 +370,7 @@ export function open(home = defaultHome(), desktop) {
       if (a.copyFrom && action === 'plot.save' && a.freeze) {
         const prior = p.plots.find((q) => q.id === a.copyFrom && q.frozen)
         if (!prior) throw Error('Frozen source not found')
+        if (prior.gallery && !ctx.human) throw Error('Use the desktop to copy an advanced figure')
         const copy = {
           ...prior,
           id: id(),
@@ -381,6 +382,22 @@ export function open(home = defaultHome(), desktop) {
         return edit((q) => {
           q.plots.push(copy)
           return copy
+        })
+      }
+      if (a.gallery) {
+        if (action !== 'plot.save' || !ctx.human) throw Error('Use the desktop to save an advanced figure')
+        const { galleryPreset } = await import('./advanced.mjs')
+        return edit((project) => {
+          const plot = {
+            ...galleryPreset(project, a),
+            id: id(),
+            name: a.name?.trim() || a.gallery.kind,
+            pinned: !!a.pinned,
+            created: now(),
+            author: ctx.actor,
+          }
+          project.plots.push(plot)
+          return plot
         })
       }
       query.metrics ??= [p.metric]

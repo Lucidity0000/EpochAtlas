@@ -33,6 +33,8 @@ The **Advanced charts** tab uses recorded outcomes and resolved parameters from 
 
 The source table and CSV retain original units. Where available, **Include unranked measurements** adds records with protocol warnings for exploratory charts. The frontier always excludes ineligible runs.
 
+**Save preset** or **Pin** remembers the reference run, axes, limits and weighting. Freeze a figure to keep the selected axis definitions, raw scores, exact checkpoint links and eligibility decisions at that time. **Open live version** runs the selection again on current records. Advanced figures stay in the local catalog and its database backups. The portable Drive metadata format only carries training chart presets.
+
 ## Save or export
 
 **Save preset** stores a live query. Select **Freeze source values and definitions** for a timestamped snapshot that remains readable after the original records change. A frozen observation opens its stored data. **Open live version** returns to current catalog values. **Pin** saves the figure for access from Overview.
