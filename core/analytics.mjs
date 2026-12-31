@@ -1,4 +1,7 @@
 export const finite = Number.isFinite
+// Older catalogs only recorded the text of the featured note.
+export const projectBrief = (p) =>
+  p.notes.find((n) => n.id === p.featured) || p.notes.find((n) => n.text === p.brief)
 export const pct = (n, d = 1) => (finite(n) ? n.toFixed(d) + '%' : '—')
 export const format = (n, m) =>
   finite(n)
@@ -220,11 +223,16 @@ export function evidenceCheckpoint(p, r, e) {
   const readings = observations(r).get(c.id)?.get(e.metric)
   if (readings?.length === 1 && readings[0] === e.value) return c
 }
+// Only usable readings count toward Last N. Keep the selection with its
+// score so protocol checks cover exactly the same observations.
+function scoreWindow(r, m, window) {
+  const series = points(r, m)
+  const selected = window ? series.slice(-window) : series
+  const values = selected.map((pt) => pt.values[m.key])
+  return { selected, value: aggregate(values, m) }
+}
 export function score(r, m, window = 0) {
-  const ps = points(r, m)
-    .slice(-window)
-    .map((p) => p.values[m.key])
-  return aggregate(ps, m)
+  return scoreWindow(r, m, window).value
 }
 function aggregate(ps, m) {
   if (!ps.length) return null
@@ -258,10 +266,9 @@ export function observationMismatches(run, point) {
     fields.push('unknown')
   return fields
 }
-function observationWarnings(run, key) {
+function observationWarnings(run, selected) {
   const issues = new Set()
-  for (const point of run.points) {
-    if (point.stale || !finite(point.values[key])) continue
+  for (const point of selected) {
     for (const field of observationMismatches(run, point))
       issues.add(field === 'unknown' ? 'observation protocol unknown' : 'observation ' + field + ' mismatch')
   }
@@ -273,16 +280,19 @@ export function compare(p, ids, baseline = p.baseline, key = p.metric, window = 
     base = p.runs.find((r) => r.id === baseline),
     fields = ['dataset', 'split', 'preprocessing', 'evaluation']
   if (benchmark(key)) fields.push('hardware', 'precision', 'protocol')
-  const ref = base ? score(base, m, window) : null
-  const baseWarnings = base ? observationWarnings(base, key) : []
+  function assess(run) {
+    const { selected, value } = scoreWindow(run, m, window)
+    return { value, issues: observationWarnings(run, selected) }
+  }
+  const reference = base ? assess(base) : { value: null, issues: [] }
+  const ref = reference.value
   return ids.map((id) => {
     const r = p.runs.find((t) => t.id === id)
     if (!r) throw Error('Unknown run ' + id)
-    const value = score(r, m, window),
-      delta = finite(value) && finite(ref) ? +(value - ref).toPrecision(12) : null
+    const { value, issues } = r === base ? reference : assess(r)
+    const delta = finite(value) && finite(ref) ? +(value - ref).toPrecision(12) : null
     const warnings = differences(base, r, fields)
-    const issues = r === base ? baseWarnings : new Set([...baseWarnings, ...observationWarnings(r, key)])
-    warnings.push(...issues)
+    warnings.push(...new Set([...reference.issues, ...issues]))
     if ((r.metricVersions?.[key] ?? 1) !== (base?.metricVersions?.[key] ?? 1))
       warnings.push('metric version mismatch')
     if (r.mixedMetrics?.includes(key) || base?.mixedMetrics?.includes(key))
@@ -443,7 +453,7 @@ export function repeatWarnings(r, key) {
   if (r.seed == null || !String(r.seed).trim()) return ['Missing seed']
   if (seedFields.some((k) => r.observed[k] != null && String(r.observed[k]) !== String(r.seed)))
     return ['Observed seed conflicts with recorded seed']
-  return observationWarnings(r, key)
+  return observationWarnings(r, points(r, { key }))
 }
 export function matchedSeeds(runs, m) {
   const groups = new Map()
@@ -538,9 +548,11 @@ export function calculate(expr, values) {
   function atom() {
     let t = tokens[i++]
     if (t === '(') {
-      let v = sum()
+      const v = sum()
       if (tokens[i++] !== ')') throw Error('Expected )')
-      return v
+      // A reciprocal of Infinity would turn a division by zero or overflow
+      // inside parentheses into a seemingly valid score of zero.
+      return finite(v) ? v : NaN
     }
     if (t === '-') return -atom()
     if (finite(Number(t))) return Number(t)
@@ -572,15 +584,17 @@ export function rowsFor(p, { runs, metrics, checkpoints, x = 'epoch' }) {
         c = match(pt)
       if (allowed && !allowed.has(c?.id)) continue
       const protocolMismatches = observationMismatches(r, pt)
+      const axis =
+        x === 'time'
+          ? Date.parse(pt.time)
+          : x === 'elapsed'
+            ? (pt.elapsed ?? (Date.parse(pt.time) - Date.parse(r.created)) / 1000)
+            : x === 'epoch' || x === 'step'
+              ? pt[x]
+              : pt.values[x]
       for (const m of definitions) {
         const key = m.key
         if (m.group && m.group !== r.experiment) continue
-        let axis =
-          x === 'time'
-            ? Date.parse(pt.time)
-            : x === 'elapsed'
-              ? (pt.elapsed ?? (Date.parse(pt.time) - Date.parse(r.created)) / 1000)
-              : (pt[x] ?? pt.values[x])
         rows.push({
           run: r.id,
           checkpoint: c?.id || '',
