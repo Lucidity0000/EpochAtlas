@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useRef, useEffect } from 'react'
 import { Plus, Lightbulb, Pencil, Save, ArrowUpRight, History } from 'lucide-react'
 import {
   useApp,
@@ -46,7 +46,12 @@ export function NoteForm() {
       prior?.verdict,
     ],
     ['next', 'Next experiment', 'text', prior?.next || ''],
-    ['private', 'Keep this revision out of shared reports and metadata sync', 'check', prior?.private],
+    [
+      'private',
+      'Keep this revision out of agent handoffs, shared reports and metadata sync',
+      'check',
+      prior?.private,
+    ],
     ['featured', 'Show as project brief', 'check', !!featured || (!!prior && prior?.id === p.featured)],
   ]
   const add = () =>
@@ -300,9 +305,15 @@ function Matrix() {
   )
 }
 export function Journal() {
-  const { p, show, plot, go } = useApp(),
+  const { p, show, plot, go, param } = useApp(),
+    match = useRef(),
     [q, search] = useState(''),
     [tab, set] = useState('Journal')
+  useEffect(() => {
+    if (!match.current) return
+    match.current.focus({ preventScroll: true })
+    match.current.scrollIntoView({ block: 'center' })
+  }, [param?.note])
   const notes = p.notes
     .filter(
       (n) =>
@@ -360,6 +371,7 @@ export function Journal() {
           {notes.map((n) => (
             <Card
               key={n.id}
+              {...(n.id === param?.note ? { ref: match, tabIndex: -1, className: 'hitTarget' } : {})}
               title={label(n.kind || 'Finding')}
               actions={
                 <>

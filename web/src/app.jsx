@@ -75,6 +75,7 @@ import { Journal, SettingsPage, NoteForm } from './workspace.jsx'
 import { Agents, Queue, ActivityView } from './Automation.jsx'
 import { Lineage } from './Lineage.jsx'
 import { Scan } from './Scan.jsx'
+import { SearchView } from './Search.jsx'
 import { ManagerImport } from './ManagerImport.jsx'
 import { Backups, Storage } from './Backups.jsx'
 import './style.css'
@@ -137,11 +138,13 @@ function App({ prefs, location }) {
     [p, update] = useState(),
     [view, setView] = useState(prefs.view || (location.legacy ? 'Projects' : 'Overview')),
     [param, setParam] = useState(prefs.run),
+    [visit, setVisit] = useState(0),
     [modal, show] = useState(),
     [alert, toast] = useState(''),
     [dark, mode] = useState(!!prefs.dark),
     [collapsed, collapse] = useState(false)
   const timeout = useRef(),
+    recent = useRef(new Map(Object.entries(prefs.recent || {}))),
     lastRevision = useRef(),
     sequence = useRef(0),
     currentRef = useRef(current)
@@ -176,14 +179,16 @@ function App({ prefs, location }) {
   }
   const go = (v, arg) => {
     show(null)
+    setVisit((n) => n + 1)
     setView(v)
     setParam(arg)
     window.scrollTo(0, 0)
   }
-  const select = (id, v = 'Overview', arg) => {
+  const select = (id, v, arg) => {
     currentRef.current = id
     setProject(id)
-    go(v, arg)
+    const prior = recent.current.get(id)
+    go(v || prior?.view || 'Overview', v ? arg : prior?.run)
   }
   useEffect(() => {
     refresh().catch(async (e) => {
@@ -216,7 +221,9 @@ function App({ prefs, location }) {
   }, [])
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
-    call('preferences', { view, current, dark, run: view === 'Run' ? param : undefined }).catch(() => {})
+    const run = view === 'Run' ? param?.id || param : undefined
+    if (view !== 'Projects') recent.current.set(current, { view, run })
+    call('preferences', { view, current, dark, run }).catch(() => {})
   }, [view, current, dark, param])
   if (!p || p.id !== current) return <div className="empty">{alert || 'Opening local catalog…'}</div>
   const Page = pages[view] || Overview
@@ -230,6 +237,7 @@ function App({ prefs, location }) {
     p,
     location,
     projects,
+    recent: recent.current,
     current,
     select,
     view,
@@ -259,7 +267,12 @@ function App({ prefs, location }) {
             <img src="/icon.svg" width="38" alt="" />
             <span>EpochAtlas</span>
           </button>
-          <button className="switcher" onClick={() => show({ type: 'projects' })} title="Switch project">
+          <button
+            className="switcher"
+            onClick={() => show({ type: 'projects' })}
+            title="Switch project"
+            aria-label={'Switch project · ' + p.name}
+          >
             <Folder size={17} />
             <b>{p.name}</b>
             <ChevronsUpDown size={15} />
@@ -306,13 +319,18 @@ function App({ prefs, location }) {
                   {p.name}
                 </button>
                 <ChevronRight size={14} />
-                <b>{view === 'Run' ? param : view}</b>
+                <b>{view === 'Run' ? param?.id || param : view}</b>
               </>
             )}
             <div className="grow" />
-            <button className="search" onClick={() => show({ type: 'search' })}>
+            <button
+              className="search"
+              aria-label="Search projects and evidence"
+              aria-keyshortcuts="Control+k Meta+k"
+              onClick={() => show({ type: 'search' })}
+            >
               <Search size={16} />
-              <span>Search projects...</span>
+              <span>Search catalog…</span>
               <kbd>Ctrl K</kbd>
             </button>
             <IconBtn
@@ -329,7 +347,7 @@ function App({ prefs, location }) {
             </span>
           </header>
           <div className="content stack">
-            <ViewBoundary key={p.id + view + JSON.stringify(param)} go={go}>
+            <ViewBoundary key={p.id + view + visit} go={go}>
               <Page />
             </ViewBoundary>
           </div>
@@ -401,14 +419,14 @@ function newProject(ctx, scan = false) {
   )
 }
 function ProjectList() {
-  const { projects, select } = useApp()
+  const { projects, select, recent } = useApp()
   return projects.map((p) => (
     <button key={p.id} className="projectItem row" onClick={() => select(p.id)}>
       <FolderOpen size={20} />
       <b>{p.name}</b>
       {p.example && <span className="tag">Example</span>}
       <div className="grow" />
-      {p.count} runs
+      <small>{recent.get(p.id)?.run || recent.get(p.id)?.view || p.count + ' runs'}</small>
       <ChevronRight size={16} />
     </button>
   ))
@@ -471,50 +489,6 @@ function Home() {
         </Btn>
       </div>
     </>
-  )
-}
-function SearchView() {
-  const { projects, close, select } = useApp(),
-    [q, set] = useState(''),
-    [items, results] = useState([])
-  useEffect(() => {
-    let live = true
-    Promise.all(projects.map(async (p) => await api(p.id, 'search', { query: q }))).then(
-      (data) => live && results(data),
-    )
-    return () => {
-      live = false
-    }
-  }, [q, projects])
-  return (
-    <Modal title="Search projects and evidence" close={close}>
-      <input
-        autoFocus
-        value={q}
-        onChange={(e) => set(e.target.value)}
-        placeholder="Find runs, projects, briefs, or settings…"
-      />
-      {items.map((p) => (
-        <div key={p.id}>
-          <button onClick={() => select(p.id)}>
-            <b>{p.name}</b>
-          </button>
-          {p.attempts.slice(0, 40).map((r) => (
-            <button key={r.id} className="projectItem" onClick={() => select(p.id, 'Run', r.id)}>
-              <b>{r.id}</b> {r.name} · {r.brief}
-            </button>
-          ))}
-          {q &&
-            p.notes
-              .filter((n) => n.text.toLowerCase().includes(q.toLowerCase()))
-              .map((n) => (
-                <button key={n.id} className="projectItem" onClick={() => select(p.id, 'Research journal')}>
-                  {n.text}
-                </button>
-              ))}
-        </div>
-      ))}
-    </Modal>
   )
 }
 function Overview() {

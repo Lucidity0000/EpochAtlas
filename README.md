@@ -49,7 +49,9 @@ Some Linux installations restrict Chromium user namespaces for unpackaged apps. 
 4. In **Settings**, select Macro F1 as the primary metric. The best checkpoint moves to epoch 100. In **Research journal**, revise a finding or link an observation to a question. Older revisions remain available.
 5. Click **Projects → New project** to create your own workspace. Choose **Scan folders**, set the root, depth and exclusions, inspect the proposals and confirm the selected records. Set a baseline and preferred metric in **Settings**. Numeric values stay on the source scale. For example, the built-in accuracy definition expects 94.8 for 94.8%. For fractions, define a calculated metric such as `accuracy_fraction * 100` with unit `%`.
 
-Use **Ctrl+K** to search, **Tab** to move through controls, **Escape** to dismiss a dialog and the moon or sun icon to switch themes. The navigation button at the top left toggles the sidebar. Charts have tabular data.
+Press **Ctrl+K** to search across projects. Try `R006-E75`, `weights.safetensors` or `learning_rate=0.005`. Filter by result type and use the arrow keys and Enter to open a record. File matches highlight the row without opening the underlying file. Switching projects remembers each workspace's last page and run.
+
+Use **Tab** to move through controls, **Escape** to dismiss a dialog and the moon or sun icon to switch themes. The navigation button at the top left toggles the sidebar. Charts have tabular data.
 
 ## Record a real CPU training run
 

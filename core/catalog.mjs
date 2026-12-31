@@ -1,6 +1,7 @@
 import { cite } from './evidence.mjs'
 import { saveMetric } from './formulas.mjs'
 import { connect } from './store.mjs'
+import { findRecords } from './search.mjs'
 import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -62,6 +63,7 @@ export function open(home = defaultHome(), desktop) {
           'scan.status',
           'scan.formats',
           'catalog.location',
+          'catalog.search',
           'catalog.previewImport',
           'file.preview',
         ].includes(action)
@@ -124,15 +126,23 @@ export function open(home = defaultHome(), desktop) {
     if (action === 'catalog.check') return store.check()
     if (action === 'catalog.backup') return store.backup()
     if (action === 'catalog.location') return store.location
+    if (action === 'catalog.search') {
+      function* metadata() {
+        for (const item of list()) yield store.read(item.id, true)
+      }
+      return findRecords(metadata(), a)
+    }
     if (action === 'catalog.previewImport' || action === 'catalog.import')
       return (await import('./manager-import.mjs')).managerImport(store, a, action === 'catalog.import')
     if (action === 'list') return list()
     if (action === 'preferences') {
-      if (a.view)
-        db.prepare('INSERT OR REPLACE INTO preferences VALUES(1,?)').run(
-          JSON.stringify(pick(a, ['view', 'current', 'dark', 'run'])),
-        )
-      return JSON.parse(db.prepare('SELECT data FROM preferences WHERE id=1').get()?.data || '{}')
+      const saved = JSON.parse(db.prepare('SELECT data FROM preferences WHERE id=1').get()?.data || '{}')
+      if (!a.view) return saved
+      const recent = saved.recent || {}
+      if (a.current && a.view !== 'Projects') recent[a.current] = pick(a, ['view', 'run'])
+      const next = { ...pick(a, ['view', 'current', 'dark', 'run']), recent }
+      db.prepare('INSERT OR REPLACE INTO preferences VALUES(1,?)').run(JSON.stringify(next))
+      return next
     }
     if (action === 'create') return insert(a.example ? example(id()) : project(a.name, a.objective))
     if (action === 'get') return read()
@@ -381,28 +391,40 @@ export function open(home = defaultHome(), desktop) {
       return compare(p, a.runs || p.runs.map((r) => r.id), a.baseline, a.metric, a.window)
     }
     if (action === 'context' || action === 'search') {
-      let p = read(),
-        q = (a.query || '').toLowerCase()
+      const p = read(),
+        q = String(a.query || '').toLowerCase()
+      const superseded = new Set(p.notes.map((n) => n.supersedes).filter(Boolean))
+      if (!ctx.human) {
+        if (p.notes.some((n) => n.private && (n.id === p.featured || n.text === p.brief))) {
+          p.brief = ''
+          p.next = ''
+        }
+        p.notes = p.notes.filter((n) => !n.private)
+      }
+      const matches = action === 'search' ? findRecords([p], a, superseded) : null
+      const hits = new Set(matches?.items.map((item) => item.run || item.subject))
       const attempts = p.runs
-        .filter((r) =>
-          JSON.stringify([
-            r.id,
-            r.name,
-            r.brief,
-            r.experiment,
-            r.error,
-            r.tags,
-            r.config,
-            r.dataset,
-            r.seed,
-            r.revision,
-            r.evaluation,
-            r.observed,
-            r.corrections,
-            p.notes.filter((n) => n.subject === r.id),
-          ])
-            .toLowerCase()
-            .includes(q),
+        .filter(
+          (r) =>
+            hits.has(r.id) ||
+            JSON.stringify([
+              r.id,
+              r.name,
+              r.brief,
+              r.experiment,
+              r.error,
+              r.tags,
+              r.config,
+              r.dataset,
+              r.seed,
+              r.revision,
+              r.evaluation,
+              r.observed,
+              r.corrections,
+              p.notes.filter((n) => n.subject === r.id),
+            ])
+              .toLowerCase()
+              .includes(q),
         )
         .map((r) => {
           const differences = ['revision', 'dataset', 'seed', 'evaluation', 'config'].filter(
@@ -451,12 +473,11 @@ export function open(home = defaultHome(), desktop) {
         baseline: p.baseline,
         metric: p.metric,
         ranking: rank(p),
+        ...(matches ? { matches } : {}),
         attempts,
-        notes: p.notes.filter((n) => !p.notes.some((o) => o.supersedes === n.id)),
-        history: p.notes.filter((n) => p.notes.some((o) => o.supersedes === n.id)),
-        questions: p.notes.filter(
-          (n) => n.kind === 'question' && !p.notes.some((x) => x.supersedes === n.id),
-        ),
+        notes: p.notes.filter((n) => !superseded.has(n.id)),
+        history: p.notes.filter((n) => superseded.has(n.id)),
+        questions: p.notes.filter((n) => n.kind === 'question' && !superseded.has(n.id)),
         reserved: (p.reservations || [])
           .filter((r) => !r.released)
           .map((r) => pick(r, ['run', 'actor', 'gpuHours', 'bytes', 'expires'])),

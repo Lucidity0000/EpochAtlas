@@ -104,6 +104,33 @@ def check(page, tmp):
     wait("71.2%")
     page.locator("table").get_by_text("attempt", exact=True).click()
     page.get_by_role("heading",name="Legacy run").first.wait_for()
+    # Switch projects by opening a checkpoint. Resume the other project's
+    # run from the switcher and verify exact file and journal destinations.
+    def search(text, kind):
+        page.keyboard.press("Control+k")
+        box = page.get_by_role("combobox",name="Search catalog")
+        box.fill(text)
+        page.locator('[role="option"][aria-selected="true"]').filter(has_text=kind).wait_for()
+        box.press("Enter")
+    search("r006-e75", "Checkpoint")
+    wait("R006 · R006-E75")
+    page.keyboard.press("Escape")
+    page.get_by_role("button",name="Switch project").click()
+    page.get_by_role("dialog").get_by_text("Earlier study",exact=True).click()
+    page.get_by_role("heading",name="Legacy run").first.wait_for()
+    search("R006-E100-weights", "File")
+    assert page.locator(".hitFile").inner_text() == "weights.safetensors"
+    search("Protocol correction", "Journal")
+    page.locator(".hitTarget").get_by_text("Protocol correction, see epoch 75", exact=True).wait_for()
+    search("val_loss", "Metric")
+    page.get_by_role("heading", name="Quick Plot",exact=True).wait_for()
+    page.keyboard.press("Control+k")
+    page.get_by_role("combobox",name="Search catalog").fill("weights.safetensors")
+    hits = page.locator('[role="option"]')
+    hits.first.wait_for()
+    page.keyboard.press("ArrowDown")
+    assert hits.nth(1).get_attribute("aria-selected") == "true"
+    page.keyboard.press("Escape")
 
 def main():
     with TemporaryDirectory() as tmp, sync_playwright() as runner:

@@ -845,7 +845,11 @@ function SourceData({ rows, frozen, point }) {
 
 export function QuickPlot() {
   const { p, param, show, openCP, backup, form, act, message } = useApp(),
-    [query, set] = useState(param || basePlot(p)),
+    [query, set] = useState(() => {
+      if (param?.plotId) return p.plots.find((q) => q.id === param.plotId) || basePlot(p)
+      if (param?.metricKey) return { ...basePlot(p), metrics: [param.metricKey] }
+      return param || basePlot(p)
+    }),
     [report, preview] = useState(null),
     ref = useRef()
   const [tab, mode] = useState('Training charts')

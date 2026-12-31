@@ -19,6 +19,8 @@ mlm storage plan --project transformer --free 100GB --protect published,active,s
 
 The fictional example project uses ID `transformer`. Add `--project ID` to address your own workspace. Run `mlm list --human` to find its ID. The default output is JSON. Plot output contains underlying rows with checkpoint IDs and units. Use the desktop to style a figure or export an image.
 
+`mlm search` includes a `matches` section for project metadata, runs, checkpoints, files, journal entries, saved figures and metrics. Search stays inside the selected project. Add `--kind Checkpoint` or `--kind File` to narrow the typed matches. The desktop's cross-project search is reserved for the researcher. Private journal revisions stay out of agent handoffs and search. A private correction keeps an earlier public finding in history.
+
 The CLI uses project agent permissions by default. The researcher may supply `--human` for a trusted local operation. An agent should never use it. The flag is an explicit declaration by a trusted caller. It is not an authentication mechanism. Only an authorized human may start a queued job. Configure agent read and annotation access from the desktop before sending observations. A launch request from an agent with launch permission creates a proposal for human review.
 
 ## Record new work

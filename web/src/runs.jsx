@@ -1,6 +1,6 @@
 import { tensorBoardExport } from '../../core/interchange.mjs'
 import { Artifact } from './Artifact.jsx'
-import React, { useState } from 'react'
+import React, { useState, useRef, useEffect } from 'react'
 import {
   Star,
   Search,
@@ -497,16 +497,22 @@ function Checks({ r, c }) {
     </>
   )
 }
-function FileTable({ list }) {
+function FileTable({ list, selected }) {
   const { call } = useApp(),
+    match = useRef(),
     [preview, set] = useState(null)
+  useEffect(() => {
+    match.current?.focus({ preventScroll: true })
+    match.current?.scrollIntoView({ block: 'center' })
+  }, [selected])
   return (
     <>
       <Table
         headers={['File', 'Role', 'Size', 'State', 'Identity']}
         rows={list.map((f) => [
           <button
-            className="link description"
+            className={'link description' + (selected === f.id ? ' hitFile' : '')}
+            ref={selected === f.id ? match : undefined}
             style={{ display: 'block', textAlign: 'left', overflowWrap: 'anywhere' }}
             title={f.path}
             onClick={async () => set(await call('file.preview', { id: f.id }))}
@@ -668,7 +674,7 @@ export function CheckpointView() {
   const [near, allow] = useState(false)
   const { p, modal, show, close, go, plot, backup, act, form } = useApp(),
     r = p.runs.find((r) => r.id === modal.run),
-    c = r.checkpoints.find((c) => c.id === modal.id)
+    c = r?.checkpoints.find((c) => c.id === modal.id)
   if (!c)
     return (
       <Modal title="Checkpoint unavailable" close={close}>
@@ -763,8 +769,8 @@ export function CheckpointView() {
 }
 export function RunDetail() {
   const { p, param, show, act, form, plot, backup, go, call } = useApp(),
-    r = p.runs.find((r) => r.id === param),
-    [tab, set] = useState('Metrics'),
+    r = p.runs.find((r) => r.id === (param?.id || param)),
+    [tab, set] = useState(param?.tab || 'Metrics'),
     [key, change] = useState(p.metric)
   if (!r) return <Empty>Run unavailable</Empty>
   const parent = p.runs.find((x) => x.id === r.parent),
@@ -1004,7 +1010,7 @@ export function RunDetail() {
       )}
       {tab === 'Files' && (
         <Card title="Indexed files">
-          <FileTable list={files(r)} />
+          <FileTable list={files(r)} selected={param?.file} />
         </Card>
       )}
       {tab === 'Console' && <Json data={r.logs || r.error || 'No console captured'} />}
