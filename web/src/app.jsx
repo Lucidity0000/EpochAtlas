@@ -439,7 +439,7 @@ function App({ prefs, location }) {
           </header>
           <div className="content stack">
             <ViewBoundary key={p.id + view + visit} go={go}>
-              {opening ? <Empty>{alert || 'Opening measurements…'}</Empty> : <Page />}
+              {opening ? <Empty>Opening measurements…</Empty> : <Page />}
             </ViewBoundary>
           </div>
         </main>
@@ -470,7 +470,7 @@ function App({ prefs, location }) {
       {modal?.type === 'managerImport' && <ManagerImport />}
       {loadingEvidence && (
         <Modal title="Opening evidence" close={close}>
-          <Empty>{alert || 'Opening measurements…'}</Empty>
+          <Empty>Opening measurements…</Empty>
         </Modal>
       )}
       {!loadingEvidence && modal?.type === 'note' && <NoteForm />}

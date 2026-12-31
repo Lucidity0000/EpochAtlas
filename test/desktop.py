@@ -111,8 +111,10 @@ def check(page, tmp):
     page.keyboard.press("Escape")
     wait("Source data · 6")
     nav("Settings")
-    page.locator("label").filter(has_text="Preferred metric").locator("select").select_option("val_macro_f1")
-    page.wait_for_timeout(300)
+    with page.expect_response(lambda r: r.url.endswith("/api") and
+                              r.request.post_data_json["action"] == "get") as refreshed:
+        page.locator("label").filter(has_text="Preferred metric").locator("select").select_option("val_macro_f1")
+    assert refreshed.value.json()["project"]["metric"] == "val_macro_f1"
     nav("Overview")
     wait("92.7%")
     page.keyboard.press("Control+k")
@@ -131,8 +133,7 @@ def check(page, tmp):
     wait("Protocol correction, see epoch 75")
     for name in ["Runs","Checkpoints","Lineage","Disk map","Drive backups","Agents","Queue","Settings"]:
         nav(name)
-        page.wait_for_timeout(150)
-        assert page.locator("h1").count() > 0
+        page.get_by_role("heading", level=1, name=name, exact=True).wait_for()
         assert page.locator("body").evaluate("(e)=>e.scrollWidth<=window.innerWidth")
     exported = tmp / "earlier catalog.json"
     source = {
