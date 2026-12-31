@@ -2,6 +2,8 @@ import { cite } from './evidence.mjs'
 import { saveMetric } from './formulas.mjs'
 import { connect } from './store.mjs'
 import { findRecords } from './search.mjs'
+import { agentData, prepareAgentSearch } from './agent-data.mjs'
+import { sanitized } from './recorder.mjs'
 import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -78,8 +80,10 @@ export function open(home = defaultHome(), desktop) {
           'file.preview',
         ].includes(action)
       try {
+        let canRead = human
         if (!human) {
           const policy = { ...defaults, ...read().settings.permissions }
+          canRead = !!policy.read
           const scope = readable.includes(action)
             ? 'read'
             : [
@@ -108,6 +112,14 @@ export function open(home = defaultHome(), desktop) {
         }
         const result = await perform(ctx, action, args)
         if (record) audit('ok', result?.id)
+        if (!canRead) return { ok: true, ...pick(result || {}, ['id', 'status', 'created']) }
+        if (
+          !human &&
+          (action.startsWith('run.') ||
+            action.startsWith('queue.') ||
+            ['note', 'context', 'search'].includes(action))
+        )
+          return agentData(result ?? { ok: true })
         return result ?? { ok: true }
       } catch (e) {
         if (record) audit('error')
@@ -234,6 +246,9 @@ export function open(home = defaultHome(), desktop) {
                 'hardware',
               ],
         )
+        for (const field of ['config', 'observed']) {
+          if (Object.hasOwn(change, field)) change[field] = sanitized(change[field])
+        }
         if (change.parent) {
           const visited = new Set([r.id])
           let ancestor = change.parent
@@ -316,7 +331,9 @@ export function open(home = defaultHome(), desktop) {
           throw Error('Human corrections are protected')
         const evidence = (a.evidence ?? prior?.evidence ?? []).map((e) => {
           const existing = prior?.evidence?.find((ref) => canonical(ref) === canonical(e))
-          return existing || cite(p, e)
+          if (existing) return existing
+          const reference = cite(p, e)
+          return ctx.human ? reference : agentData(reference)
         })
         const entry = {
           ...pick(a, ['method', 'verdict', 'supersedes', 'kind', 'reproduce_from', 'baseline_run_id']),
@@ -440,13 +457,7 @@ export function open(home = defaultHome(), desktop) {
       const p = read(),
         q = String(a.query || '').toLowerCase()
       const superseded = new Set(p.notes.map((n) => n.supersedes).filter(Boolean))
-      if (!ctx.human) {
-        if (p.notes.some((n) => n.private && (n.id === p.featured || n.text === p.brief))) {
-          p.brief = ''
-          p.next = ''
-        }
-        p.notes = p.notes.filter((n) => !n.private)
-      }
+      if (!ctx.human) prepareAgentSearch(p)
       const matches = action === 'search' ? findRecords([p], a, superseded) : null
       const hits = new Set(matches?.items.map((item) => item.run || item.subject))
       const attempts = p.runs

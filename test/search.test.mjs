@@ -95,3 +95,69 @@ test('A11 · private revisions stay out of agent handoffs without reinstating an
   assert.equal(local.total, 1)
   assert.match(local.items[0].detail, /Private/)
 })
+
+test('AG-03 · private configuration fields are excluded before matching and in status, citations and acknowledgments', async (t) => {
+  const { ctx, agent } = fixture(t)
+  ctx.edit((p) => {
+    const r = p.runs[2]
+    p.settings.permissions = { read: true, annotate: true }
+    r.config = { ...r.config, token: 'old-token-sentinel', nested: { prompt: 'older-prompt-sentinel' } }
+    r.command = 'train with command-sentinel'
+    r.logs = 'console-sentinel'
+    r.points[0].batch = { samples: [{ id: 'private-sample-sentinel' }] }
+    r.points[0].values.loss_per_token = 0.4
+  })
+  await ctx.dispatch('correct', {
+    run: 'R006',
+    config: { lr: 0.05, prompt: 'prompt-sentinel', token: 'new-token-sentinel' },
+    observed: { apiKey: 'new-key-sentinel', layers: 3 },
+  })
+  const note = await ctx.dispatch('note', {
+    subject: 'R006',
+    text: 'Source references',
+    evidence: [
+      { kind: 'config', run_id: 'R006', field: 'prompt', source: 'config' },
+      { kind: 'log', run_id: 'R006', excerpt: 'console-sentinel' },
+    ],
+  })
+  assert.equal(note.evidence[0].value, 'prompt-sentinel')
+  const local = await ctx.dispatch('run.status', { run: 'R006' })
+  assert.equal(local.config.prompt, 'prompt-sentinel')
+  assert.equal(local.logs, 'console-sentinel')
+  assert.equal(local.config.token, '[redacted]')
+  assert.equal(local.observed.apiKey, '[redacted]')
+  for (const action of ['context', 'run.status', 'search']) {
+    const result = await agent.dispatch(action, { run: 'R006', query: 'sentinel' })
+    assert.doesNotMatch(JSON.stringify(result), /sentinel/, action)
+    if (action === 'search') {
+      assert.equal(result.matches.total, 0)
+      assert.deepEqual(result.attempts, [])
+    }
+    if (action === 'run.status') {
+      assert.equal(result.config.lr, 0.05)
+      assert.equal(result.observed.layers, 3)
+      assert.equal(result.points[0].values.val_accuracy, 78.1)
+      assert.equal(result.points[0].values.loss_per_token, 0.4)
+    }
+  }
+  const answer = await agent.dispatch('note', {
+    text: 'Checked the original setting',
+    evidence: [{ kind: 'config', run_id: 'R006', field: 'prompt' }],
+  })
+  assert.equal(answer.evidence[0].value, '[redacted]')
+  assert.equal(ctx.read().notes.at(-1).evidence[0].value, '[redacted]')
+  const record = await agent.dispatch('run.register', {
+    experiment: 'write check',
+    config: { prompt: 'private-sentinel' },
+  })
+  assert.doesNotMatch(JSON.stringify(record), /sentinel/)
+  ctx.edit((p) => {
+    p.settings.permissions = { read: false, annotate: true }
+  })
+  const ack = await agent.dispatch('run.metric', { run: record.id, epoch: 1, values: { loss: 0.25 } })
+  assert.deepEqual(ack, { ok: true, id: record.id, status: 'running', created: record.created })
+  await assert.rejects(agent.dispatch('run.status', { run: record.id }), /Permission denied/)
+  const own = await ctx.dispatch('run.status', { run: record.id })
+  assert.equal(own.points[0].values.loss, 0.25)
+  assert.equal(own.config.prompt, 'private-sentinel')
+})
