@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -58,7 +59,31 @@ train()
     print("Detached recorder completed CPU training after CLI exit")
 
 
-def verify(root, home, *, legacy=False):
+def verify_sdk_loop(call, root):
+    project = call("create", "--human", "--name", "SDK loop check")["id"]
+    script = '''
+import sys
+from mlm import Run
+calls = []
+def track(event, args):
+    if event == "subprocess.Popen":
+        calls.append(args[0])
+with Run(compact=True) as r:
+    sys.addaudithook(track)
+    for step in range(32):
+        r.log({"val_loss": 1 / (step + 1)}, step=step)
+    assert calls == [], calls
+'''
+    result = call(
+        "run", "--human", "--project", project, "--cwd", str(root / "sdk"),
+        "--experiment", "SDK loop", "--", sys.executable, "-c", script
+    )
+    assert result["status"] == "completed", result.get("logs")
+    assert [pt["step"] for pt in result["points"]] == list(range(32))
+    print("Managed SDK recorded 32 measurements without starting extra CLI processes")
+
+
+def verify(root, home, *, legacy=False, sdk_loop=True):
     win = sys.platform == "win32"
     executable = root / ("EpochAtlas.exe" if win else "EpochAtlas")
     env = dict(os.environ, MLM_HOME=str(home / "catalog"), PYTHONDONTWRITEBYTECODE="1")
@@ -81,6 +106,8 @@ def verify(root, home, *, legacy=False):
         checkpoints = call("compare", "--checkpoints", "R006-E75,R006-E100", "--baseline", "R006-E75")
         assert checkpoints[1]["change"] == "-0.3 percentage points"
         verify_detached(call, root, project["id"])
+        if sdk_loop and sys.platform == "linux" and re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", Path(sys.executable).name):
+            verify_sdk_loop(call, root)
     smoke = subprocess.run(
         [str(executable), *([] if win or os.getenv("DISPLAY") else ["--ozone-platform=headless"]), "--disable-gpu",
          "--user-data-dir=" + str(home / "profile"), "--smoke-test"],

@@ -219,28 +219,55 @@ export function connect(home, summarize) {
   // Pin metadata and compressed blocks in one read transaction. The caller
   // can then stream the JSON without holding a SQLite snapshot open or
   // expanding a second copy of the whole project in the server.
-  const snapshot = (key, known) =>
+  const snapshot = (key, known, { deferFigures, detailRun, metadataOnly } = {}) =>
     transact(() => {
       const { project, revision } = record(key)
       const streams = new Map()
       const missing = new Map()
       const cached = new Set(known)
+      if (metadataOnly) deferFigures = true
       function add(kind, owner, field) {
         const digests = (owner[field] = [])
         streams.set(streamKey(kind, owner.id), { digests, remaining: owner[field + 'Length'] })
       }
       for (const r of project.runs) {
         delete r.receipts // Replay receipts are internal to the recorder.
-        add('run', r, 'points')
+        // Only Run detail needs the console and device history. A null
+        // selection requests neither. Unscoped callers keep the full data.
+        if (detailRun !== undefined && detailRun !== r.id && (r.logs || r.telemetry?.length)) {
+          r.diagnosticsDeferred = true
+          delete r.logs
+          delete r.telemetry
+        }
+        if (metadataOnly) delete r.pointsLength
+        else add('run', r, 'points')
       }
       for (const q of project.plots) {
-        if (q.frozenSnapshot || q.frozenLength) add('plot', q, 'frozen')
+        if (q.frozenSnapshot || q.frozenLength) {
+          if (deferFigures) {
+            q.frozenDeferred = true
+            delete q.definitions
+            delete q.frozenRuns
+          } else add('plot', q, 'frozen')
+        }
         delete q.frozenSnapshot
         if (!q.frozen) delete q.frozenLength
       }
+      // Projects and Queue don't render measurements. Do not even walk
+      // the SQLite series index when monitoring jobs in those views.
+      if (metadataOnly)
+        return {
+          project,
+          *json() {
+            yield JSON.stringify({ project, revision, metadataOnly: true })
+          },
+        }
       const content = db.prepare('SELECT content FROM series WHERE project=? AND stream=? AND block=?')
+      const where = deferFigures ? ` AND stream LIKE '["run",%'` : ''
       for (const b of db
-        .prepare('SELECT stream,block,count,digest FROM series WHERE project=? ORDER BY stream,block')
+        .prepare(
+          'SELECT stream,block,count,digest FROM series WHERE project=?' + where + ' ORDER BY stream,block',
+        )
         .iterate(key)) {
         const stream = streams.get(b.stream)
         if (!stream || stream.digests.length !== b.block) throw Error('Missing catalog data block')
@@ -263,6 +290,56 @@ export function connect(home, summarize) {
       }
       return { project, json }
     })
+  // Pin one immutable figure at a time. Stream its original rows in blocks
+  // so the Electron main process never materializes the whole JSON array.
+  const frozenPlot = (key, id) =>
+    transact(() => {
+      const plot = record(key).project.plots.find((q) => q.id === id)
+      if (!plot || !(plot.frozenSnapshot || plot.frozenLength)) throw Error('Frozen figure not found')
+      const blocks = db
+        .prepare('SELECT block,count,digest,content FROM series WHERE project=? AND stream=? ORDER BY block')
+        .all(key, streamKey('plot', id))
+      let count = 0
+      for (const [i, block] of blocks.entries()) {
+        if (block.block !== i || block.count < 1) throw Error('Missing catalog data block')
+        count += block.count
+      }
+      if (count !== plot.frozenLength) throw Error('Missing catalog measurements for ' + id)
+      delete plot.frozenSnapshot
+      delete plot.frozenLength
+      return function* json() {
+        yield JSON.stringify(plot).slice(0, -1) + ',"frozen":['
+        for (const block of blocks) {
+          if (block.block) yield ','
+          yield unpack(block).subarray(1, -1)
+        }
+        yield ']}'
+      }
+    })
+  // The selection in a saved query may include runs with no plotted row.
+  // Link only actual evidence, retaining at most one decoded block at a time.
+  const figureEvidence = (key, run) =>
+    transact(() => {
+      const ids = []
+      const rows = db.prepare(
+        'SELECT content,digest,count FROM series WHERE project=? AND stream=? ORDER BY block',
+      )
+      for (const q of record(key).project.plots) {
+        if (!q.frozenLength || (Array.isArray(q.runs) && !q.runs.includes(run))) continue
+        for (const block of rows.iterate(key, streamKey('plot', q.id))) {
+          if (decode(block).some((pt) => pt.run === run)) {
+            ids.push(q.id)
+            break
+          }
+        }
+      }
+      return ids
+    })
+  // SQLite's data_version changes only for commits on OTHER connections.
+  // Count our own saves too. A rollback merely causes an extra refresh.
+  const dataVersion = db.prepare('PRAGMA data_version')
+  let localChanges = 0
+  const version = () => localChanges + '/' + dataVersion.get().data_version
   function saveProject(p, data, insert = false) {
     const info = JSON.stringify(summarize(p))
     if (insert)
@@ -272,6 +349,7 @@ export function connect(home, summarize) {
         .changes !== 1
     )
       throw Error('Missing project')
+    localChanges++
   }
   function putBlock(put, key, stream, block, part, previousDigest) {
     const raw = Buffer.from(JSON.stringify(part)),
@@ -476,9 +554,12 @@ export function connect(home, summarize) {
   return {
     db,
     location,
+    version,
     list,
     workloads,
     snapshot,
+    frozenPlot,
+    figureEvidence,
     appendMetrics,
     summary: (key) => {
       const row = db.prepare('SELECT summary FROM projects WHERE id=?').get(key)

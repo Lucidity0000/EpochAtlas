@@ -43,7 +43,7 @@ def verify_upgrade(root, home, previous_version, install_new):
 
     assert version() == previous_version
     legacy = previous_version == "1.0.0-rc.1"
-    project = verify(root, home, legacy=legacy)
+    project = verify(root, home, legacy=legacy, sdk_loop=False)
     call = packaged_cli(root, home)
     figure = call("call", "plot.save", "--project", project, "--human",
                   "--name", "Before upgrade", "--metrics", "val_loss", "--freeze", "--pinned")

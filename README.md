@@ -12,6 +12,10 @@ Moving from the Python ML Experiment Manager 0.1 build? [Compare the builds](STA
 
 ## Daily training with the current source
 
+In the **full desktop**, leave **Queue** open to monitor a long job. Queue and Projects use project metadata and skip measurement histories. Open a run for its console and device samples, or select a frozen figure to retrieve its original rows. Returning to an analysis view reloads measurements from the local catalog. Minimizing the desktop pauses the Queue display's hardware sampling. Recorders, job scheduling, alerts and configured watches keep working while the app is open.
+
+For managed Linux jobs launched directly with Python, the bundled SDK can send compact measurements to the running recorder without starting a process on every step. Acknowledgments still wait for the catalog write. See the [SDK guide](sdk/README.md#frequent-measurements) for compatibility and fallback behavior.
+
 For a lightweight setup on a machine with Node.js 24 and a modern browser, extract **EpochAtlas-Lite.zip** and run `node cli.mjs serve` in the extracted folder. Open the private loopback URL it prints on that computer. Do not share the URL or forward its port. Leave the terminal running for queue starts, folder watches and scheduled checks. Enter paths directly. The native file picker, desktop notifications, persistent OS credential storage and bundled WSL bridge require the desktop build.
 
 To build the Lite ZIP from this checkout on Linux with Node.js 24, npm and `zip`, run

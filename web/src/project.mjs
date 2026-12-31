@@ -1,10 +1,11 @@
 // Retain only blocks referenced by the active snapshot. A failed or superseded
 // refresh must leave the displayed project and its cache intact.
-export function restoreProject({ project, revision, blocks }, previous) {
+export function restoreProject({ project, revision, blocks, metadataOnly = false }, previous) {
   if (previous?.project.id !== project.id) previous = undefined
   const cache = new Map()
   const series = new Map()
   const discovered = new Set()
+  if (metadataOnly) return { project, revision, metadataOnly, cache, series, discovered }
   function restore(owner, field) {
     const digests = owner[field]
     const key = JSON.stringify([field, owner.id])
@@ -39,5 +40,5 @@ export function restoreProject({ project, revision, blocks }, previous) {
   }
   for (const run of project.runs) restore(run, 'points')
   for (const plot of project.plots) if (plot.frozen) restore(plot, 'frozen')
-  return { project, revision, cache, series, discovered }
+  return { project, revision, metadataOnly, cache, series, discovered }
 }

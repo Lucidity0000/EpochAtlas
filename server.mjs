@@ -3,45 +3,88 @@ import { pipeline } from 'node:stream/promises'
 import fs from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { open } from './core/catalog.mjs'
-import { startArchive } from './core/archive.mjs'
-import { startExecution } from './core/execution.mjs'
-import { startWatchers } from './core/discovery.mjs'
 
 export async function serve({ port = 0, picker, notify, desktop, home } = {}) {
   const catalog = open(home, desktop),
     secret = randomBytes(32).toString('hex'),
-    cleanups = [],
     watched = new Map()
-  let closed = false
-  const start = async (key) => {
-    if (closed || watched.has(key)) return
-    const ctx = catalog.context(key)
-    const info = ctx.summary()
-    cleanups.push(startArchive(ctx), startExecution(ctx), startWatchers(ctx))
-    watched.set(key, null)
-    try {
-      if (info.running || (info.starting ?? ctx.metadata().jobs.some((j) => j.status === 'starting')))
-        await ctx.dispatch('run.reconcile')
-    } catch (e) {
-      console.error(e.message)
-    }
-  }
-  // A CLI or SDK client can create a project while this server is already
-  // open. Start its workers once, even when the browser is in the background.
-  const poll = async () => {
-    for (const p of catalog.list()) {
-      if (!watched.has(p.id)) await start(p.id)
+  let closed = false,
+    polling = false,
+    lastVersion
+  const executing = new Set()
+  // Use one clock for the entire catalog. Leave idle projects without
+  // timers or live contexts, including while the window is minimized.
+  async function sync() {
+    const version = catalog.version()
+    if (version === lastVersion) return
+    for (const item of catalog.list()) {
       if (closed) return
-      if (!notify || watched.get(p.id) === p.revision) continue
-      watched.set(p.id, p.revision)
-      const snapshot = catalog.context(p.id).metadata()
-      if (snapshot.settings.notifications) notify(snapshot)
+      const state = watched.get(item.id) || {}
+      if (state.revision === item.revision) continue
+      watched.set(item.id, state)
+      const ctx = catalog.context(item.id)
+      const p =
+        item.hasRoots == null || item.archivePending == null || item.executionPending == null
+          ? ctx.serviceSummary()
+          : item
+      if (
+        !state.archive &&
+        (p.archivePending !== false || (state.revision == null && p.transferring !== false))
+      ) {
+        const { startArchive } = await import('./core/archive.mjs')
+        if (closed) return
+        state.archive = startArchive(ctx)
+      } else if (state.archive && !p.archivePending && !p.transferring) {
+        state.archive()
+        delete state.archive
+      }
+      if (!state.watcher && p.hasRoots !== false) {
+        const { startWatchers } = await import('./core/discovery.mjs')
+        if (closed) return
+        state.watcher = startWatchers(ctx)
+      } else if (state.watcher && p.hasRoots === false) {
+        state.watcher()
+        delete state.watcher
+      }
+      if (p.executionPending !== false) {
+        if (!state.execution) {
+          const { executionService } = await import('./core/execution.mjs')
+          if (closed) return
+          state.execution = executionService(ctx)
+        }
+        executing.add(state.execution.tick)
+      } else if (state.execution) {
+        executing.delete(state.execution.tick)
+        state.execution.close()
+        delete state.execution
+      }
+      if (
+        state.revision == null &&
+        (p.running || (p.starting ?? ctx.metadata().jobs.some((j) => j.status === 'starting')))
+      )
+        await ctx.dispatch('run.reconcile').catch((e) => console.error(e.message))
+      if (closed) return
+      if (notify && p.notifications !== false) {
+        const snapshot = ctx.metadata()
+        if (snapshot.settings.notifications) notify(snapshot)
+      }
+      state.revision = item.revision
+    }
+    lastVersion = version
+  }
+  const poll = async () => {
+    if (polling || closed) return
+    polling = true
+    try {
+      await sync()
+      if (!closed) for (const tick of executing) void tick()
+    } finally {
+      polling = false
     }
   }
-  await poll()
-  const timer = setInterval(() => poll().catch((e) => console.error(e.message)), 10000)
+  await sync()
+  const timer = setInterval(() => poll().catch((e) => console.error(e.message)), 2000)
   timer.unref()
-  cleanups.push(() => clearInterval(timer))
   let origin
   const server = http.createServer(async (req, res) => {
     const json = (data, status = 200) => {
@@ -75,8 +118,20 @@ export async function serve({ port = 0, picker, notify, desktop, home } = {}) {
           return json(await picker(args))
         }
         const ctx = catalog.context(project || 'transformer')
+        if (action === 'list' && args?.volumes && Object.hasOwn(args, 'ifVersion')) {
+          const version = catalog.version()
+          if (args.ifVersion === version) return json({ version })
+          return json({ version, items: await ctx.dispatch(action, args) })
+        }
+        if (action === 'plot.get') {
+          const json = ctx.frozenPlot(args.id)
+          res.setHeader('Content-Type', 'application/json')
+          await pipeline(json(), res)
+          return
+        }
+        if (action === 'plot.evidence') return json(ctx.figureEvidence(args.run))
         if (action === 'get' && Array.isArray(args?.knownBlocks)) {
-          const snapshot = ctx.snapshot(args.knownBlocks)
+          const snapshot = ctx.snapshot(args.knownBlocks, args)
           if (notify && snapshot.project.settings.notifications) notify(snapshot.project)
           res.setHeader('Content-Type', 'application/json')
           await pipeline(snapshot.json(), res)
@@ -86,7 +141,6 @@ export async function serve({ port = 0, picker, notify, desktop, home } = {}) {
         if (args?.compact === true && ['correct', 'plot.save'].includes(action))
           return json({ id: result.id })
         if (action === 'catalog.location') return json({ ...result, picker: !!picker })
-        if (action === 'create' || action === 'catalog.import') await start(result.id)
         if (notify && action === 'get' && result.settings.notifications) notify(result)
         return json(result)
       }
@@ -128,8 +182,15 @@ export async function serve({ port = 0, picker, notify, desktop, home } = {}) {
     url: origin + '/#' + secret,
     close() {
       closed = true
+      clearInterval(timer)
       server.close()
-      for (let fn of cleanups) fn?.()
+      for (const state of watched.values()) {
+        state.execution?.close()
+        state.watcher?.()
+        state.archive?.()
+      }
+      executing.clear()
+      watched.clear()
       catalog.close()
     },
   }

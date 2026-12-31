@@ -39,11 +39,25 @@ RC3 adds regression coverage for column mapping conflicts, JSON round trips, sha
 
 ## Daily training checks
 
-On Linux x64 with Node 24.22.3, all 207 Node tests passed with loopback fixtures enabled. The extracted Lite ZIP passed four Chromium workflows, including a CPU evaluation. Both Lite and the Linux portable build recorded attached and detached CPU training. The Linux desktop passed its headless startup check. These source checks do not certify the Windows build, GPU telemetry, live cloud services or remote schedulers.
+On Linux x64 with Node 24.22.3, 213 Node tests passed with loopback fixtures enabled. Five Chromium workflows covered the dashboard, chart exports, research, large catalogs and on-demand figures. Both Lite and the Linux portable build recorded attached and detached CPU training. The Linux desktop passed its headless startup check. These source checks do not certify native Windows operation, GPU telemetry, live cloud services or remote schedulers.
 
-The comparison uses `d6e645d` as the baseline. Values are medians of three local trials with synthetic inputs. They describe the measured process or view only. Actual memory depends on the model, observation shape and catalog size.
+### Full desktop
 
-| Workload | Baseline | Current source |
+The following measurements compare the optimized full desktop with `0b33b37`, which already included the shared dashboard improvements. They are medians of three local Linux x64 trials with synthetic data.
+
+| Workload | Before | Optimized |
+| --- | ---: | ---: |
+| Open Checkpoints, peak sampled memory across the Electron process tree | 462 MiB | 290 MiB |
+| Record 32 sequential compact Python SDK observations | 2,345 ms | 50 ms |
+| Extra CLI launches during those 32 writes | 32 | 0 |
+
+The desktop startup check used Electron 42.11.18 in headless mode with GPU acceleration disabled and a fresh profile for each launch. A synthetic project contained 64 runs, 64,000 observations, console and device histories, and four frozen figures containing 160,000 rows in total. The measurement sums proportional set size (PSS) across the application and child processes, counting shared pages proportionally. It excludes the training process. The SDK trial used a direct managed Python launch and the bundled Electron runtime. It timed the synchronous logging loop only. Training throughput depends on the workload.
+
+### Shared dashboard and import changes
+
+The earlier comparison below measured `0b33b37` against `d6e645d`. Values are medians of three local trials with synthetic inputs. They describe the measured process or view only. Actual memory depends on the model, observation shape and catalog size.
+
+| Workload | Baseline | After shared changes |
 | --- | ---: | ---: |
 | Import a 150,000-row CSV and a one-row CSV into an empty project, peak Node RSS | 319 MiB | 182 MiB |
 | Attach the Python SDK to a 50,000-point run and log one value, peak Python RSS | 76 MiB | 14 MiB using `compact=True` |
@@ -57,7 +71,8 @@ Run `MLM_LOOPBACK_TESTS=1 npm test` and, after building, `python3 test/large-ui.
 
 ## Operational limits
 
-- SQLite stores compressed, checksummed chunks for observations and frozen rows. Browser refreshes reuse unchanged chunks and still receive project metadata. The first load retains the selected project's measurements and frozen rows in browser memory. Large scans, full exports, changes to formulas and detailed plots can still require memory proportional to the selected data. Compact writes update project metadata, including event receipts, and read at most two blocks of observations for the target run. Each online SDK call starts a CLI process. Streaming discovery caps individual records and non-streamable sidecars at 8 MiB. See [import limits](DISCOVERY.md).
+- SQLite stores compressed, checksummed chunks for observations and frozen rows. Projects and Queue skip observation histories. Analysis views still load the selected project's measurements and reuse unchanged chunks on refresh. Frozen figures load when opened. Large scans, full exports, changes to formulas and detailed plots can still require memory proportional to the selected data. The server still parses project metadata, including console histories, when preparing a changed snapshot.
+- Compact writes update project metadata, including event receipts, and read at most two blocks of observations for the target run. The direct recorder connection is available to managed Python commands on Linux. Other online SDK calls use the CLI. Streaming discovery caps individual records and non-streamable sidecars at 8 MiB. See [import limits](DISCOVERY.md).
 - Protocol equivalence depends on recorded versions and instrumentation. Opaque model formats remain opaque. The bundled evaluator is for the example model. Other models need the researcher's trusted evaluator. See [research workflows](RESEARCH.md).
 - Child processes run with the user's privileges. Review arguments, snapshots, exclusion lists and mutable dependencies. Python environment preparation uses local, hash-locked wheels. Drivers, system packages and remote file staging remain external. A disconnected child can outlive a recorder.
 - Google Drive needs an authorized desktop OAuth client and an unlocked OS keyring for durable credentials, or a temporary token. The application provides no shared cloud credentials. Remote gateways, Slurm and HTTPS webhooks are opt-in. Network and OS keyring tests used substitutes.

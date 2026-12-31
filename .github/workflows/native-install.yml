@@ -56,6 +56,7 @@ jobs:
           python test/desktop.py
           python test/charts.py
           python test/research.py
+          python test/figures-ui.py
           npm run package:lite
           unzip -q out/EpochAtlas-Lite.zip -d "$RUNNER_TEMP/lite"
           python test/large-ui.py "$RUNNER_TEMP/lite/EpochAtlas-Lite"

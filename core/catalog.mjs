@@ -36,19 +36,23 @@ const readable = [
 export const defaultHome = () => process.env.MLM_HOME || path.join(os.homedir(), '.mlm')
 const pick = (v, keys) => Object.fromEntries(keys.filter((k) => Object.hasOwn(v, k)).map((k) => [k, v[k]]))
 function summarize(p) {
+  const running = p.runs.filter((r) => r.status === 'running').length
+  const starting = p.jobs.some((j) => j.status === 'starting')
+  const fastPoll = !!(p.scheduler || p.webhook || p.jobs.some((j) => j.batchId && j.status === 'queued'))
   return {
     ...pick(p, ['id', 'name', 'objective', 'updated', 'starred', 'example']),
     busy: [...p.jobs, ...p.runs, ...p.transfers].some((x) =>
       ['queued', 'starting', 'paused', 'running'].includes(x.status),
     ),
     count: p.runs.length,
-    running: p.runs.filter((r) => r.status === 'running').length,
-    starting: p.jobs.some((j) => j.status === 'starting'),
+    running,
+    starting,
+    fastPoll,
+    notifications: !!p.settings?.notifications,
     executionPending: !!(
-      p.scheduler ||
-      p.webhook ||
-      p.runs.some((r) => r.status === 'running') ||
-      p.jobs.some((j) => j.status === 'starting' || (j.batchId && j.status === 'queued')) ||
+      fastPoll ||
+      running ||
+      starting ||
       p.transfers.some((t) => t.status === 'failed' && !p.alerts?.some((a) => a.transfer === t.id))
     ),
     hasRoots: !!p.roots?.length,
@@ -146,7 +150,11 @@ export function open(home = defaultHome(), desktop) {
     const ctx = {
       home,
       projectId: key,
-      snapshot: (known) => store.snapshot(key, known),
+      snapshot: (known, options) => store.snapshot(key, known, options),
+      frozenPlot: (id) => store.frozenPlot(key, id),
+      figureEvidence: (run) => store.figureEvidence(key, run),
+      // Reconstruct worker hints for catalogs written before they existed.
+      serviceSummary: () => summarize(metadata()),
       summary,
       executionPending: () => summary().executionPending !== false,
       appendMetrics: (runId, fn, replay) => store.appendMetrics(key, runId, fn, replay),
@@ -614,5 +622,5 @@ export function open(home = defaultHome(), desktop) {
     if (/^(queue|run)\./.test(action)) return (await import('./execution.mjs')).handle(ctx, action, a)
     throw Error('Unknown action ' + action)
   }
-  return { context, list, close: () => db.close() }
+  return { context, list, version: store.version, close: () => db.close() }
 }

@@ -11,7 +11,54 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+import threading
 import uuid
+
+
+_pipe_lock = threading.Lock()
+_pipe_failed = False
+
+
+def _recorder_call(project, action, payload):
+    """Use the Linux recorder's inherited pipe for synchronous compact writes."""
+    global _pipe_failed
+    if (_pipe_failed or sys.platform != "linux" or os.getenv("MLM_SDK_PARENT") != str(os.getppid())
+            or os.getenv("MLM_WSL_BRIDGE") or project != os.getenv("MLM_PROJECT")
+            or action not in ("run.heartbeat", "run.metric") or payload.get("compact") is not True):
+        return None
+    import socket
+    import struct
+    if not hasattr(socket, "SO_PEERCRED"):
+        return None
+    request = {"project": project, "action": action, "payload": payload}
+    frame = json.dumps(request, allow_nan=False).encode("ascii") + b"\n"
+    if len(frame) > 1024 * 1024:
+        return None
+    with _pipe_lock:
+        if _pipe_failed:
+            return None
+        try:
+            # A fork, wrapper or user script can close or reuse descriptor 3.
+            # Verify the peer process and user before sending any metadata.
+            with socket.fromfd(3, socket.AF_UNIX, socket.SOCK_STREAM) as pipe:
+                peer = pipe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                pid, uid, _ = struct.unpack("iII", peer)
+                if pid != os.getppid() or uid != os.geteuid():
+                    return None
+                pipe.settimeout(30)
+                pipe.sendall(frame)
+                with pipe.makefile("rb") as source:
+                    reply = json.loads(source.readline(65536))
+            if reply.get("eventId") != payload["eventId"]:
+                raise ValueError("Unexpected recorder reply")
+            if "error" in reply:
+                raise RuntimeError(json.dumps({"error": reply["error"]}, separators=(",", ":")))
+            return reply["result"]
+        except (OSError, ValueError, KeyError, AttributeError):
+            # Do not reuse a channel after a lost acknowledgement. The CLI
+            # retries this exact payload with its original event ID.
+            _pipe_failed = True
+            return None
 
 
 def _number(v):
@@ -91,6 +138,10 @@ class Run:
             return
         if self.compact or action in ("run.register", "run.checkpoint"):
             payload["compact"] = True
+        if self.managed:
+            reply = _recorder_call(self.project, action, payload)
+            if reply is not None:
+                return reply
         return _call(self.project, action, payload, self.human)
 
     def heartbeat(self, **fields):

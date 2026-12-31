@@ -5,9 +5,10 @@ export const useApp = () => useContext(AppContext)
 const secret = location.hash.slice(1) || sessionStorage.getItem('key')
 sessionStorage.setItem('key', secret)
 history.replaceState(null, '', location.pathname)
-export async function api(project, action, args = {}) {
+export async function api(project, action, args = {}, signal) {
   const response = await fetch('/api', {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json', 'X-MLM': secret },
     body: JSON.stringify({ project, action, args }),
   })

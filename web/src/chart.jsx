@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useRef, useId, useMemo } from 'react'
+import { FigureLoad } from './FigureLoad.jsx'
 import { Report } from './Report.jsx'
 import {
   axisTicks,
@@ -906,13 +907,44 @@ function SourceData({ rows, frozen, point }) {
   )
 }
 
+function SavedFigures({ openFigure }) {
+  const { p } = useApp()
+  if (!p.plots.length) return null
+  return (
+    <div className="row wrap">
+      Saved figures{' '}
+      {p.plots.map((pl) => (
+        <Btn key={pl.id} onClick={() => openFigure(pl)}>
+          {pl.name}
+          {pl.frozenDeferred || pl.frozen ? ' · Frozen' : ''}
+        </Btn>
+      ))}
+    </div>
+  )
+}
+
 export function QuickPlot() {
-  const { p, param, show, openCP, backup, form, act, message } = useApp(),
-    [query, set] = useState(() => {
-      if (param?.plotId) return p.plots.find((q) => q.id === param.plotId) || basePlot(p)
-      if (param?.metricKey) return { ...basePlot(p), metrics: [param.metricKey] }
-      return param || basePlot(p)
-    }),
+  const { p, param } = useApp()
+  const [query, set] = useState(() => {
+    if (param?.plotId) return p.plots.find((q) => q.id === param.plotId) || basePlot(p)
+    if (param?.metricKey) return { ...basePlot(p), metrics: [param.metricKey] }
+    return param || basePlot(p)
+  })
+  if (query.frozenDeferred)
+    return (
+      <>
+        <Title name="Quick Plot" subtitle={query.name} />
+        <SavedFigures openFigure={set} />
+        <Card>
+          <FigureLoad key={query.id} id={query.id} loaded={set} />
+        </Card>
+      </>
+    )
+  return <PlotEditor query={query} set={set} />
+}
+
+function PlotEditor({ query, set }) {
+  const { p, show, openCP, backup, form, act, message } = useApp(),
     [report, preview] = useState(null),
     ref = useRef()
   const [tab, mode] = useState(query.gallery ? 'Advanced charts' : 'Training charts')
@@ -947,8 +979,11 @@ export function QuickPlot() {
   const rows = useMemo(() => (tab === 'Advanced charts' ? [] : q.frozen || plotRows(p, q)), [p, q, tab])
   const fields = q.definitions || p.metrics
   const markers = useMemo(
-    () => Object.fromEntries(runs.map((r) => [r.id, { best: best(r, m)?.id, latest: latest(r)?.id }])),
-    [p, q],
+    () =>
+      q.frozen || tab === 'Advanced charts'
+        ? null
+        : Object.fromEntries(runs.map((r) => [r.id, { best: best(r, m)?.id, latest: latest(r)?.id }])),
+    [p, q, tab],
   )
   const groupNames = useMemo(() => {
     if (!q.group || q.group === 'run') return null
@@ -964,8 +999,12 @@ export function QuickPlot() {
     for (const row of rows) if (row.checkpoint) ids.add(row.checkpoint)
     return [...ids]
   }, [rows, withinRange, q.checkpoints])
+  const openLive = () => {
+    const { frozen, definitions, frozenRuns, ...live } = q
+    openFigure(live)
+  }
   const savedQuery = () => {
-    const { frozen, definitions, ...query } = q
+    const { frozen, definitions, frozenRuns, ...query } = q
     const colors = Object.fromEntries(q.runs.map((id) => [id, color(p, id, q.colors)]))
     return { ...query, colors, ...(frozen ? { copyFrom: q.id } : {}) }
   }
@@ -1058,17 +1097,7 @@ export function QuickPlot() {
         )}
       </Title>
       {!q.frozen && <Tabs values={['Training charts', 'Advanced charts']} value={tab} set={chooseTab} />}
-      {p.plots.length > 0 && (
-        <div className="row wrap">
-          Saved figures{' '}
-          {p.plots.map((pl) => (
-            <Btn key={pl.id} onClick={() => openFigure(pl)}>
-              {pl.name}
-              {pl.frozen ? ' · Frozen' : ''}
-            </Btn>
-          ))}
-        </div>
-      )}
+      <SavedFigures openFigure={openFigure} />
       {tab === 'Advanced charts' ? (
         <div className="stack">
           {!q.frozen && (
@@ -1087,13 +1116,7 @@ export function QuickPlot() {
               </div>
             </Card>
           )}
-          <Advanced
-            key={openCount}
-            p={p}
-            runs={runs}
-            plot={q}
-            openLive={() => openFigure({ ...q, frozen: null, definitions: null })}
-          />
+          <Advanced key={openCount} p={p} runs={runs} plot={q} openLive={openLive} />
         </div>
       ) : (
         <>
@@ -1102,7 +1125,7 @@ export function QuickPlot() {
               {q.frozen ? (
                 <>
                   <h2>{q.name}</h2>
-                  <Btn onClick={() => set({ ...q, frozen: null, definitions: null })}>Open live version</Btn>
+                  <Btn onClick={openLive}>Open live version</Btn>
                 </>
               ) : (
                 <>

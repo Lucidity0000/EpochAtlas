@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -32,6 +33,25 @@ def manifest(root):
             for p in root.rglob("*") if p.is_file()}
 
 
+def web_assets():
+    # Older hashed chunks may still be in dist. Follow this build's HTML,
+    # JS imports (including lazy chunks) and font URLs independently.
+    expected = {}
+    pending = ["index.html", "icon.png", "icon.svg", "NOTICES.txt"]
+    while pending:
+        name = pending.pop()
+        if name in expected:
+            continue
+        file = ROOT / "dist" / name
+        expected[name] = digest(file)
+        if file.suffix in (".html", ".css", ".js"):
+            pending.extend(re.findall(
+                r"""["'](?:\./|/)?([\w-]+\.(?:css|js|woff2|svg|png))["']""",
+                file.read_text(encoding="utf-8")))
+    assert "app.js" in expected and "app.css" in expected
+    return expected
+
+
 def compare(portable, installed):
     left, right = manifest(portable), manifest(installed)
     missing = set(left) - set(right)
@@ -39,7 +59,17 @@ def compare(portable, installed):
     assert all(left[name] == right[name] for name in left), "Installer content differs"
     version = json.loads((ROOT / "package.json").read_text())["version"]
     assert json.loads((portable / "resources/app/package.json").read_text())["version"] == version
-    for source in ("core", "dist", "sdk", "skills"):
+    expected = web_assets()
+    prefix = "resources/app/dist/"
+    yaml = "resources/app/node_modules/yaml/"
+    for payload in (left, right):
+        web = {name[len(prefix):]: sha for name, sha in payload.items() if name.startswith(prefix)}
+        assert web == expected, "Missing, stale or mismatched web assets"
+        for file in ("LICENSE", "package.json", "dist/index.js"):
+            assert payload[yaml + file] == digest(ROOT / "node_modules/yaml" / file), file
+        assert not any(name.startswith(yaml + "browser/") or name.endswith(".d.ts")
+                       for name in payload if name.startswith(yaml))
+    for source in ("core", "sdk", "skills"):
         for name, sha in manifest(ROOT / source).items():
             if "__pycache__" not in name:
                 assert left[f"resources/app/{source}/{name}"] == sha, name

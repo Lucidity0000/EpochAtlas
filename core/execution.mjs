@@ -9,6 +9,7 @@ import { fork, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import {
+  attachRecorderPipe,
   argv,
   digest,
   display,
@@ -1076,6 +1077,12 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batch
       MLM_CLI: path.resolve(import.meta.dirname, '../cli.mjs'),
     }
     const wsl = process.platform === 'win32' && command[0].toLowerCase() === 'wsl.exe'
+    // Linux provides peer credentials for inherited socket pairs. Other
+    // runtimes and non-Python commands keep the original three descriptors.
+    const sdkPipe =
+      process.platform === 'linux' && /^python(?:\d+(?:\.\d+)?)?$/.test(path.basename(command[0]))
+    if (sdkPipe) env.MLM_SDK_PARENT = String(process.pid)
+    else delete env.MLM_SDK_PARENT
     if (wsl) {
       command[0] = path.join(process.env.SystemRoot, 'System32', 'wsl.exe')
       env.MLM_WSL_BRIDGE = path.join(path.dirname(process.execPath), 'mlm-wsl')
@@ -1108,8 +1115,9 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batch
         env,
         shell: false,
         windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: sdkPipe ? ['ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
       })
+      if (sdkPipe && child.stdio?.[3]) attachRecorderPipe(child, ctx, j.run)
       cleanup.move()
       Object.assign(r, {
         started: now(),
@@ -1169,15 +1177,27 @@ export async function recordCommand(ctx, id, rawCommand, interrupt, ready, batch
   }
 }
 
-function reconcile(ctx) {
+const stalled = (p, r) =>
+  Date.now() - Date.parse(r.heartbeat || r.started || r.created) > (p.settings.stallSeconds ?? 300) * 1000
+
+function reconcile(ctx, known) {
   requireHuman(ctx)
+  // A normal heartbeat with a live recorder needs no write, no history,
+  // and no new revision. Recheck any suspect state under the write lock.
+  const info = known ?? ctx.metadata()
+  if (
+    !info.jobs.some((j) => j.status === 'starting') &&
+    info.runs.every(
+      (r) =>
+        r.status !== 'running' ||
+        (!stalled(info, r) && (!r.job || (r.recorder && processState(r.recorder) === 'alive'))),
+    )
+  )
+    return { changed: [] }
   return ctx.edit((p) => {
     const changed = []
     for (const r of p.runs) {
       if (r.status !== 'running') continue
-      const stale =
-        Date.now() - Date.parse(r.heartbeat || r.started || r.created) >
-        (p.settings.stallSeconds ?? 300) * 1000
       if (r.job) {
         const owner = r.recorder && processState(r.recorder)
         const state = owner === 'alive' ? 'recording' : processState(r)
@@ -1198,7 +1218,7 @@ function reconcile(ctx) {
             'Recorder disconnected. Check the training process before releasing capacity.',
           )
       }
-      if (stale)
+      if (stalled(p, r))
         warn(
           p,
           r,
@@ -1648,7 +1668,7 @@ export async function advanceQueue(ctx) {
     }
   }
 }
-export function startExecution(ctx) {
+export function executionService(ctx) {
   let active = false,
     remote = false,
     closed = false,
@@ -1657,8 +1677,10 @@ export function startExecution(ctx) {
     if (closed || active) return
     active = true
     try {
-      if (ctx.executionPending && !ctx.executionPending()) return
-      const p = ctx.metadata?.() ?? ctx.read()
+      const summary = ctx.summary()
+      if (summary.executionPending === false || (summary.fastPoll === false && Date.now() - last <= 15000))
+        return
+      const p = ctx.metadata()
       if (p.jobs.some((j) => j.batchId && j.status === 'queued')) await advanceQueue(ctx)
       if (closed) return
       if (!remote && (p.scheduler || p.webhook)) {
@@ -1675,7 +1697,7 @@ export function startExecution(ctx) {
       if (Date.now() - last > 15000) {
         last = Date.now()
         if (p.runs.some((r) => r.status === 'running') || p.jobs.some((j) => j.status === 'starting'))
-          reconcile(ctx)
+          reconcile(ctx, p)
         const failures = p.transfers.filter(
           (t) => t.status === 'failed' && !p.alerts?.some((e) => e.transfer === t.id),
         )
@@ -1697,10 +1719,10 @@ export function startExecution(ctx) {
       active = false
     }
   }
-  const timer = setInterval(tick, 2000)
-  timer.unref()
-  return () => {
-    closed = true
-    clearInterval(timer)
+  return {
+    tick,
+    close() {
+      closed = true
+    },
   }
 }

@@ -48,8 +48,12 @@ function Machine() {
     [error, failed] = useState('')
   useEffect(() => {
     let current = true,
+      sampling = false,
       timer
     async function sample() {
+      clearTimeout(timer)
+      if (!current || document.hidden || sampling) return
+      sampling = true
       try {
         const result = await call('run.system')
         if (current) {
@@ -59,12 +63,15 @@ function Machine() {
       } catch (e) {
         if (current) failed(e.message)
       } finally {
-        if (current) timer = setTimeout(sample, 4000)
+        sampling = false
+        if (current && !document.hidden) timer = setTimeout(sample, 4000)
       }
     }
+    document.addEventListener('visibilitychange', sample)
     sample()
     return () => {
       current = false
+      document.removeEventListener('visibilitychange', sample)
       clearTimeout(timer)
     }
   }, [])

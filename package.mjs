@@ -1,7 +1,12 @@
 // Build portable archives and native installers on Linux x64.
 import { normalize, ubuntu, windows as setup } from './packaging/installers.mjs'
 import {
+  closeSync,
   existsSync,
+  globSync,
+  openSync,
+  readSync,
+  rmSync,
   readFileSync,
   writeFileSync,
   mkdirSync,
@@ -15,10 +20,22 @@ import { createHash } from 'node:crypto'
 import { resolve, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 process.chdir(fileURLToPath(new URL('.', import.meta.url)))
-await import('./build.mjs')
+const { outputs } = await import('./build.mjs')
 const version = JSON.parse(readFileSync('node_modules/electron/package.json')).version
 const checks = JSON.parse(readFileSync('node_modules/electron/checksums.json'))
-const sha = (f) => createHash('sha256').update(readFileSync(f)).digest('hex')
+// Hash the runtime and finished packages without holding each archive in RAM.
+function sha(file) {
+  const hash = createHash('sha256')
+  const chunk = Buffer.allocUnsafe(1024 * 1024)
+  const fd = openSync(file, 'r')
+  try {
+    for (let bytes; (bytes = readSync(fd, chunk));) hash.update(chunk.subarray(0, bytes))
+    return hash.digest('hex')
+  } finally {
+    closeSync(fd)
+  }
+}
+const run = (command, args, cwd) => execFileSync(command, args, { cwd, stdio: 'inherit' })
 const out = resolve('out')
 mkdirSync(out, { recursive: true })
 mkdirSync('.runtime', { recursive: true })
@@ -30,7 +47,7 @@ for (const platform of platforms) {
   const runtime = resolve('.runtime/' + archive)
   if (!existsSync(runtime)) {
     const download = runtime + '.download'
-    execFileSync('curl', [
+    run('curl', [
       '-fLsS',
       '--retry',
       '2',
@@ -40,11 +57,17 @@ for (const platform of platforms) {
     ])
     if (sha(download) !== checks[archive]) throw Error('Electron runtime checksum mismatch')
     renameSync(download, runtime)
-  }
-  if (sha(runtime) !== checks[archive]) throw Error('Electron runtime checksum mismatch')
+  } else if (sha(runtime) !== checks[archive]) throw Error('Electron runtime checksum mismatch')
   const stage = mkdtempSync(resolve('.runtime/assemble-'))
+  try {
+    assemble(stage, runtime, windows)
+  } finally {
+    rmSync(stage, { recursive: true, force: true })
+  }
+}
+function assemble(stage, runtime, windows) {
   const root = join(stage, 'EpochAtlas')
-  execFileSync('unzip', ['-qo', runtime, '-d', root])
+  run('unzip', ['-qo', runtime, '-d', root])
   renameSync(
     join(root, windows ? 'electron.exe' : 'electron'),
     join(root, windows ? 'EpochAtlas.exe' : 'EpochAtlas'),
@@ -52,13 +75,15 @@ for (const platform of platforms) {
   const dir = join(root, 'resources/app')
   mkdirSync(dir, { recursive: true })
   for (const file of [
-    'dist',
+    ...outputs,
     'core',
     'cli.mjs',
     'desktop.cjs',
     'server.mjs',
     'package.json',
-    'node_modules/yaml',
+    'node_modules/yaml/LICENSE',
+    'node_modules/yaml/package.json',
+    ...globSync('node_modules/yaml/dist/**/*.js', { exclude: ['**/test-events.js'] }),
     'skills',
     'sdk',
     'AGENTS-GUIDE.md',
@@ -70,10 +95,8 @@ for (const platform of platforms) {
     'RESEARCH.md',
     'SPEC.md',
     'docs/EpochAtlas-overview.png',
-  ]) {
-    if (existsSync(file))
-      cpSync(file, join(dir, file), { recursive: true, filter: (f) => !f.includes('__pycache__') })
-  }
+  ])
+    cpSync(file, join(dir, file), { recursive: true, filter: (f) => !f.includes('__pycache__') })
   cpSync('sdk', join(root, 'sdk'), { recursive: true, filter: (f) => !f.includes('__pycache__') })
   for (const name of [
     'README.md',
@@ -86,7 +109,7 @@ for (const platform of platforms) {
     'SPEC.md',
     'docs/EpochAtlas-overview.png',
   ])
-    if (existsSync(name)) cpSync(name, join(root, name))
+    cpSync(name, join(root, name))
   cpSync('dist/NOTICES.txt', join(root, 'NOTICES.txt'))
   if (windows) {
     writeFileSync(
@@ -109,10 +132,9 @@ for (const platform of platforms) {
   const installer = windows ? setup(root, stage, out) : ubuntu(root, stage, out)
   console.log(sha(installer), installer)
   const output = join(out, windows ? 'EpochAtlas-Windows-x64.zip' : 'EpochAtlas-Linux-x64.tar.gz')
-  if (windows) {
-    const archive = join(stage, 'windows.zip')
-    execFileSync('zip', ['-q', '-r', '-1', archive, 'EpochAtlas'], { cwd: stage })
-    renameSync(archive, output)
-  } else execFileSync('tar', ['-I', 'gzip -1', '-cf', output, 'EpochAtlas'], { cwd: stage })
+  const archive = join(stage, windows ? 'windows.zip' : 'linux.tar.gz')
+  if (windows) run('zip', ['-q', '-r', '-6', archive, 'EpochAtlas'], stage)
+  else run('tar', ['-I', 'gzip -6', '-cf', archive, 'EpochAtlas'], stage)
+  renameSync(archive, output)
   console.log(sha(output), output)
 }

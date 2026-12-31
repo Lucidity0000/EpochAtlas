@@ -22,6 +22,51 @@ export function scrub(s) {
     .replace(/\b(bearer|basic)\s+[\w+/=._-]{8,}/gi, '$1 [redacted]')
     .replace(credential, '$1[redacted]')
 }
+
+// One request at a time on the private pipe inherited by the training child.
+// Only acknowledge committed writes. A dropped reply is retried via the CLI
+// with the original event ID, so the catalog can deduplicate it.
+export function attachRecorderPipe(child, ctx, run) {
+  const pipe = child.stdio[3]
+  child.once('exit', () => pipe.destroy())
+  pipe.on('error', () => pipe.destroy())
+  let frame = '',
+    busy = false
+  pipe.setEncoding('utf8')
+  pipe.on('data', async (chunk) => {
+    if (busy || frame.length + chunk.length > 1024 * 1024) return pipe.destroy()
+    frame += chunk
+    if (!chunk.includes('\n')) return
+    let request
+    try {
+      request = JSON.parse(frame)
+    } catch {
+      return pipe.destroy()
+    }
+    frame = ''
+    const { project, action, payload } = request || {}
+    if (
+      project !== ctx.projectId ||
+      !['run.metric', 'run.heartbeat'].includes(action) ||
+      payload?.run !== run ||
+      payload.compact !== true ||
+      typeof payload.eventId !== 'string' ||
+      !payload.eventId ||
+      payload.eventId.length > 256
+    )
+      return pipe.destroy()
+    busy = true
+    const reply = { eventId: payload.eventId }
+    try {
+      reply.result = await ctx.dispatch(action, payload)
+    } catch (e) {
+      reply.error = scrub(e.message)
+    }
+    busy = false
+    if (!pipe.destroyed) pipe.write(JSON.stringify(reply) + '\n')
+  })
+}
+
 export function sanitized(value) {
   if (value && typeof value === 'object') {
     if (Array.isArray(value)) return value.map(sanitized)

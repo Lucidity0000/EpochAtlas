@@ -28,6 +28,7 @@ import {
   projectBrief,
   evidenceCheckpoint,
 } from '../../core/analytics.mjs'
+import { EvidenceFigures } from './FigureLoad.jsx'
 import { Roots } from './Scan.jsx'
 import { BudgetSettings } from './Automation.jsx'
 export function NoteForm() {
@@ -97,7 +98,6 @@ export function NoteForm() {
           evaluation: (p.evaluations || [])
             .filter((t) => t.run === r?.id && t.result)
             .map((t) => [t.id, t.name]),
-          figure: p.plots.filter((q) => q.frozen?.some((d) => d.run === r?.id)).map((q) => [q.id, q.name]),
         }
         const matches =
           e.epoch == null
@@ -212,6 +212,14 @@ export function NoteForm() {
                     value={e.excerpt || ''}
                     placeholder="Exact excerpt from Console"
                     onChange={(ev) => change({ excerpt: ev.target.value })}
+                  />
+                )}
+                {e.kind === 'figure' && (
+                  <EvidenceFigures
+                    key={JSON.stringify([e.run_id, p.plots.length])}
+                    run={e.run_id}
+                    value={e.id || ''}
+                    onChange={(ev) => change({ id: ev.target.value })}
                   />
                 )}
                 {options[e.kind] && (
@@ -378,7 +386,7 @@ export function Journal() {
                 {f.name}
               </button>,
               date(f.created),
-              f.frozen ? 'Frozen' : 'Live',
+              f.frozenDeferred || f.frozen ? 'Frozen' : 'Live',
               f.gallery?.kind || f.metrics.join(', '),
             ])}
           />

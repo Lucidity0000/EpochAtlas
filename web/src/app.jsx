@@ -136,7 +136,7 @@ class ViewBoundary extends React.Component {
 function App({ prefs, location }) {
   const [projects, all] = useState([]),
     [current, setProject] = useState(prefs.current || 'transformer'),
-    [p, update] = useState(),
+    [snapshot, update] = useState(),
     [view, setView] = useState(prefs.view || (location.legacy ? 'Projects' : 'Overview')),
     [param, setParam] = useState(prefs.run),
     [visit, setVisit] = useState(0),
@@ -147,9 +147,15 @@ function App({ prefs, location }) {
   const timeout = useRef(),
     recent = useRef(new Map(Object.entries(prefs.recent || {}))),
     loaded = useRef(),
+    catalog = useRef(),
     displayedMinute = useRef(),
     refreshing = useRef(),
     currentRef = useRef(current)
+  const p = snapshot?.project
+  const detailRun = view === 'Run' ? param?.id || param : null
+  const metadataOnly = view === 'Projects' || view === 'Queue'
+  const selection = useRef()
+  selection.current = { detailRun, metadataOnly }
   function message(text) {
     toast(text)
     clearTimeout(timeout.current)
@@ -157,24 +163,28 @@ function App({ prefs, location }) {
   }
   const call = (action, args) => api(current, action, args)
   async function loadProject(request) {
-    const items = await call('list', { volumes: true })
+    const listing = await call('list', { volumes: true, ifVersion: catalog.current?.version ?? null })
     if (currentRef.current !== current || request !== refreshing.current) return
+    if (listing.items) catalog.current = listing
+    const { items } = catalog.current
     // Keep heartbeat ages current even when the catalog is idle.
     const minute = Math.floor(Date.now() / 60000)
     const tick = displayedMinute.current !== minute
     displayedMinute.current = minute
-    all((old) =>
-      !tick &&
-      old.length === items.length &&
-      old.every((p, i) => p.id === items[i].id && p.revision === items[i].revision)
-        ? old
-        : items,
-    )
+    if (tick || listing.items) all(tick ? items.slice() : items)
     const revision = items.find((t) => t.id === current)?.revision
     const prior = loaded.current
-    if (prior && prior.project.id === current && prior.revision === revision) return
-    const knownBlocks = prior?.project.id === current ? [...prior.cache.keys()] : []
-    const response = await call('get', { knownBlocks })
+    const { detailRun, metadataOnly } = selection.current
+    if (
+      prior &&
+      prior.project.id === current &&
+      prior.revision === revision &&
+      prior.metadataOnly === metadataOnly &&
+      !prior.project.runs.some((r) => r.id === detailRun && r.diagnosticsDeferred)
+    )
+      return
+    const knownBlocks = !metadataOnly && prior?.project.id === current ? [...prior.cache.keys()] : []
+    const response = await call('get', { knownBlocks, deferFigures: true, detailRun, metadataOnly })
     if (currentRef.current !== current || request !== refreshing.current) return
     const snapshot = restoreProject(response, prior)
     const { project: data, discovered } = snapshot
@@ -182,7 +192,7 @@ function App({ prefs, location }) {
       if (!data.metrics.some((m) => m.key === key))
         data.metrics.push({ ...metric(data, key), name: label(key), source: 'observed' })
     loaded.current = snapshot
-    update(data)
+    update(snapshot)
   }
   async function refresh() {
     if (currentRef.current !== current) return
@@ -243,7 +253,7 @@ function App({ prefs, location }) {
       clearInterval(interval)
       document.removeEventListener('visibilitychange', poll)
     }
-  }, [current])
+  }, [current, detailRun, metadataOnly])
   useEffect(() => {
     const reject = (e) => {
       e.preventDefault()
@@ -270,6 +280,9 @@ function App({ prefs, location }) {
     call('preferences', { view, current, dark, run }).catch(() => {})
   }, [view, current, dark, param])
   if (!p || p.id !== current) return <div className="empty">{alert || 'Opening local catalog…'}</div>
+  const opening =
+    (snapshot.metadataOnly && !metadataOnly) ||
+    (detailRun && p.runs.some((r) => r.id === detailRun && r.diagnosticsDeferred))
   const Page = pages[view] || Overview
   const close = () => show(null)
   const form = (title, fields, save, submit, children) =>
@@ -396,7 +409,7 @@ function App({ prefs, location }) {
           </header>
           <div className="content stack">
             <ViewBoundary key={p.id + view + visit} go={go}>
-              <Page />
+              {opening ? <Empty>{alert || 'Opening measurements…'}</Empty> : <Page />}
             </ViewBoundary>
           </div>
         </main>
@@ -426,7 +439,7 @@ function App({ prefs, location }) {
       {modal?.type === 'search' && <SearchView />}
       {modal?.type === 'managerImport' && <ManagerImport />}
       {modal?.type === 'note' && <NoteForm />}
-      {modal?.type === 'checkpoint' && <CheckpointView />}
+      {!opening && modal?.type === 'checkpoint' && <CheckpointView />}
       {modal?.type === 'compareCheckpoints' && <CheckpointComparison />}
       {modal?.type === 'archiveEstimate' && <ArchiveEstimate />}
       {modal?.type === 'newrun' && <RunForm />}
