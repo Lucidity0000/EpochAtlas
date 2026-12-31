@@ -4,6 +4,10 @@ An offline desktop catalog for existing training folders, new attempts, experime
 
 The desktop, CLI and Python SDK now use the EpochAtlas name. Existing `mlm` scripts, `MLM_*` variables, the `mlm-wsl` bridge and local catalogs remain compatible. The original project specification retains its working title.
 
+[Download the Windows and Linux builds](https://github.com/Lucidity0000/EpochAtlas/releases) · [Native installer checks](https://github.com/Lucidity0000/EpochAtlas/actions/workflows/native-install.yml)
+
+![EpochAtlas showing the Transformer Lab example project](docs/EpochAtlas-overview.png)
+
 ## Start the desktop
 
 Both installers and both portable archives include the desktop runtime. Keep the extracted files together. No Node installation, account, language model or internet connection is needed to browse local projects.
