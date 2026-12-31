@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { open } from '../core/catalog.mjs'
-import { compare, matchedSeeds, predictions } from '../core/analytics.mjs'
+import { compare, matchedSeeds, predictions, metric, observationEvidence } from '../core/analytics.mjs'
 import { example } from '../core/example.mjs'
 function setup(t) {
   const home = mkdtempSync(join(tmpdir(), 'research-'))
@@ -256,6 +256,43 @@ test('A conflicting measurement needs explicit evidence when an epoch has repeat
     evidence: [{ ...evidence, observation }],
   })
   assert.equal(note.evidence[0].value, 2)
+})
+test('Chart annotations verify a repeated step and reject a stale, replaced or redefined source', async (t) => {
+  const ctx = setup(t).connect()
+  const point = { epoch: 4, step: 11, time: '2026-10-02T03:00:00Z', values: { val_accuracy: 52 } }
+  ctx.edit((p) => {
+    p.runs[0].points = [
+      { ...point, values: { val_accuracy: 92 } },
+      point,
+      { ...point, id: 'stable-id', values: { val_accuracy: 55 } },
+    ]
+  })
+  const p = ctx.read(),
+    r = p.runs[0],
+    m = metric(p)
+  const selected = observationEvidence(r, m, 1),
+    identified = observationEvidence(r, m, 2)
+  const save = (e) => ctx.dispatch('note', { text: 'An observation, not the peak', evidence: [e] })
+  const original = (await save(selected)).evidence[0]
+  assert.equal(original.value, 52)
+  assert.equal(original.observationIndex, 1)
+  assert.equal(original.step, 11)
+  assert.ok(!Object.hasOwn(original, 'reviewed'))
+  ctx.edit((p) => p.runs[0].points.unshift({ ...point, values: { val_accuracy: 45 } }))
+  await assert.rejects(save(selected), /observation changed/)
+  const moved = (await save(identified)).evidence[0]
+  assert.equal(moved.observation, 'stable-id')
+  assert.equal(moved.value, 55)
+  ctx.edit((p) => {
+    p.runs[0].points.at(-1).stale = true
+  })
+  await assert.rejects(save(identified), /observation changed/)
+  ctx.edit((p) => {
+    p.runs[0].points.at(-1).stale = false
+    p.metrics[0].version++
+  })
+  await assert.rejects(save(identified), /observation changed/)
+  assert.equal(ctx.read().notes.at(-2).evidence[0].value, 52)
 })
 test('TensorBoard scalar export round-trips exact steps and excludes private samples', async () => {
   const { tensorBoardExport } = await import('../core/interchange.mjs')

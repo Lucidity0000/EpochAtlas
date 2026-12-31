@@ -3,6 +3,7 @@ from pathlib import Path
 from subprocess import Popen, PIPE
 from tempfile import TemporaryDirectory
 import csv
+import json
 import os
 
 from playwright.sync_api import sync_playwright
@@ -83,6 +84,14 @@ def check(page, folder):
     click("Open live version")
     click("Training charts")
     page.locator(".plot-chart svg").first.wait_for()
+    page.locator(".plot-rows").get_by_role("button", name="76", exact=True).first.click()
+    dialog.locator("textarea").fill("Annotate this early value")
+    click("Save note")
+    page.get_by_text("Note saved", exact=True).wait_for()
+    page.locator("nav").get_by_text("Research journal", exact=True).click()
+    page.locator("button.ref").filter(has_text="R004 · Epoch 0").first.click()
+    evidence = json.loads(dialog.locator("pre").text_content())
+    assert evidence["value"] == 76 and evidence["observationIndex"] == 0
 
 
 def main():

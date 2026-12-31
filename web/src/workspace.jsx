@@ -17,7 +17,16 @@ import {
   label,
   opts,
 } from './ui.jsx'
-import { metric, format, score, calculate, files, trials } from '../../core/analytics.mjs'
+import {
+  metric,
+  format,
+  score,
+  calculate,
+  files,
+  trials,
+  observationEvidence,
+  evidenceCheckpoint,
+} from '../../core/analytics.mjs'
 import { Roots } from './Scan.jsx'
 import { BudgetSettings } from './Automation.jsx'
 export function NoteForm() {
@@ -90,9 +99,14 @@ export function NoteForm() {
           figure: p.plots.filter((q) => q.frozen?.some((d) => d.run === r?.id)).map((q) => [q.id, q.name]),
         }
         const matches =
-          r?.points.filter(
-            (pt) => e.epoch != null && pt.epoch === e.epoch && Number.isFinite(pt.values[e.metric]),
-          ) || []
+          e.epoch == null
+            ? []
+            : r?.points.flatMap((pt, index) =>
+                !pt.stale && pt.epoch === e.epoch && Number.isFinite(pt.values[e.metric])
+                  ? [{ pt, index }]
+                  : [],
+              ) || []
+        const basic = { run_id: e.run_id, metric: e.metric, selection: e.selection, epoch: e.epoch }
         const replace = (d) => set(evidence.map((t, j) => (i === j ? d : t)))
         const change = (d) => set(evidence.map((t, j) => (j === i ? { ...e, ...d } : t)))
         return (
@@ -130,7 +144,7 @@ export function NoteForm() {
                     <Select
                       value={e.selection || 'best'}
                       options={['best', 'last', 'mean', 'p95', 'min', 'max']}
-                      onChange={(ev) => change({ selection: ev.target.value, observation: undefined })}
+                      onChange={(ev) => replace({ ...basic, selection: ev.target.value })}
                     />
                     <input
                       style={{ width: 128 }}
@@ -138,20 +152,37 @@ export function NoteForm() {
                       type="number"
                       value={e.epoch ?? ''}
                       onChange={(ev) =>
-                        change({
-                          epoch: ev.target.value === '' ? undefined : +ev.target.value,
-                          observation: undefined,
-                        })
+                        replace({ ...basic, epoch: ev.target.value === '' ? undefined : +ev.target.value })
                       }
                     />
                     {matches.length > 1 && (
                       <Select
+                        aria-label="Observation"
                         placeholder="Observation"
-                        value={e.observation || ''}
-                        options={matches
-                          .filter((t) => t.id)
-                          .map((pt) => [pt.id, (pt.step ?? pt.time ?? pt.id) + ' · ' + pt.values[e.metric]])}
-                        onChange={(ev) => change({ observation: ev.target.value })}
+                        value={
+                          e.observation
+                            ? (matches.find(({ pt }) => pt.id === e.observation)?.index ?? '')
+                            : (e.observationIndex ?? '')
+                        }
+                        options={matches.map(({ pt, index }) => [
+                          index,
+                          '#' +
+                            (index + 1) +
+                            ' · ' +
+                            (pt.step ?? pt.time ?? 'Epoch ' + pt.epoch) +
+                            ' · ' +
+                            pt.values[e.metric],
+                        ])}
+                        onChange={(ev) =>
+                          replace(
+                            ev.target.value === ''
+                              ? basic
+                              : {
+                                  ...basic,
+                                  ...observationEvidence(r, metric(p, e.metric), +ev.target.value),
+                                },
+                          )
+                        }
                       />
                     )}
                   </>
@@ -420,6 +451,11 @@ export function Journal() {
                         if (e.kind === 'checkpoint')
                           return show({ type: 'checkpoint', run: e.run_id, id: e.id })
                         if (e.kind) return show({ type: 'json', title: label(e.kind) + ' evidence', data: e })
+                        const run = p.runs.find((r) => r.id === e.run_id)
+                        const cp = run && evidenceCheckpoint(p, run, e)
+                        if (cp) return show({ type: 'checkpoint', run: run.id, id: cp.id, metric: e.metric })
+                        if (e.metric)
+                          return show({ type: 'json', title: 'Recorded metric evidence', data: e })
                         go('Run', e.run_id)
                       }}
                     >
@@ -431,7 +467,13 @@ export function Journal() {
                       {e.run_id}
                       {e.epoch != null ? ' · Epoch ' + e.epoch : ''}
                       {e.metric
-                        ? ' · ' + metric(p, e.metric).name + ' ' + format(e.value, metric(p, e.metric))
+                        ? ' · ' +
+                          metric(p, e.metric).name +
+                          ' ' +
+                          format(e.value, {
+                            ...metric(p, e.metric),
+                            unit: e.unit ?? metric(p, e.metric).unit,
+                          })
                         : ''}
                       <ArrowUpRight size={12} />
                     </button>

@@ -14,6 +14,8 @@ Select runs, checkpoints or comparison results, then choose **Quick Plot**. Use 
 
 **Backup preview** keeps the current Quick Plot open. Review the included checkpoints, switch between weights, full state and report modes, then close the preview to return to your selection. **Continue to Drive backups** carries the selection forward for a separate transfer review. Open the live version of a frozen figure to work with current files.
 
+Select a measurement without a checkpoint to annotate that particular observation. A citation records the raw value even when display units or smoothing are active. If the observation changes during editing, select it again before saving. In the journal, choose the individual observation when a run records several measurements at the same epoch.
+
 Nonpositive values are omitted on logarithmic axes and reported in the panel. Missing observations retain gaps. Rolling means use the selected number of contiguous observations, restart after gaps and retain exact checkpoint values. Large line charts reduce rendered points while preserving local extrema, boundaries, gaps and checkpoint markers. The source table and CSV use the selected source records before display reduction.
 
 ## Repeat uncertainty

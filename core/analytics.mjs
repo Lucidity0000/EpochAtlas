@@ -53,6 +53,34 @@ export function points(r, m) {
   if (m.group && m.group !== r.experiment) return []
   return r.points.filter((p) => !p.stale && finite(p.values[m.key]))
 }
+
+// New recordings have stable observation IDs. Older series and file imports
+// may only have a row position, so also check the reviewed coordinates and
+// raw measurement when committing a citation after a refresh or rescan.
+export function observationEvidence(r, m, index) {
+  const pt = r.points[index]
+  if (!pt || pt.stale || !finite(pt.values[m.key])) throw Error('Review a current measurement first')
+  return {
+    run_id: r.id,
+    metric: m.key,
+    epoch: pt.epoch,
+    observation: pt.id,
+    observationIndex: pt.id ? undefined : index,
+    reviewed: {
+      value: pt.values[m.key],
+      version: pt.versions?.[m.key] ?? m.version,
+      unit: m.unit,
+      epoch: pt.epoch,
+      step: pt.step,
+      time: pt.time,
+      elapsed: pt.elapsed,
+      checkpoint: pt.checkpoint,
+      dataset: pt.dataset,
+      split: pt.split,
+      evaluation: pt.evaluation,
+    },
+  }
+}
 // A nearby step, a different epoch at the same step, or an ambiguous group
 // cannot establish a checkpoint observation. Explicit identifiers win.
 function locator(r) {
@@ -144,6 +172,12 @@ export function evidenceCheckpoint(p, r, e) {
   )
   if (candidates.length !== 1) return
   const [c] = candidates
+  if (e.observation || e.observationIndex != null) {
+    const point = e.observation
+      ? r.points.find((pt) => pt.id === e.observation)
+      : r.points[e.observationIndex]
+    if (!point || point.stale || point.values[e.metric] !== e.value || locator(r)(point) !== c) return
+  }
   if ((e.step != null && e.step !== c.step) || (e.epoch != null && e.epoch !== c.epoch)) return
   if (exact(r, c, e.metric) === e.value) return c
 }

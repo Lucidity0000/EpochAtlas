@@ -27,7 +27,16 @@ import {
   label,
   RunLink,
 } from './ui.jsx'
-import { rowsFor, metric, format, finite, best, latest, csv } from '../../core/analytics.mjs'
+import {
+  observationEvidence,
+  rowsFor,
+  metric,
+  format,
+  finite,
+  best,
+  latest,
+  csv,
+} from '../../core/analytics.mjs'
 export const colors = ['#8562db', '#159d92', '#3374f4', '#ee8a3b', '#d3497c', '#307fac']
 const color = (p, id, custom) =>
   (/^#[0-9a-f]{6}$/i.test(custom?.[id]) ? custom[id] : null) ||
@@ -815,7 +824,7 @@ function SourceData({ rows, frozen, point }) {
           d.step,
           d.metric,
           <button className="link" onClick={() => point(d)}>
-            {d.value ?? 'Missing'}
+            {d.state === 'stale' ? 'Stale' : (d.value ?? 'Missing')}
           </button>,
           d.unit,
           d.x,
@@ -914,29 +923,29 @@ export function QuickPlot() {
       ],
       async (d) => act('plot.save', { ...savedQuery(), ...d }, 'Plot saved'),
     )
-  const point = (d) =>
-    q.frozen
-      ? show({
-          type: 'json',
-          title: 'Frozen observation',
-          data: { recorded: q.created, observation: d, definition: fields.find((f) => f.key === d.metric) },
-        })
-      : d.checkpoint
-        ? openCP(d.run, d.checkpoint, d.metric)
-        : form(
-            'Annotate observation',
-            [['text', 'Note', 'text']],
-            async (a) =>
-              act('note', {
-                ...a,
-                subject: d.run,
-                evidence: [{ run_id: d.run, metric: d.metric, epoch: d.epoch }],
-              }),
-            'Save note',
-            <div>
-              {d.run} · {d.metric} · {d.raw ?? d.value} {d.unit} · {q.x} {d.x}
-            </div>,
-          )
+  function point(d) {
+    if (q.frozen)
+      return show({
+        type: 'json',
+        title: 'Frozen observation',
+        data: { recorded: q.created, observation: d, definition: fields.find((f) => f.key === d.metric) },
+      })
+    if (d.checkpoint) return openCP(d.run, d.checkpoint, d.metric)
+    const value = d.raw ?? d.value
+    if (!finite(value)) return show({ type: 'json', title: 'Observation · ' + label(d.state), data: d })
+    const run = p.runs.find((r) => r.id === d.run)
+    const evidence = observationEvidence(run, metric(p, d.metric), d.index)
+    if (evidence.reviewed.value !== value) return message('The observation changed. Select the point again.')
+    form(
+      'Annotate observation',
+      [['text', 'Note', 'text']],
+      (data) => act('note', { ...data, subject: d.run, evidence: [evidence] }, 'Note saved'),
+      'Save note',
+      <div>
+        {d.run} · {d.metric} · {value} {d.unit} · {q.x} {d.x}
+      </div>,
+    )
+  }
   return (
     <>
       <Title
